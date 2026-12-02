@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
-  "version": "1.2.1",
+  "version": "1.2.2",
   "platform": "darwin",
   "arch": "arm64",
-  "path": "release/v1.2.1/UniAgent-Public-1.2.1-arm64.dmg",
-  "size": 289362718,
-  "sha256": "955aedee19cb46130acda8ae42f770ee37eecc04c1e0d4d79124d2cf4ea72795"
+  "path": "release/v1.2.2/UniAgent-Public-1.2.2-arm64.dmg",
+  "size": 309649629,
+  "sha256": "adfd0284899617d1cb45acc2b095bbd76b61042ac624ad9cf7c68cc00322fb79"
 }
