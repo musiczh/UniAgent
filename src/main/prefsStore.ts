@@ -2,6 +2,8 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { AgentDef, AgentPref, PrefsData } from '../shared/types'
 import { resolveUserDataHome } from './userData.ts'
+import { defaultPermissionForAgent } from '../shared/agentChoices'
+import { atomicWrite } from './projectStore'
 
 /**
  * Per-agent UI preferences (Doc5 T2). Persists the user's *last* model / effort
@@ -32,7 +34,8 @@ export class PrefsStore {
 
   get(): PrefsData {
     const data = this.read()
-    if (this.migrateLegacyPlanPrefs(data)) this.write(data)
+    const legacy = this.migrateLegacyPlanPrefs(data)
+    if (this.migratePermissionDefaults(data) || legacy) atomicWrite(this.file, JSON.stringify(data, null, 2))
     return data
   }
 
@@ -51,6 +54,7 @@ export class PrefsStore {
           ) as Record<string, AgentPref>
           return {
             lastByAgent,
+            ...(typeof raw.permissionDefaultsVersion === 'number' ? { permissionDefaultsVersion: raw.permissionDefaultsVersion } : {}),
             ...(typeof raw.lastAgentId === 'string' ? { lastAgentId: raw.lastAgentId } : {})
           }
         }
@@ -65,6 +69,7 @@ export class PrefsStore {
   set(agentId: string, pref: AgentPref): PrefsData {
     const data = this.read()
     this.migrateLegacyPlanPrefs(data)
+    this.migratePermissionDefaults(data)
     data.lastByAgent[agentId] = { ...data.lastByAgent[agentId], ...pref }
     this.migrateLegacyPlanPref(agentId, data.lastByAgent[agentId])
     if (Object.keys(pref).some((key) => key !== 'defaultModel' && key !== 'defaultEffort' && key !== 'defaultThinking')) {
@@ -80,6 +85,15 @@ export class PrefsStore {
       if (this.migrateLegacyPlanPref(agentId, pref)) changed = true
     }
     return changed
+  }
+
+  private migratePermissionDefaults(data: PrefsData): boolean {
+    if ((data.permissionDefaultsVersion ?? 0) >= 1) return false
+    for (const [id, pref] of Object.entries(data.lastByAgent)) {
+      if (pref.permissionMode !== undefined) pref.permissionMode = defaultPermissionForAgent(this.getAgent?.(id)?.adapter === 'kimi' ? 'kimi' : id)
+    }
+    data.permissionDefaultsVersion = 1
+    return true
   }
 
   private migrateLegacyPlanPref(agentId: string, pref: AgentPref): boolean {

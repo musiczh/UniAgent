@@ -180,7 +180,7 @@ try {
   await settle(store)
   assert.equal(calls.length, 1, 'streaming updates do not extend the first output window or restart an active title call')
   assert.equal(acceptedSession.taskState?.version, 11)
-  inFlight.resolve('{"title":"修复任务历史图片漏显","description":"任务描述夹具","needsClarification":false}')
+  inFlight.resolve('{"title":"修复任务历史图片漏显","description":"任务描述夹具"}')
   await settle(store)
   assert.equal(store.current(acceptedSession).source, 'generated')
   assert.equal(store.current(acceptedSession).title, '修复任务历史图片漏显')
@@ -212,7 +212,7 @@ try {
     now: () => clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
     generate: async (_agent, _config, _prompt, _signal, _images, contextId, options, taskId) => {
       compressedBindings.push({ contextId, taskId, summary: options?.summary })
-      return options?.summary ? '{"summary":"历史摘要"}' : '{"title":"压缩后生成","description":"任务描述夹具","needsClarification":false}'
+      return options?.summary ? '{"summary":"历史摘要"}' : '{"title":"压缩后生成","description":"任务描述夹具"}'
     }
   }, { debounceMs: 10 })
   compressedService.accepted(compressedTask.id, '新输入', { inputId: 'new-input' })
@@ -238,7 +238,7 @@ try {
     generate: async (_agent, _config, prompt, _signal, images) => {
       imagePrompts.push(prompt)
       imageRequests.push(images)
-      return '{"title":"排查任务页交付材料来源","description":"任务描述夹具","needsClarification":false}'
+      return '{"title":"排查任务页交付材料来源","description":"任务描述夹具"}'
     }
   }, { debounceMs: 10 })
   const image = { kind: 'image' as const, path: '/fixture/screenshot.png', name: 'screenshot.png', mime: 'image/png' }
@@ -277,7 +277,7 @@ try {
   selected.imageInput = true
   await imageTitles.close()
 
-  const clarifyingSession = session('clarify', '帮我处理一下')
+  const clarifyingSession = session('clarify', 'hi')
   sessions.set(clarifyingSession.id, clarifyingSession)
   store.initialize(clarifyingSession, false)
   const clarificationResults = [
@@ -296,15 +296,16 @@ try {
     publish: () => {},
     generate: async () => clarificationResults[clarificationCall++]!.promise
   }, { debounceMs: 10, timeoutMs: 20_000, retryBackoffMs: 30_000, maxAttempts: 2, concurrency: 1, maxQueue: 128 })
-  clarificationService.accepted(clarifyingSession.id, '帮我处理一下', { inputId: 'clarify-1' })
-  clarificationService.responded(clarifyingSession.id, '请补充要处理的具体对象。', 'clarify-1')
+  clarificationService.accepted(clarifyingSession.id, 'hi', { inputId: 'clarify-1' })
+  clarificationService.responded(clarifyingSession.id, '你好，郑焕。请问有什么需要我处理的？', 'clarify-1')
   await store.flush()
   clock.tick(10)
   await Promise.resolve()
   await store.flush()
-  clarificationResults[0]!.resolve('{"title":null,"description":null,"needsClarification":true}')
+  clarificationResults[0]!.resolve('{"title":"问候与待办确认","description":"用户发起简短问候，等待后续具体任务指令。"}')
   await settle(store)
-  assert.equal(store.current(clarifyingSession).generationState, 'needs-context')
+  assert.equal(store.current(clarifyingSession).generationState, 'ready')
+  assert.equal(store.current(clarifyingSession).title, '问候与待办确认', 'greeting turns still receive a concise non-null title')
   clarificationService.accepted(clarifyingSession.id, '修复工作流里评论未读没有清空。' + '用户补充背景。'.repeat(400) + '仅处理评论未读。', { inputId: 'clarify-2' })
   await settle(store)
   clock.tick(100)
@@ -315,7 +316,7 @@ try {
   clock.tick(10)
   await Promise.resolve()
   await store.flush()
-  clarificationResults[1]!.resolve('{"title":"修复评论未读未清空","description":"任务描述夹具","needsClarification":false}')
+  clarificationResults[1]!.resolve('{"title":"修复评论未读未清空","description":"任务描述夹具"}')
   await settle(store)
   assert.equal(store.current(clarifyingSession).title, '修复评论未读未清空')
 
@@ -341,11 +342,14 @@ try {
   await Promise.resolve()
   await store.flush()
   await manualService.rename(manualSession.id, manualSession.title)
-  late.resolve('{"title":"迟到结果","description":"任务描述夹具","needsClarification":false}')
+  late.resolve('{"title":"迟到结果","description":"任务描述夹具"}')
   await settle(store)
   assert.equal(store.current(manualSession).source, 'manual')
   assert.equal(store.current(manualSession).title, '临时标题')
   assert.equal(manualSession.taskState?.version, 23)
+  await manualService.rename(manualSession.id, '  ' + '长'.repeat(100) + '  ')
+  assert.equal(store.current(manualSession).title, '长'.repeat(80), 'manual task titles share the 80-character session title limit')
+  assert.equal(store.current(manualSession).source, 'manual')
 
   const renamePendingSession = session('rename-pending', '原始标题')
   sessions.set(renamePendingSession.id, renamePendingSession)
@@ -369,7 +373,7 @@ try {
     publish: () => {},
     generate: async () => {
       renamePendingCalls.push('late')
-      return '{"title":"迟到标题","description":"任务描述夹具","needsClarification":false}'
+      return '{"title":"迟到标题","description":"任务描述夹具"}'
     }
   }, { debounceMs: 10, timeoutMs: 20_000, retryBackoffMs: 30_000, maxAttempts: 2, concurrency: 1, maxQueue: 128 })
   renamePendingService.accepted(renamePendingSession.id, '运行态写盘还没完成时手动标题也必须胜出', { inputId: 'rename-pending-1' })
@@ -399,7 +403,7 @@ try {
     generate: async () => {
       retryAttempts.push('attempt')
       if (retryAttempts.length === 1) throw Object.assign(new Error('ECONNRESET'), { code: 'ECONNRESET' })
-      return '{"title":"恢复网络后生成标题","description":"任务描述夹具","needsClarification":false}'
+      return '{"title":"恢复网络后生成标题","description":"任务描述夹具"}'
     }
   }, { debounceMs: 10, timeoutMs: 20_000, retryBackoffMs: 30_000, maxAttempts: 2, concurrency: 1, maxQueue: 128 })
   retryService.accepted(retrySession.id, '网络抖动时也要能补一次标题', { inputId: 'retry-1' })
@@ -499,7 +503,7 @@ try {
     publish: () => {},
     generate: async (_agent, _config, prompt) => {
       recoverCalls += 1
-      return '{"title":"恢复后的标题","description":"任务描述夹具","needsClarification":false}'
+      return '{"title":"恢复后的标题","description":"任务描述夹具"}'
     }
   }, { debounceMs: 10, timeoutMs: 20_000, retryBackoffMs: 30_000, maxAttempts: 2, concurrency: 1, maxQueue: 128 })
   settings.value = { enabled: true }
@@ -536,7 +540,7 @@ try {
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
     publish: () => {},
-    generate: async () => { recoverCalls += 1; return '{"title":"不应重复恢复","description":"任务描述夹具","needsClarification":false}' }
+    generate: async () => { recoverCalls += 1; return '{"title":"不应重复恢复","description":"任务描述夹具"}' }
   }, { debounceMs: 10, timeoutMs: 20_000, retryBackoffMs: 30_000, maxAttempts: 2, concurrency: 1, maxQueue: 128 })
   await restartedAgain.recover([recoverReady, recoverRunning, recoverExhausted, recoverArchived, recoverPending, recoverDeferred])
   clock.tick(60_000)
@@ -559,7 +563,7 @@ try {
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
     publish: () => {},
-    generate: async () => { unconfiguredCalls.push('unexpected'); return '{"title":"bad","description":"任务描述夹具","needsClarification":false}' }
+    generate: async () => { unconfiguredCalls.push('unexpected'); return '{"title":"bad","description":"任务描述夹具"}' }
   }, { debounceMs: 10, timeoutMs: 20_000, retryBackoffMs: 30_000, maxAttempts: 2, concurrency: 1, maxQueue: 128 })
   unconfiguredService.accepted(unconfigured.id, '先在未配置状态运行', { inputId: 'u1' })
   unconfiguredService.responded(unconfigured.id, '主 AI 回复', 'u1')
@@ -585,7 +589,7 @@ try {
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
     publish: () => {},
-    generate: async () => { brokenCalls += 1; return '{"title":"bad","description":"任务描述夹具","needsClarification":false}' }
+    generate: async () => { brokenCalls += 1; return '{"title":"bad","description":"任务描述夹具"}' }
   }, { debounceMs: 10, timeoutMs: 20_000, retryBackoffMs: 30_000, maxAttempts: 2, concurrency: 1, maxQueue: 128 })
   brokenService.accepted(seedFailureSession.id, '这次不能因为 seed 写盘失败继续生成', { inputId: 'broken-1' })
   brokenService.responded(seedFailureSession.id, '主 AI 回复', 'broken-1')
@@ -622,10 +626,10 @@ try {
   ignoredAbortService.configurationChanged()
   clock.tick(10)
   await settleUntil(store, () => ignoredAbortCalls.length === 2)
-  ignoredAbortResults[0]!.resolve('{"title":"旧配置结果","description":"任务描述夹具","needsClarification":false}')
+  ignoredAbortResults[0]!.resolve('{"title":"旧配置结果","description":"任务描述夹具"}')
   await settle(store)
   assert.equal(store.current(ignoredAbortSession).title, undefined, 'ignored abort result must not commit after configuration change')
-  ignoredAbortResults[1]!.resolve('{"title":"新配置结果","description":"任务描述夹具","needsClarification":false}')
+  ignoredAbortResults[1]!.resolve('{"title":"新配置结果","description":"任务描述夹具"}')
   await settleUntil(store, () => store.current(ignoredAbortSession).title === '新配置结果')
   assert.equal(store.current(ignoredAbortSession).title, '新配置结果')
 
@@ -663,11 +667,11 @@ try {
   clock.tick(10)
   await settle(store)
   assert.equal(store.current(limitedThird).generationState, 'deferred', 'queue overflow preserves a deferred task instead of dropping it')
-  overflow[0]!.resolve('{"title":"第一","description":"任务描述夹具","needsClarification":false}')
+  overflow[0]!.resolve('{"title":"第一","description":"任务描述夹具"}')
   await settleUntil(store, () => overflowCalls.length === 2)
-  overflow[1]!.resolve('{"title":"第二","description":"任务描述夹具","needsClarification":false}')
+  overflow[1]!.resolve('{"title":"第二","description":"任务描述夹具"}')
   await settleUntil(store, () => overflowCalls.length === 3)
-  overflow[2]!.resolve('{"title":"第三","description":"任务描述夹具","needsClarification":false}')
+  overflow[2]!.resolve('{"title":"第三","description":"任务描述夹具"}')
   await settleUntil(store, () => store.current(limitedThird).title === '第三')
   assert.equal(store.current(limitedThird).title, '第三')
 
@@ -698,14 +702,14 @@ try {
       await settleUntil(store, () => count === 2)
       assert.equal(store.current(candidate).attempts, 1, 'cancelled old timeout cannot consume the latest context retry budget')
       assert.equal(store.current(candidate).nextEligibleAt, undefined)
-      pending[1].resolve('{"title":"修复历史图片漏显","description":"任务描述夹具","needsClarification":false}')
+      pending[1].resolve('{"title":"修复历史图片漏显","description":"任务描述夹具"}')
       await settleUntil(store, () => store.current(candidate).title === '修复历史图片漏显')
       clock.tick(30_000)
       await settle(store)
       assert.equal(count, 2, 'superseded error must not leave a stale retry request')
     } finally {
       const close = titleService.close()
-      for (const result of pending) result.resolve('{"title":"清理夹具","description":"任务描述夹具","needsClarification":false}')
+      for (const result of pending) result.resolve('{"title":"清理夹具","description":"任务描述夹具"}')
       await close
     }
   }
@@ -713,9 +717,12 @@ try {
   const blocked = session('blocked', '保持原标题', { readOnly: true })
   sessions.set(blocked.id, blocked)
   store.initialize(blocked, false)
-  const team = session('team', '团队任务', { teamBinding: { teamProjectId: 'p', memberId: 'm' } })
-  sessions.set(team.id, team)
-  store.initialize(team, false)
+  const teamMember = session('team-member', '团队任务', { teamBinding: { teamProjectId: 'p', memberId: 'm' } })
+  sessions.set(teamMember.id, teamMember)
+  store.initialize(teamMember, false)
+  const teamLeader = session('team-leader', '团队任务', { teamBinding: { teamProjectId: 'p', memberId: 'leader', isLeader: true } })
+  sessions.set(teamLeader.id, teamLeader)
+  store.initialize(teamLeader, false)
   const assistant = session('assistant', '个人助手任务', { config: { agentId: 'codex', workdir: '/repo', assistantSnapshot: {} as any } })
   sessions.set(assistant.id, assistant)
   store.initialize(assistant, false)
@@ -732,9 +739,9 @@ try {
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
     publish: () => {},
-    generate: async () => { blockedCalls.push('x'); return '{"title":"unexpected","description":"任务描述夹具","needsClarification":false}' }
+    generate: async () => { blockedCalls.push('x'); return '{"title":"unexpected","description":"任务描述夹具"}' }
   }, { debounceMs: 10, timeoutMs: 20_000, retryBackoffMs: 30_000, maxAttempts: 2, concurrency: 1, maxQueue: 128 })
-  for (const candidate of [blocked, team, assistant, init]) {
+  for (const candidate of [blocked, teamMember, assistant, init]) {
     blockedService.accepted(candidate.id, '不该进入自动命名', { inputId: candidate.id })
     blockedService.responded(candidate.id, '主 AI 回复', candidate.id)
   }
@@ -742,6 +749,147 @@ try {
   clock.tick(100)
   await Promise.resolve()
   assert.equal(blockedCalls.length, 0)
+  settings.value = { enabled: true, agentId: 'codex', model: selectedModel, modelSource: source }
+  blockedService.accepted(teamLeader.id, '为团队 Leader 生成任务标题和描述', { inputId: 'team-leader-input' })
+  blockedService.responded(teamLeader.id, '团队 Leader 已完成任务并汇总结果。', 'team-leader-input')
+  await store.flush(); clock.tick(10)
+  await settleUntil(store, () => blockedCalls.length === 1)
+  assert.equal(blockedCalls.length, 1, 'only the team Leader enters task naming')
+
+  const legacyLeader = session('legacy-team-leader', '旧团队标题', { teamBinding: { teamProjectId: 'legacy', memberId: 'leader', isLeader: true } })
+  const noReplyLeader = session('no-reply-team-leader', '没有回复的团队标题', { teamBinding: { teamProjectId: 'empty', memberId: 'leader', isLeader: true } })
+  const manualLeader = session('manual-team-leader', '用户保留标题', { titleLocked: true, teamBinding: { teamProjectId: 'manual', memberId: 'leader', isLeader: true } })
+  const archivedLeader = session('archived-team-leader', '已归档团队标题', { archived: true, teamBinding: { teamProjectId: 'archived', memberId: 'leader', isLeader: true } })
+  for (const candidate of [legacyLeader, noReplyLeader, manualLeader, archivedLeader]) {
+    sessions.set(candidate.id, candidate)
+    store.initialize(candidate, candidate.id === manualLeader.id)
+  }
+  const historyCalls = new Map<string, number>()
+  const backfillCalls: string[] = []
+  const teamRecovery = new TaskTitleService(store, {
+    validateDescription: async () => {}, session: id => sessions.get(id), agents: () => agents, config: () => settings.value,
+    now: () => clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, publish: () => {},
+    history: async id => {
+      historyCalls.set(id, (historyCalls.get(id) || 0) + 1)
+      return id === legacyLeader.id ? [
+        { sessionId: id, seq: 1, ts: 1, type: 'user_message', payload: { text: '完成旧团队任务' } },
+        { sessionId: id, seq: 2, ts: 2, type: 'agent_message', payload: { text: '旧团队任务已完成，交付材料已整理。', phase: 'final_answer' } }
+      ] : []
+    },
+    generate: async (_agent, _config, prompt) => {
+      backfillCalls.push(prompt)
+      return '{"title":"存量团队任务标题","description":"由历史回复补全的团队任务描述"}'
+    }
+  }, { debounceMs: 10, timeoutMs: 20_000, retryBackoffMs: 30_000, maxAttempts: 2, concurrency: 1, maxQueue: 128 })
+  await teamRecovery.recover([legacyLeader, noReplyLeader, manualLeader, archivedLeader])
+  await settle(store)
+  clock.tick(10)
+  await settleUntil(store, () => store.current(legacyLeader).title === '存量团队任务标题')
+  assert.equal(backfillCalls.length, 1, 'an unarchived legacy Leader is backfilled from its last historical reply')
+  assert.equal(store.current(legacyLeader).description, '由历史回复补全的团队任务描述')
+  await settleUntil(store, () => store.current(noReplyLeader).recoveryAttempted === true)
+  assert.equal(historyCalls.get(manualLeader.id), undefined, 'manual legacy titles are never overwritten')
+  assert.equal(historyCalls.get(archivedLeader.id), undefined, 'archived team tasks are never backfilled')
+  const noReplyHistoryCalls = historyCalls.get(noReplyLeader.id)
+  const restartedTeamRecovery = new TaskTitleService(store, {
+    validateDescription: async () => {}, session: id => sessions.get(id), agents: () => agents, config: () => settings.value,
+    now: () => clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, publish: () => {},
+    history: async id => { historyCalls.set(id, (historyCalls.get(id) || 0) + 1); return [] },
+    generate: async () => { throw new Error('unexpected generation') }
+  }, { debounceMs: 10 })
+  await restartedTeamRecovery.recover([noReplyLeader])
+  await settle(store)
+  assert.equal(historyCalls.get(noReplyLeader.id), noReplyHistoryCalls, 'a failed legacy backfill is attempted only once')
+  await restartedTeamRecovery.close()
+  await teamRecovery.close()
+
+  const seededLeader = session('seeded-team-leader', '已有 seed 的团队标题', { teamBinding: { teamProjectId: 'seeded', memberId: 'leader', isLeader: true } })
+  sessions.set(seededLeader.id, seededLeader)
+  store.initialize(seededLeader, false)
+  await store.update(seededLeader, metadata => {
+    metadata.seed = { primaryIntent: '继续已有团队任务', inputId: 'seeded-input', assistantResponse: '已有团队回复' }
+    metadata.contextGeneration = 1
+    metadata.contextVersion = taskTitleContextVersion(metadata.seed, 1)
+    metadata.source = 'fallback'
+    metadata.generationState = 'pending'
+  })
+  let seededHistoryCalls = 0
+  const seededRecovery = new TaskTitleService(store, {
+    validateDescription: async () => {}, session: id => sessions.get(id), agents: () => agents, config: () => settings.value,
+    now: () => clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, publish: () => {},
+    history: async () => { seededHistoryCalls++; return [] },
+    generate: async () => '{"title":"已有 seed 恢复标题","description":"已有 seed 恢复描述"}'
+  }, { debounceMs: 10 })
+  await seededRecovery.recover([seededLeader])
+  await settle(store); clock.tick(10)
+  await settleUntil(store, () => store.current(seededLeader).title === '已有 seed 恢复标题')
+  assert.equal(seededHistoryCalls, 0, 'a pending team Leader with a seed uses the ordinary seed recovery path')
+  await seededRecovery.close()
+
+  const readErrorLeader = session('read-error-team-leader', '读盘失败团队标题', { teamBinding: { teamProjectId: 'read-error', memberId: 'leader', isLeader: true } })
+  sessions.set(readErrorLeader.id, readErrorLeader)
+  store.initialize(readErrorLeader, false)
+  let readErrorHistoryCalls = 0
+  const readErrorRecovery = new TaskTitleService(store, {
+    validateDescription: async () => {}, session: id => sessions.get(id), agents: () => agents, config: () => settings.value,
+    now: () => clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, publish: () => {},
+    history: async () => { readErrorHistoryCalls++; throw new Error('temporary history read failure') },
+    generate: async () => { throw new Error('history failure must not generate') }
+  }, { debounceMs: 10 })
+  await readErrorRecovery.recover([readErrorLeader])
+  await settle(store)
+  assert.equal(readErrorHistoryCalls, 1)
+  assert.equal(store.current(readErrorLeader).recoveryAttempted, undefined, 'a transient history failure is not persisted as no-reply')
+  await readErrorRecovery.close()
+  const retryRecovery = new TaskTitleService(store, {
+    validateDescription: async () => {}, session: id => sessions.get(id), agents: () => agents, config: () => settings.value,
+    now: () => clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, publish: () => {},
+    history: async () => { readErrorHistoryCalls++; return [] },
+    generate: async () => { throw new Error('empty history must not generate') }
+  }, { debounceMs: 10 })
+  await retryRecovery.recover([readErrorLeader])
+  await settleUntil(store, () => store.current(readErrorLeader).recoveryAttempted === true)
+  assert.equal(readErrorHistoryCalls, 2, 'the next startup retries a history read that previously failed')
+  await retryRecovery.close()
+
+  const slowLeader = session('slow-team-leader', '慢历史团队标题', { teamBinding: { teamProjectId: 'slow', memberId: 'leader', isLeader: true } })
+  const slowLeaderTwo = session('slow-team-leader-2', '慢历史团队标题二', { teamBinding: { teamProjectId: 'slow-2', memberId: 'leader', isLeader: true } })
+  sessions.set(slowLeader.id, slowLeader)
+  sessions.set(slowLeaderTwo.id, slowLeaderTwo)
+  store.initialize(slowLeader, false)
+  store.initialize(slowLeaderTwo, false)
+  const slowHistory = deferred<UAEvent[]>()
+  const slowHistoryTwo = deferred<UAEvent[]>()
+  const slowHistoryStarted: string[] = []
+  const slowRecovery = new TaskTitleService(store, {
+    validateDescription: async () => {}, session: id => sessions.get(id), agents: () => agents, config: () => settings.value,
+    now: () => clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, publish: () => {},
+    history: async id => { slowHistoryStarted.push(id); return id === slowLeader.id ? slowHistory.promise : slowHistoryTwo.promise },
+    generate: async () => '{"title":"后台补全团队标题","description":"后台补全团队描述"}'
+  }, { debounceMs: 10 })
+  let slowRecovered = false
+  const slowRecoverPromise = slowRecovery.recover([slowLeader, slowLeaderTwo]).then(() => { slowRecovered = true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(slowHistoryStarted, [slowLeader.id], 'legacy team history reads are serialized')
+  assert.equal(slowRecovered, true, 'startup recovery does not wait for team history or title generation')
+  slowHistory.resolve([
+    { sessionId: slowLeader.id, seq: 1, ts: 1, type: 'user_message', payload: { text: '完成慢历史团队任务' } },
+    { sessionId: slowLeader.id, seq: 2, ts: 2, type: 'agent_message', payload: { text: '慢历史任务已完成。', phase: 'final_answer' } }
+  ])
+  for (let index = 0; index < 200 && slowHistoryStarted.length < 2; index++) {
+    await new Promise(resolve => setTimeout(resolve, 5))
+    await store.flush()
+  }
+  assert.deepEqual(slowHistoryStarted, [slowLeader.id, slowLeaderTwo.id])
+  const closing = slowRecovery.close()
+  let closed = false
+  void closing.then(() => { closed = true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(closed, false, 'close waits for the active serial history read')
+  slowHistoryTwo.resolve([])
+  await slowRecoverPromise
+  await closing
+  assert.equal(closed, true)
 
   const first = session('q1', '标题一')
   const second = session('q2', '标题二')
@@ -773,20 +921,26 @@ try {
   await Promise.resolve()
   await store.flush()
   assert.equal(queueIndex, 1, 'global concurrency keeps the second task queued')
-  q1.resolve('{"title":"第一个标题","description":"任务描述夹具","needsClarification":false}')
+  q1.resolve('{"title":"第一个标题","description":"任务描述夹具"}')
   await settleUntil(store, () => queueIndex === 2)
   assert.equal(queueIndex, 2, 'queued second task starts after the first generation settles')
-  q2.resolve('{"title":"第二个标题","description":"任务描述夹具","needsClarification":false}')
+  q2.resolve('{"title":"第二个标题","description":"任务描述夹具"}')
   await settleUntil(store, () => store.current(second).title === '第二个标题')
   assert.equal(store.current(second).title, '第二个标题')
 
-  assert.throws(() => parseTaskTitleResult('{"title":"bad","description":"任务描述夹具","needsClarification":false,"extra":1}'), /未知字段/)
-  assert.throws(() => parseTaskTitleResult('{"title":"","description":"任务描述夹具","needsClarification":false}'), /标题/)
-  assert.throws(() => parseTaskTitleResult('{"title":"bad","description":null,"needsClarification":true}'), /补充上下文/)
-  assert.throws(() => parseTaskTitleResult('{"title":"line1\\nline2","description":"任务描述夹具","needsClarification":false}'), /换行/)
-  assert.throws(() => parseTaskTitleResult('{"title":"Authorization: Bearer sk-abcdefghijklmnopqrstuvwxyz","description":"任务描述夹具","needsClarification":false}'), /凭据/)
-  assert.throws(() => parseTaskTitleResult('{"title":"password=super-secret-value","description":"任务描述夹具","needsClarification":false}'), /凭据/)
-  assert.equal(parseTaskTitleResult('{"title":null,"description":null,"needsClarification":true}').title, null)
+  assert.throws(() => parseTaskTitleResult('{"title":"bad","description":"任务描述夹具","extra":1}'), /未知字段/)
+  assert.throws(() => parseTaskTitleResult('{"title":"bad","description":"任务描述夹具","needsClarification":false}'), /未知字段/)
+  assert.throws(() => parseTaskTitleResult('{"title":null,"description":null,"needsClarification":true}'), /未知字段/)
+  assert.throws(() => parseTaskTitleResult('{"title":null,"description":"任务描述夹具"}'), /字符串/)
+  assert.throws(() => parseTaskTitleResult('{"title":"","description":"任务描述夹具"}'), /标题/)
+  assert.throws(() => parseTaskTitleResult('{"title":"bad","description":null}'), /描述/)
+  assert.throws(() => parseTaskTitleResult('{"title":"line1\\nline2","description":"任务描述夹具"}'), /换行/)
+  assert.throws(() => parseTaskTitleResult('{"title":"Authorization: Bearer sk-abcdefghijklmnopqrstuvwxyz","description":"任务描述夹具"}'), /凭据/)
+  assert.throws(() => parseTaskTitleResult('{"title":"password=super-secret-value","description":"任务描述夹具"}'), /凭据/)
+  assert.deepEqual(parseTaskTitleResult('{"title":"日常问候","description":"用户发送简短问候，等待后续具体任务说明。"}'), {
+    title: '日常问候',
+    description: '用户发送简短问候，等待后续具体任务说明。'
+  })
   const tailIntent = `开头背景 `.repeat(700) + '真正需求在最后：修复评论未读没有清空'
   const bounded = sanitizeTaskTitleSeed({
     primaryIntent: tailIntent,
@@ -822,6 +976,8 @@ try {
     attachmentHints: ['screenshot.png', 'design.fig']
   })
   assert.match(longPrompt, /title and concise description of the ENTIRE task/)
+  assert.match(longPrompt, /never return null and never ask for clarification/)
+  assert.doesNotMatch(longPrompt, /needsClarification/)
   assert.doesNotMatch(longPrompt, /你负责为 UniAgent 任务生成一个中文短标题/)
   JSON.parse(longPrompt.split('\n').at(-1)!)
   const redactedPrompt = buildTaskTitlePrompt({

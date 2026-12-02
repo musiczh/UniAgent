@@ -73,7 +73,11 @@ const result = await renderEventStream([], 'idle', 'router-conversation-detail',
     back().click();await wait(()=>!detail()&&!back(),'back');await tick();await tick();checks.originalCardsRetained=!!card('first')&&window.__markdownInput.text(composer)==='保留的新任务草稿';checks.listScrollRestored=listStream===f.host.querySelector('.router-list-view .event-stream')&&Math.abs(listStream.scrollTop-savedScroll)<2;checks.questionChoicePreserved=question===f.host.querySelector('.interaction-dock .question-form')&&radio.checked;
     checks.returnKeepsProcessHidden=noProcess();
     await open('old-request');await wait(()=>detail()?.textContent.includes('历史分配回复'),'old history');
-    checks.historyScoped=!detail().textContent.includes('第二项原始输入');const historicalStart=[...detail().querySelectorAll('.process-step')].find(row=>row.textContent.includes('任务开始'));historicalStart.querySelector('button').click();await wait(()=>detail().textContent.includes('历史启动信息'),'historical launch');checks.historyDetailsKeepProcess=detail().textContent.includes('历史启动信息')&&detail().textContent.includes('历史核对过程');f.switch();await tick();await tick();
+    checks.historyScoped=!detail().textContent.includes('第二项原始输入');
+    checks.historyInterruptionExplained=detail().textContent.includes('意外中断');
+    for(const head of [...detail().querySelectorAll('.processed-head')]){head.click();await tick()}
+    await wait(()=>detail().textContent.includes('任务开始'),'historical folds open');
+    const historicalStart=[...detail().querySelectorAll('.process-step')].find(row=>row.textContent.includes('任务开始'));historicalStart.querySelector('button').click();await wait(()=>detail().textContent.includes('历史启动信息'),'historical launch');checks.historyDetailsKeepProcess=detail().textContent.includes('历史启动信息')&&detail().textContent.includes('历史核对过程');f.switch();await tick();await tick();
     f.push({sessionId:'old',seq:8,ts:120,type:'agent_message',payload:{text:'历史会话的迟到记录',phase:'commentary'},state:'success'});await wait(()=>detail().textContent.includes('历史会话的迟到记录'),'late old event');
     checks.switchKeepsSelectedHistory=!detail().textContent.includes('详情中的实时回复');back().click();await wait(()=>!detail(),'history back');
     checks.historyPushDoesNotRevealProcess=noProcess()&&!list().textContent.includes('历史会话的迟到记录');

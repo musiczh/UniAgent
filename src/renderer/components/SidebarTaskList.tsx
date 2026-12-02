@@ -4,7 +4,7 @@ import type { AgentDef, Project, Session } from '@shared/types'
 import type { Requirement } from '@shared/requirementTypes'
 import { isToolSession } from '@shared/types'
 import type { SessionActivityStatus } from '@shared/sessionStatus'
-import { isSessionBusy } from '@shared/sessionStatus'
+import { hasAutoResumablePendingQueue, isSessionBusy } from '@shared/sessionStatus'
 import { sessionDisplayTitle } from '@shared/task'
 import { taskHasEndedRound } from '@shared/taskLifecycle'
 import { browserTaskStatus, readBrowserValue, saveBrowserValue } from '../scopeBrowser'
@@ -16,12 +16,13 @@ const PAGE_SIZE = 50
 const KEY = 'ua.scopeBrowser.tasks'
 const readPage = (key: string) => { const value = readBrowserValue<unknown>(key, 0); return Number.isSafeInteger(value) && Number(value) >= 0 ? Number(value) : 0 }
 
-export function SidebarTaskList({ sessions, agents = [], projects, requirements, requirementsEnabled, activeTaskId, status, pending, unread, onOpenTask, loading, error, onRetry, onRequirementMenu }: {
+export function SidebarTaskList({ sessions, agents = [], projects, requirements, requirementsEnabled, activeTaskId, status, pending, unread, onOpenTask, loading, error, onRetry, onRequirementMenu, onProjectMenu }: {
   agents?: AgentDef[]
   projects: Project[]; requirements: Requirement[]; requirementsEnabled: boolean
   sessions: Session[]; activeTaskId?: string | null; status: Record<string, SessionActivityStatus>; pending: Record<string, boolean>; unread: Record<string, unknown>
   onOpenTask?: (id: string) => void | Promise<void>; loading?: boolean; error?: string | null; onRetry?: () => void | Promise<void>
   onRequirementMenu?: (requirement: Requirement, event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>) => void
+  onProjectMenu?: (project: Project, event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>) => void
 }): JSX.Element {
   const [page, setPage] = useState(() => readPage(KEY + '.page'))
   const [archivePage, setArchivePage] = useState(() => readPage(KEY + '.archivePage'))
@@ -59,9 +60,9 @@ export function SidebarTaskList({ sessions, agents = [], projects, requirements,
     const agent = agents.find(agent => agent.id === session.config.agentId)
     const title = sessionDisplayTitle(session), activity = status[session.id] || session.status
     const waiting = !!pending[session.id] || !!session.taskState?.decisionHint?.count || activity === 'awaiting-approval'
-    const busy = isSessionBusy(activity) || !!session.recovery && session.recovery.phase !== 'stopped' || !!session.pendingQueue?.some(item => item.state === 'pending')
-    const phase = archived ? 'archived' : waiting || session.taskState?.error ? 'decision' : busy ? 'active' : session.taskState?.phase === 'standby' ? 'standby' : taskHasEndedRound(session) || session.taskState?.awaitingAcceptance ? 'decision' : 'active'
-    const label = { archived: '已归档', decision: '待决策', standby: '待推进', active: '进行中' }[phase]
+    const busy = isSessionBusy(activity) || !!session.recovery && session.recovery.phase !== 'stopped' || hasAutoResumablePendingQueue(session, activity)
+    const phase = archived ? 'archived' : waiting || session.taskState?.error ? 'decision' : busy ? 'active' : session.taskState?.phase === 'verifying' ? 'verifying' : session.taskState?.phase === 'standby' ? 'standby' : taskHasEndedRound(session) || session.taskState?.awaitingAcceptance ? 'decision' : 'active'
+    const label = { archived: '已归档', decision: '待决策', standby: '待推进', verifying: '待验证', active: '进行中' }[phase]
     const unreadKind = unread[session.id] === 'main' || unread[session.id] === 'side' ? unread[session.id] as ReplyUnreadKind : undefined
     const detail = archived ? label : label + ' · ' + browserTaskStatus(session, activity, waiting)
     return <div key={session.id} className={`scope-nav-row task${activeTaskId === session.id ? ' selected' : ''}`} data-task-id={session.id}>
@@ -86,8 +87,13 @@ export function SidebarTaskList({ sessions, agents = [], projects, requirements,
     return [...groups.values()].sort((a, b) => Number(b.kind === 'requirement') - Number(a.kind === 'requirement')).map(group => {
       const key = (archived ? 'archived:' : 'active:') + group.key, open = !collapsed.includes(key)
       const requirement = group.kind === 'requirement' ? owners.requirements.get(group.key.slice('requirement:'.length)) : undefined
+      const project = group.kind === 'space' ? owners.spaces.get(group.key.slice('space:'.length)) : undefined
+      const openMenu = (event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>): void => {
+        if (requirement) onRequirementMenu?.(requirement, event)
+        else if (project && !project.isDefault) onProjectMenu?.(project, event)
+      }
       return <div key={key} className="scope-task-group" data-task-group={key} data-group-kind={group.kind}>
-        <button className={`scope-nav-row scope-task-group-toggle ${group.kind}`} aria-label={`${open ? '收起' : '展开'}${group.title}任务`} aria-expanded={open} onClick={() => setCollapsed(ids => open ? [...ids, key] : ids.filter(id => id !== key))} onContextMenu={event => { if (requirement) onRequirementMenu?.(requirement, event) }} onKeyDown={event => { if (requirement) onRequirementMenu?.(requirement, event) }}><UiIcon name={open ? 'chevron-down' : 'chevron-right'} size={12}/><UiIcon name={group.kind === 'requirement' ? 'file' : 'folder'} size={15}/><span>{group.title}</span></button>
+        <button className={`scope-nav-row scope-task-group-toggle ${group.kind}`} aria-label={`${open ? '收起' : '展开'}${group.title}任务`} aria-expanded={open} onClick={() => setCollapsed(ids => open ? [...ids, key] : ids.filter(id => id !== key))} onContextMenu={event => openMenu(event)} onKeyDown={event => openMenu(event)}><UiIcon name={open ? 'chevron-down' : 'chevron-right'} size={12}/><UiIcon name={group.kind === 'requirement' ? 'file' : 'folder'} size={15}/><span>{group.title}</span></button>
         {open && group.sessions.map(session => row(session, archived))}
       </div>
     })

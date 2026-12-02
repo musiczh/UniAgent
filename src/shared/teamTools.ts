@@ -2,14 +2,62 @@ const text = { type: 'string' }
 const number = { type: 'integer', minimum: 0 }
 const stringList = { type: 'array', items: text }
 const schema = (properties: Record<string, unknown>, required: string[] = []) => ({ type: 'object', properties, required, additionalProperties: false })
-export const TEAM_TOOLS = [
-  { name: 'ask_team_user', description: '仅 Leader：发布单选、多选或输入问题。purpose=decision/design 必须提供可打开的附件或完整正文，design 必须提供实际图稿/HTML/PDF；可按 questionId/optionLabel 关联比较材料。选择题自动提供自由输入。系统保存材料快照后发布，并阻塞等待用户回答；回答后返回答案与材料引用，继续当前 Leader Session 的执行，不要在发问后结束会话。相同 requestId 幂等；变更材料用新的 requestId 和 supersedes。', inputSchema: schema({ requestId: text, title: text, purpose: { enum: ['information', 'decision', 'design'] }, basedOnInboxSeq: number, supersedes: text, questions: { type: 'array', minItems: 1, maxItems: 10, items: schema({ id: text, question: text, type: { enum: ['single', 'multi', 'text'] }, required: { type: 'boolean' }, minItems: number, maxItems: number, options: { type: 'array', items: schema({ label: text, description: text }, ['label']) } }, ['id', 'question', 'type']) }, materials: { type: 'array', items: schema({ artifactId: text, path: text, text, title: text, questionId: text, optionLabel: text }) } }, ['requestId', 'title', 'purpose', 'questions', 'basedOnInboxSeq']) },
-  { name: 'answer_member_question', description: '仅 Leader：回答成员原生业务问题。先从 get_team_context 读取 interactionId/revision/event 和请求形状，answer 使用原生答案协议；不能批准命令、文件或 MCP 权限。需要用户决定时先 ask_team_user。', inputSchema: schema({ interactionId: text, revision: number, answer: { type: 'object' } }, ['interactionId', 'revision', 'answer']) },
-  { name: 'review_team_task', description: '仅 Leader：验收本轮某次已结束交付。accept 仅接受成功交付；rework 记录补做原因，再 dispatch_team_task(resumeOf) 创建新 attempt。已读 inbox 不等于已验收。', inputSchema: schema({ assignmentId: text, attempt: { type: 'integer', minimum: 1 }, decision: { enum: ['accept', 'rework'] }, reason: text }, ['assignmentId', 'attempt', 'decision', 'reason']) },
-  { name: 'send_team_message', description: '仅 Leader：向本轮正在执行的成员直接发送补充约束，不新建任务、不排队、不改变权限。先读取当前 assignmentId/attempt；只有 state=sent 表示 Provider 已接收（不代表已执行）。failed 可修正后用新 requestId 重试；unknown/sending 禁止自动重发，先核对成员上下文。等待授权或原生回答时不可发送。相同 requestId 和内容返回原回执。', inputSchema: schema({ requestId: text, memberId: text, assignmentId: text, attempt: { type: 'integer', minimum: 1 }, message: text }, ['requestId', 'memberId', 'assignmentId', 'attempt', 'message']) },
-  { name: 'get_team_context', description: '读取当前绑定团队项目的最新摘要、本人任务和允许读取的成果。Leader 还获得 inboxSeq/revision/未处理事件；发问和完成前必须读取。', inputSchema: schema({ sections: { type: 'array', items: { type: 'string', enum: ['assignments', 'artifacts', 'inbox', 'interactions', 'communications'] } }, sinceRevision: number, cursor: text, limit: { type: 'integer', minimum: 1, maximum: 50 }, artifactId: text, offset: number }) },
-  { name: 'dispatch_team_task', description: '仅 Leader：异步派单到成员固定 Session。成员沿用角色原有权限，不能通过派单更改权限；在 prompt 中明确读写范围与行为要求。使用唯一 requestId 防重；contextRefs 只填已登记任务/成果 id。补答续做 blocked 任务用 resumeOf，失败重试用 retryOf；已交付但被要求补做的任务先 review_team_task(rework)，再用 resumeOf。返回 accepted 后继续独立工作，没有其他工作时结束本轮等待事件，不能轮询。', inputSchema: schema({ requestId: text, memberId: text, title: text, prompt: text, contextRefs: stringList, expectedOutput: text, retryOf: text, resumeOf: text }, ['requestId', 'memberId', 'title', 'prompt']) },
-  { name: 'report_team_task', description: '仅组员：报告本人当前 assignment 的进展、阻塞或候选结果。结束后留下的问题用 blocked + question；原生业务问题由 Leader 回答，真实权限授权由用户处理。result 不会提前把运行回合标成成功。artifactRefs 可填空间内已创建的文件绝对路径；只读成员用 resultText 返回报告。', inputSchema: schema({ assignmentId: text, attempt: number, state: { enum: ['progress', 'blocked', 'result'] }, summary: text, resultText: text, artifactRefs: stringList, question: text }, ['assignmentId', 'attempt', 'state', 'summary']) },
-  { name: 'update_team_project', description: '仅 Leader：更新计划/共享结论并确认 handledInboxSeq。wait_members 登记等待成员交付；complete 仅提交最终结论 summary 和最终文件 artifactRefs（已登记 id 或空间内文件绝对路径），其他成果归为过程交付。complete 须带最新 basedOnInboxSeq 并确认已处理；需要用户决策时使用 ask_team_user，必须先给出材料；完成前用 review_team_task 验收成员交付，并在普通回复中给出最终结论。', inputSchema: schema({ expectedRevision: number, handledInboxSeq: number, basedOnInboxSeq: number, phase: text, summary: text, sharedContextPatch: schema({ brief: text, decisions: stringList, openQuestions: stringList }), action: { enum: ['wait_members', 'complete'] }, finalResult: schema({ summary: text, artifactRefs: stringList }, ['summary']) }, ['expectedRevision']) },
-  { name: 'cancel_team_task', description: '仅 Leader：取消当前项目成员任务，实际停止后标 cancelled。', inputSchema: schema({ assignmentId: text, reason: text }, ['assignmentId', 'reason']) }
+
+/**
+ * One tool for the whole team runtime. TeamService validates every action, so
+ * the descriptor only tells each role what it may call. The Leader keeps the
+ * full lifecycle; members get the three peer actions they need to cooperate
+ * without routing everything through the Leader's context.
+ */
+export const LEADER_TEAM_TOOLS = [
+  {
+    name: 'uniagent_team',
+    description: '仅 Leader：Agent 团队唯一入口。action=context 读取团队项目、派单、成果与收件箱（可选 sections、artifactId、cursor、limit 分页读取长文本）；action=board 读取两级协作面板（不传 entryId 返回一级索引，传 entryId + 可选 offset 读取二级详情原文）；action=dispatch 异步派单到成员固定 Session（memberId、title、prompt 必填；需要交给组员的前置结论、背景信息或文件绝对路径直接写进 prompt；可选 expectedOutput、requestId 幂等、expectedDelivererMemberId（新派单请省略该字段，不要传空字符串；省略即不限制，链路中完成最终工作的成员均可调用 deliver；仅在需要强制锁定整条互派链路只能由某位最终成员交付时填写，非指定成员调用 deliver 会被拒收；若首棒成员会互派给下游成员（如执行员 → 审查员）并由下游交付，应填最终交付成员或省略，不要填首棒被派单成员；对根派单 resumeOf 续做时省略会沿用原值，需改锁请显式传新的最终交付成员）；对已结束的派单传 resumeOf 续做/返工）；action=steer 向正在执行且支持 steer 的成员追加补充约束（memberId、message），回答组员异步提问时传 questionId；action=cancel 取消派单（assignmentId 或 memberId，可选 reason）；action=complete 提交最终交付（summary 必填，可选 artifactRefs：已登记 id 或空间内文件绝对路径）。若 [team_event] 载荷含 deliveryToken，调用本工具（尤其是 complete）时请传回该 deliveryToken 以确认已收到本批事件。成员权限沿用原角色配置，派单不能更改权限。',
+    inputSchema: schema({
+      action: { enum: ['context', 'board', 'dispatch', 'steer', 'cancel', 'complete'] },
+      sections: { type: 'array', items: { type: 'string', enum: ['assignments', 'artifacts', 'inbox'] } },
+      artifactId: text,
+      offset: number,
+      cursor: text,
+      limit: { type: 'integer', minimum: 1, maximum: 50 },
+      entryId: text,
+      deliveryToken: text,
+      memberId: text,
+      title: text,
+      prompt: text,
+      expectedOutput: text,
+      expectedDelivererMemberId: { type: 'string', description: '可选；新派单请省略该字段（不要传空字符串），省略即不限制。仅用于强制锁定整条互派链路的最终交付者（其它成员调用 deliver 会被拒收）。若首棒成员会互派给下游由下游交付，应填最终交付成员或省略，不要填首棒成员；resumeOf 续做时省略会沿用原值，改锁需显式传入目标成员。' },
+      resumeOf: text,
+      reason: text,
+      requestId: text,
+      message: text,
+      questionId: text,
+      assignmentId: text,
+      summary: text,
+      artifactRefs: stringList
+    }, ['action'])
+  }
 ]
+
+export const MEMBER_TEAM_TOOLS = [
+  {
+    name: 'uniagent_team',
+    description: '组员：Agent 团队协作入口，不需要经过 Leader。action=dispatch 直接向另一位非 Leader 组员派单/发信息（memberId、title、prompt 必填；不可派给自己或 Leader；可选 expectedOutput、artifactRefs、requestId 幂等）；action=ask_leader 异步向 Leader 提问并立即返回（question 必填，可选 context），你应继续当前工作，等 Leader 用 steer 回复；action=deliver 主动把最终结果交付给 Leader 并唤醒它（summary 必填，可选 result、artifactRefs）。同一链路反复回流会被互派返工上限拦截，请先自行收敛再互派。',
+    inputSchema: schema({
+      action: { enum: ['dispatch', 'ask_leader', 'deliver'] },
+      memberId: text,
+      title: text,
+      prompt: text,
+      expectedOutput: text,
+      artifactRefs: stringList,
+      requestId: text,
+      question: text,
+      context: text,
+      summary: text,
+      result: text
+    }, ['action'])
+  }
+]
+
+/** Backwards-compatible alias: the Leader surface is the canonical team tool. */
+export const TEAM_TOOLS = LEADER_TEAM_TOOLS

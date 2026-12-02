@@ -108,6 +108,25 @@ export class ProjectStore {
     }
   }
 
+  /** Archive/restore a project. Archiving never touches its sessions or files. */
+  setArchived(id: string, archived: boolean): Project {
+    if (id === DEFAULT_PROJECT_ID) throw new Error('default_project_cannot_archive')
+    const index = this.projects.findIndex((project) => project.id === id)
+    if (index < 0) throw new Error('project_not_found')
+    const previous = this.projects[index]
+    const next: Project = { ...previous, updatedAt: Date.now() }
+    if (archived) next.archived = true
+    else delete next.archived
+    this.projects[index] = next
+    try {
+      this.persist()
+    } catch (error) {
+      this.projects[index] = previous
+      throw error
+    }
+    return cloneProject(next)
+  }
+
   /** Find a project whose primary root is this directory, creating a legacy one if absent. */
   ensureProjectForDirectory(directory: string): Project {
     const normalized = normalizeDirectory(directory || homedir())
@@ -235,7 +254,8 @@ function sanitizeProject(value: unknown): Project | undefined {
     additionalDirectories: directories.slice(1),
     createdAt,
     updatedAt,
-    ...(row.id === DEFAULT_PROJECT_ID ? { isDefault: true } : {})
+    ...(row.id === DEFAULT_PROJECT_ID ? { isDefault: true } : {}),
+    ...(row.archived === true && row.id !== DEFAULT_PROJECT_ID ? { archived: true } : {})
   }
 }
 

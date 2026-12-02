@@ -19,10 +19,18 @@ export function RequirementEditor({ requirement, initialProjectId, onClose, onSa
     void window.uniagent.listProjects().then(rows => {
       if (!live) return
       setProjects(rows)
-      setProjectId(current => current || rows.find(project => project.isDefault)?.id || rows[0]?.id || '')
+      setProjectId(current => {
+        const active = rows.filter(project => !project.archived)
+        if (current && active.some(project => project.id === current)) return current
+        // 已归档的历史绑定保留展示，允许仅改名；新需求/切换必须落到未归档项目。
+        if (requirement && current && rows.some(project => project.id === current)) return current
+        return active.find(project => project.isDefault)?.id || active[0]?.id || ''
+      })
     }).catch(e => { if (live) setError(e instanceof Error ? e.message : String(e)) })
     return () => { live = false }
   }, [])
+  const activeProjects = projects.filter(project => !project.archived)
+  const archivedOwner = projects.find(project => project.id === projectId && project.archived)
   const saving = useRef(false)
   async function save(): Promise<void> {
     if (saving.current || !name.trim() || !projects.some(project => project.id === projectId)) return
@@ -38,7 +46,7 @@ export function RequirementEditor({ requirement, initialProjectId, onClose, onSa
     <form className="project-editor" onSubmit={e => { e.preventDefault(); void save() }}>
       <div className="project-editor-head"><h2>{requirement ? '编辑需求' : '新建需求'}</h2><button type="button" disabled={busy} onClick={onClose} aria-label="关闭"><UiIcon name="close" size={18} /></button></div>
       <label className="project-editor-field"><span>需求名称</span><span className="project-editor-input"><UiIcon name="file" size={16} /><input autoFocus maxLength={70} value={name} onChange={e => setName(e.target.value)} disabled={busy} placeholder="例如：需求项目功能" /></span></label>
-      <label className="project-editor-field"><span>主项目</span><select aria-label="需求主项目" value={projectId} disabled={busy} onChange={e => setProjectId(e.target.value)}><option value="" disabled>选择项目</option>{projectId && !projects.some(project => project.id === projectId) && <option value={projectId} disabled>原项目不可用，请重新选择</option>}{projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
+      <label className="project-editor-field"><span>主项目</span><select aria-label="需求主项目" value={projectId} disabled={busy} onChange={e => setProjectId(e.target.value)}><option value="" disabled>选择项目</option>{archivedOwner && <option value={archivedOwner.id} disabled>{archivedOwner.name}（已归档，请重新选择）</option>}{projectId && !archivedOwner && !activeProjects.some(project => project.id === projectId) && <option value={projectId} disabled>原项目不可用，请重新选择</option>}{activeProjects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
       <p className="requirement-hint">新任务使用需求的主项目；换绑不会移动已有会话，它们可以继续在不同项目执行。需求目录与共享上下文保持独立。</p>
       {requirement && <p className="requirement-hint">改名将同步重命名需求目录；有运行中会话时暂不可改名。</p>}
       {error && <p role="alert" className="requirement-error">{error}</p>}

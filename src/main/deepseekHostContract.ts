@@ -1,5 +1,6 @@
 import { ALL_EFFORTS, type PermissionModeDef, type SessionAgentContract, type SessionConfig } from '../shared/types.ts'
-import { stableACPRoleUnavailableReason } from './acp/acpProvider.ts'
+import { deepseekRoleUnavailableReason } from './agentRoles.ts'
+import { resolvePermissionMode } from '../shared/agentChoices'
 
 export const DEEPSEEK_HOST_PERMISSION_VALUES = {
   ask: 'workspace-write', 'full-access': 'danger-full-access', 'approve-for-me': 'auto', 'read-only': 'read-only'
@@ -20,8 +21,9 @@ export function deepseekHostPermissionModes(catalog: any): PermissionModeDef[] {
 }
 
 export function assertDeepSeekHostConfig(config: SessionConfig): void {
-  // Role system/tool restrictions need a Host composition, not prompt injection.
-  const reason = config.roleSnapshot && stableACPRoleUnavailableReason(config.roleSnapshot)
+  // The owned Host injects role instructions through its session system prompt.
+  // Skills and tool policies are still rejected until the Host enforces them.
+  const reason = config.roleSnapshot && deepseekRoleUnavailableReason(config.roleSnapshot)
   if (reason) throw new Error(reason)
   if (config.permissionMode && !Object.hasOwn(DEEPSEEK_HOST_PERMISSION_VALUES, config.permissionMode)) throw new Error('DeepSeek Host 不支持所选权限模式')
   if (config.fastMode || config.maxMode) throw new Error('DeepSeek Host 不支持 Fast / Max 模式')
@@ -36,9 +38,10 @@ export function deepseekHostModels(catalog: any): SessionAgentContract['models']
 }
 export function deepseekHostContract(catalog: any, config: SessionConfig, permissions: unknown, commands: string[] = []): SessionAgentContract {
   const models = deepseekHostModels(catalog)
+  const permissionModes = deepseekHostPermissionModes(permissions)
   return {
     models, currentModelId: config.model || (catalog.default ? JSON.stringify([catalog.default.provider, catalog.default.model]) : undefined),
-    permissionModes: deepseekHostPermissionModes(permissions), currentPermissionMode: config.permissionMode || 'ask',
+    permissionModes, currentPermissionMode: config.permissionMode || resolvePermissionMode(permissionModes),
     imageAttachments: true, fileAttachments: true, sessionList: true, sessionLoad: true, sessionResume: true,
     steer: true, followup: true, sessionFork: true, sessionForkAtTurn: false, crossAgentFork: false, sideChat: false,
     structuredSubagents: false, formElicitation: true, freeTextElicitation: true, nativeGoal: false,

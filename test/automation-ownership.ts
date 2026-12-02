@@ -6,7 +6,7 @@ import { NativeAutomations } from '../src/main/nativeAutomations'
 import { ProjectStore } from '../src/main/projectStore'
 import { RequirementStore } from '../src/main/requirementStore'
 import { resolveAutomationTaskConfig } from '../src/main/taskScope'
-import { automationTaskScope, mergeAutomationPatch } from '../src/shared/automationOwnership'
+import { automationTaskScope, mergeAutomationPatch, prepareAutomationMcpPatch } from '../src/shared/automationOwnership'
 import type { NativeAutomationInput, Session } from '../src/shared/types'
 
 const root = await mkdtemp(join(tmpdir(), 'automation-ownership-'))
@@ -112,5 +112,29 @@ try {
   assert.equal(sessions.length, 3, 'editing ownership while Agent readiness is pending cancels the old execution snapshot')
   await writeFile(join(root, 'requirements.json'), '[null]')
   assert.throws(() => resolveConfig(input), /无效记录/, 'a failed requirement read cannot create a default-space session')
+
+  // Null-clearing, status stripping, and MCP patch preparation rules
+  const mergedCleared = mergeAutomationPatch({ ...input, model: 'm1', reasoningEffort: 'high' }, { model: null, reasoningEffort: null, status: 'paused' })
+  assert.equal(mergedCleared.model, undefined)
+  assert.equal(mergedCleared.reasoningEffort, undefined)
+  assert.equal('status' in mergedCleared, false)
+  assert.equal(mergeAutomationPatch({ ...input, model: 'm1' }, { model: '' }).model, undefined)
+
+  assert.throws(() => prepareAutomationMcpPatch({ agentId: 'codex', dayMode: 'all' }, null as any), /无效/)
+  assert.throws(() => prepareAutomationMcpPatch({ agentId: 'codex', dayMode: 'all' }, []), /无效/)
+  assert.throws(() => prepareAutomationMcpPatch({ agentId: 'codex', dayMode: 'all' }, {}), /至少/)
+  for (const badKey of ['id', 'source', 'createdAt', 'updatedAt', 'nextRunAt', 'weekdayOnly']) {
+    assert.throws(() => prepareAutomationMcpPatch({ agentId: 'codex', dayMode: 'all' }, { [badKey]: 'x' } as any), /不支持的字段/)
+  }
+  assert.throws(() => prepareAutomationMcpPatch({ agentId: 'codex', dayMode: 'all' }, {}, []), /非空/)
+  assert.throws(() => prepareAutomationMcpPatch({ agentId: 'codex', dayMode: 'all' }, {}, ['name' as any]), /无效或重复/)
+  assert.throws(() => prepareAutomationMcpPatch({ agentId: 'codex', dayMode: 'all' }, {}, ['model', 'model']), /无效或重复/)
+  assert.throws(() => prepareAutomationMcpPatch({ agentId: 'codex', dayMode: 'all' }, { model: 'x' }, ['model']), /同时设置和清除/)
+  assert.throws(() => prepareAutomationMcpPatch({ agentId: 'codex', dayMode: 'all' }, { model: '' }, ['model']), /同时设置和清除/)
+  assert.deepEqual(prepareAutomationMcpPatch({ agentId: 'codex', dayMode: 'all' }, { agentId: 'codex', name: '保持模型' }), { agentId: 'codex', name: '保持模型' })
+  assert.deepEqual(prepareAutomationMcpPatch({ agentId: 'codex', dayMode: 'all' }, { agentId: 'claude' }), { agentId: 'claude', model: null, reasoningEffort: null })
+  assert.deepEqual(prepareAutomationMcpPatch({ agentId: 'codex', dayMode: 'all' }, { agentId: 'claude', model: 'sonnet', reasoningEffort: 'low' }), { agentId: 'claude', model: 'sonnet', reasoningEffort: 'low' })
+  assert.deepEqual(prepareAutomationMcpPatch({ agentId: 'codex', dayMode: 'workday' }, { schedule: 'ONCE:2026-11-10T09:00:00+08:00' }), { schedule: 'ONCE:2026-11-10T09:00:00+08:00', dayMode: 'all' })
+  assert.deepEqual(prepareAutomationMcpPatch({ agentId: 'codex', dayMode: 'workday' }, { schedule: 'ONCE:2026-11-10T09:00:00+08:00', dayMode: 'workday' }), { schedule: 'ONCE:2026-11-10T09:00:00+08:00', dayMode: 'workday' })
   console.log('PASS Scheduled ownership persistence, legacy inputs, actual dispatch directories, rebinding, invalid targets and pending execution edits')
 } finally { Date.now = originalNow; await rm(root, { recursive: true, force: true }) }

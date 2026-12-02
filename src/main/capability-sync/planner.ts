@@ -78,8 +78,8 @@ export function diffInventories(source: Inventory, target: Inventory): PublicCap
 export function buildPlan(input: {
   id: string
   scanId: string
-  source: 'codex' | 'traex' | 'qoder'
-  target: 'codex' | 'traex' | 'qoder'
+  source: import('../../shared/capabilitySync.ts').CapabilityProviderId
+  target: import('../../shared/capabilitySync.ts').CapabilityProviderId
   sourceRevision: string
   targetRevision: string
   mode: CapabilitySyncMode

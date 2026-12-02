@@ -5,6 +5,7 @@ import {
   type ChildProcessWithoutNullStreams
 } from 'node:child_process'
 import { EventEmitter } from 'node:events'
+import { tagNotSubmitted } from '../teamRuntime.ts'
 import type { ACPInitialize } from './acpTypes.ts'
 import {
   assertACPStartAllowed, awaitACPStartup, flushACPProcessRecords, forgetACPProcesses,
@@ -42,7 +43,11 @@ export class ACPRemoteError extends Error {
     this.name = 'ACPRemoteError'
   }
 }
-export class ACPTimeoutError extends Error {}
+export class ACPTimeoutError extends Error {
+  constructor(message: string, readonly method?: string, readonly timeoutMs?: number) {
+    super(message)
+  }
+}
 
 type JsonRpcId = number | string | null
 type JsonRpcMessage = {
@@ -64,6 +69,8 @@ export interface ACPConnectionOptions {
   maxFrameBytes?: number
   validateInitialize?: (value: any) => void
   authenticate?: (connection: ACPConnection, value: any) => Promise<void> | void
+  /** Transient auth diagnostics; callers must extract only trusted URLs and never log raw chunks. */
+  onDiagnostic?: (chunk: string) => void
 }
 
 interface OwnedProcess {
@@ -130,6 +137,7 @@ export class ACPConnection extends EventEmitter {
   private maxFrameBytes: number
   private validateInitializeHook?: (value: any) => void
   private authenticateHook?: (connection: ACPConnection, value: any) => Promise<void> | void
+  private onDiagnostic?: (chunk: string) => void
   private child: ChildProcessWithoutNullStreams | null = null
   // A root may exit before descendants release inherited pipes, and callers may
   // already start a replacement generation while the old tree is still being
@@ -159,6 +167,8 @@ export class ACPConnection extends EventEmitter {
   private tombstones = new Set<JsonRpcId>()
   private closing = false
   private failed = false
+  /** Write outcome of the most recent requestTracked call (for delivery classification). */
+  private lastRequestWriteOutcome?: 'written' | 'not-written'
   // Never retain raw child stderr. Providers, tools, and MCP servers can print
   // credentials or user content, while transport errors become persisted UAE
   // events. A byte count is sufficient for safe diagnostics.
@@ -177,6 +187,20 @@ export class ACPConnection extends EventEmitter {
     this.maxFrameBytes = options.maxFrameBytes ?? ACP_MAX_FRAME_BYTES
     this.validateInitializeHook = options.validateInitialize
     this.authenticateHook = options.authenticate
+    this.onDiagnostic = options.onDiagnostic
+  }
+
+  /** Current root and direct children only; native side channels must not scan unrelated processes. */
+  async serviceProcesses(): Promise<ProcessIdentity[]> {
+    const child = this.child
+    const owner = child && this.processTrees.get(child)
+    if (!owner || this.closing || this.failed || process.platform === 'win32') return []
+    const scan = await this.refreshProcessTree(owner, true)
+    if (!scan.ok || child !== this.child || this.closing || this.failed || !owner.rootIdentity) return []
+    const root = owner.processes.get(owner.rootIdentity.pid)?.identity
+    if (!root || !sameProcessIdentity(root, owner.rootIdentity)) return []
+    return [root, ...[...owner.processes.values()].map(value => value.identity)
+      .filter(value => value.ppid === root.pid)].map(value => ({...value}))
   }
 
   start(): void {
@@ -223,6 +247,8 @@ export class ACPConnection extends EventEmitter {
     })
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', (chunk: string) => {
+      if (this.child !== child || this.closing) return
+      try { this.onDiagnostic?.(chunk) } catch { this.fail(new Error(`${this.providerLabel} ACP 诊断处理失败`)) }
       this.stderrBytes = Math.min(
         Number.MAX_SAFE_INTEGER,
         this.stderrBytes + Buffer.byteLength(chunk, 'utf8')
@@ -285,7 +311,6 @@ export class ACPConnection extends EventEmitter {
       {
         protocolVersion: ACP_PROTOCOL_VERSION,
         clientCapabilities: {
-          auth: { terminal: true },
           fs: { readTextFile: false, writeTextFile: false },
           // MiniMax Code asks for structured input (the Plan-mode review)
           // through `elicitation/create`; the agent only sends it to clients
@@ -305,15 +330,25 @@ export class ACPConnection extends EventEmitter {
     return this.requestTracked(method, params, timeoutMs).promise
   }
 
+  /** True when the most recent request was rejected before any bytes were written. */
+  get didLastRequestFailBeforeWrite(): boolean {
+    return this.lastRequestWriteOutcome === 'not-written'
+  }
+
+  resetLastRequestWriteOutcome(): void {
+    this.lastRequestWriteOutcome = undefined
+  }
+
   requestTracked(
     method: string,
     params: any = {},
     timeoutMs = RPC_TIMEOUT_MS
   ): { id: number; promise: Promise<any> } {
     if (!this.child || this.closing || this.failed) {
+      this.lastRequestWriteOutcome = 'not-written'
       return {
         id: this.nextId,
-        promise: Promise.reject(new Error(`${this.providerLabel} ACP transport is not running`))
+        promise: Promise.reject(tagNotSubmitted(new Error(`${this.providerLabel} ACP transport is not running`)))
       }
     }
     // Keep late-response bookkeeping exact and bounded. Refuse additional wire
@@ -322,13 +357,17 @@ export class ACPConnection extends EventEmitter {
     // indistinguishable from a never-issued response and could poison an
     // unrelated turn. A consumed late response immediately frees a slot.
     if (this.pending.size + this.tombstones.size >= MAX_RPC_TOMBSTONES) {
-      const error = new Error(
+      this.lastRequestWriteOutcome = 'not-written'
+      // Only the new (never-written) request is provably not submitted. Failing
+      // the connection with an untagged error keeps already-written in-flight
+      // requests `unknown` instead of poisoning them with not-submitted.
+      const failError = new Error(
         `${this.providerLabel} ACP 过期响应跟踪已达上限；已终止连接以保持响应归属严格`
       )
-      this.fail(error)
+      this.fail(failError)
       return {
         id: this.nextId,
-        promise: Promise.reject(error)
+        promise: Promise.reject(tagNotSubmitted(new Error(failError.message)))
       }
     }
     const id = this.nextId++
@@ -343,17 +382,19 @@ export class ACPConnection extends EventEmitter {
         entry.timer = setTimeout(() => {
           this.pending.delete(id)
           this.rememberTombstone(id)
-          reject(new ACPTimeoutError(`${this.providerLabel} ACP ${method} 超时`))
+          reject(new ACPTimeoutError(`${this.providerLabel} ACP ${method} 超时`, method, timeoutMs))
         }, timeoutMs)
       }
       this.pending.set(id, entry)
       try {
         this.write({ jsonrpc: '2.0', id, method, params })
+        this.lastRequestWriteOutcome = 'written'
       } catch (err: any) {
+        this.lastRequestWriteOutcome = 'not-written'
         if (entry.timer) clearTimeout(entry.timer)
         this.pending.delete(id)
         this.rememberTombstone(id)
-        reject(err instanceof Error ? err : new Error(String(err)))
+        reject(tagNotSubmitted(err instanceof Error ? err : new Error(String(err))))
       }
     })
     return { id, promise }

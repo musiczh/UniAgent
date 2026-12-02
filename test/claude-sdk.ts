@@ -3,13 +3,19 @@ import { mkdtemp, writeFile, rm, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { once } from 'node:events'
-import { ClaudeSdkClient, claudeSdkLaunch } from '../src/main/claudeSdk'
+import { ClaudeSdkClient, claudeMcpServersDelivery, claudeSdkLaunch } from '../src/main/claudeSdk'
 
 const directory = await mkdtemp(join(tmpdir(), 'ua-sdk-contract-'))
 const bin = join(directory, 'claude.cjs')
 const log = join(directory, 'wire.jsonl')
 await writeFile(bin, `#!${process.execPath}
 const fs = require('node:fs');
+const mode = process.env.CLAUDE_TEST_MODE || '';
+if (process.env.CLAUDE_TEST_ARGV_LOG) fs.appendFileSync(process.env.CLAUDE_TEST_ARGV_LOG, JSON.stringify(process.argv.slice(2)) + '\\n');
+if (mode === 'legacy-await-flag' && process.argv.includes('--await-initialize')) {
+  process.stderr.write("error: unknown option '--await-initialize'\\n");
+  process.exit(1);
+}
 const send = value => process.stdout.write(JSON.stringify(value)+'\\n');
 let held, batch=[];
 const result=(uuid,error=false)=>send({type:'result',subtype:error?'error_during_execution':'success',is_error:error,result:error?'':'ok',errors:error?['fixture model failed']:[],session_id:'sdk-session',uuid:'result-'+uuid,user_message_uuid:uuid,usage:{input_tokens:1,output_tokens:1}});
@@ -17,8 +23,11 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
  const value=JSON.parse(line); fs.appendFileSync(${JSON.stringify(log)},line+'\\n');
  if(value.type==='control_request') {
    const request=value.request;
+   const initResponse={commands:[],models:[{value:'fixture',displayName:'Fixture'}],hooks_applied:true};
+   if(request.subtype==='initialize' && mode==='reject-mcp') initResponse.mcp_servers_applied=false;
+   else if(request.subtype==='initialize' && !(mode==='legacy-omit-applied' && process.argv.includes('--await-initialize'))) initResponse.mcp_servers_applied=true;
    send({type:'control_response',response:{subtype:'success',request_id:value.request_id,response:
-     request.subtype==='initialize'?{commands:[],models:[{value:'fixture',displayName:'Fixture'}],hooks_applied:true}:
+     request.subtype==='initialize'?initResponse:
      request.subtype==='mcp_status'?{mcpServers:[]}:
      request.subtype==='get_context_usage'?{totalTokens:42}: {}}});
  }
@@ -55,6 +64,15 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
 const launch = claudeSdkLaunch(bin, directory, ['--print','--input-format','stream-json','--output-format','stream-json','--verbose','--permission-mode','manual'], { PATH: process.env.PATH, HOME: directory, CLAUDE_CONFIG_DIR: join(directory,'.claude') })
 assert.equal(launch.options.permissionMode, 'default')
 assert.equal(launch.options.pathToClaudeCodeExecutable, bin)
+assert.equal(launch.options.mcpServersDelivery, undefined)
+assert.equal(claudeMcpServersDelivery('2.1.9'), 'argv')
+assert.equal(claudeMcpServersDelivery('2.1.99'), 'argv')
+assert.equal(claudeMcpServersDelivery('2.1.325 (Claude Code)'), 'argv')
+assert.equal(claudeMcpServersDelivery('2.1.326'), undefined)
+assert.equal(claudeMcpServersDelivery(undefined), undefined)
+assert.equal(claudeSdkLaunch(bin, directory, [], {}, undefined, '2.1.9').options.mcpServersDelivery, 'argv')
+assert.equal(claudeSdkLaunch(bin, directory, [], {}, undefined, '2.1.325 (Claude Code)').options.mcpServersDelivery, 'argv')
+assert.equal(claudeSdkLaunch(bin, directory, [], {}, undefined, '2.1.326').options.mcpServersDelivery, undefined)
 const client = new ClaudeSdkClient(launch)
 const messages: any[] = []
 client.on('message', message => messages.push(message))
@@ -116,6 +134,47 @@ try {
   }
   await client.close()
   await assert.rejects(client.request('models'), /关闭/)
+
+  for (const mode of ['legacy-await-flag', 'legacy-omit-applied'] as const) {
+    const argvLog = join(directory, `${mode}-argv.jsonl`)
+    const legacy = new ClaudeSdkClient({
+      options: {
+        pathToClaudeCodeExecutable: bin,
+        cwd: directory,
+        env: { ...process.env, HOME: directory, CLAUDE_CONFIG_DIR: join(directory, '.claude'), CLAUDE_TEST_MODE: mode, CLAUDE_TEST_ARGV_LOG: argvLog },
+        permissionMode: 'bypassPermissions',
+        mcpServers: { fixture: { command: process.execPath, args: ['-e', ''] } }
+      }
+    })
+    try {
+      await legacy.ready
+      await legacy.request('send', { uuid: mode, content: mode, waitForReplay: true })
+      const runs = (await readFile(argvLog, 'utf8')).trim().split('\n').map(line => JSON.parse(line) as string[])
+      assert.equal(runs.length, 2, `${mode} must retry once with argv delivery`)
+      assert.ok(runs[0].includes('--await-initialize'))
+      assert.ok(runs[1].includes('--mcp-config'))
+      assert.ok(!runs[1].includes('--await-initialize'))
+    } finally {
+      await legacy.close()
+    }
+  }
+
+  const rejected = new ClaudeSdkClient({
+    options: {
+      pathToClaudeCodeExecutable: bin,
+      cwd: directory,
+      env: { ...process.env, HOME: directory, CLAUDE_CONFIG_DIR: join(directory, '.claude'), CLAUDE_TEST_MODE: 'reject-mcp' },
+      permissionMode: 'bypassPermissions',
+      mcpServers: { fixture: { command: process.execPath, args: ['-e', ''] } }
+    }
+  })
+  rejected.on('failure', () => {})
+  try {
+    await assert.rejects(rejected.ready, /MCP 配置生效/)
+  } finally {
+    await rejected.close()
+  }
+
   console.log('Claude SDK: handshake, persistent turns, replay, correlated fallback, batches, receipt isolation and approvals passed')
 } finally {
   await client.close()

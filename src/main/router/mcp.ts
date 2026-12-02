@@ -66,29 +66,21 @@ const selectedScopeSchema = { oneOf: [
   { type: 'object', properties: { kind: { const: 'requirement' }, requirementId: { type: 'string' } }, required: ['kind','requirementId'], additionalProperties: false }
 ] }
 export const ROUTER_TOOLS = [
-  { name: 'router_query', description: '按需查询归属与任务材料。本轮基础事实及version已随输入提供。catalog(kind=space)只列项目，kind=requirement配合projectId列需求；object_detail(objectId)读项目/需求；task_briefs(selectedScope)中space只列项目直属任务，不含需求任务，requirement只列该需求任务，自动候选限近72小时可写任务；task_detail(taskId)可直接读已定位的旧任务及归档资料，默认提供当前关键材料与来源目录。sourceRef读原文，cursor续读相同查询，refresh更新任务列表。查看返回的queryScope与coverage，不能将局部空列表当作全项目没有任务。', inputSchema: { type: 'object', properties: {
-    requestId: { type: 'string' }, mode: { enum: ['catalog','object_detail','task_briefs','task_detail'] }, kind: { enum: ['space','requirement'] },
-    projectId: { type: 'string' }, objectId: { type: 'string' }, taskId: { type: 'string' }, cursor: { type: 'string' },
+  // Keep the root schema as a plain object. TraeX's callable declaration
+  // conversion loses these properties when conditional allOf is present.
+  // Conditional requirements remain enforced by RouterController and
+  // parseRouterDecision, and are described on the corresponding fields.
+  { name: 'router_query', description: '按需查询归属与任务材料。必填requestId和mode，查询不传version。示例：{"requestId":"本轮ID","mode":"catalog","kind":"space"}。catalog(kind=space)只列项目，kind=requirement配合projectId列需求；object_detail(objectId)读项目/需求；task_briefs(selectedScope)中space只列项目直属任务，不含需求任务，requirement只列该需求任务，自动候选限近72小时可写任务；task_detail(taskId)可直接读已定位的旧任务及归档资料，默认提供当前关键材料与来源目录。sourceRef读原文，cursor续读相同查询，refresh更新任务列表。查看返回的queryScope与coverage，不能将局部空列表当作全项目没有任务。', inputSchema: { type: 'object', properties: {
+    requestId: { type: 'string', description: '本轮宿主提供的requestId。' }, mode: { enum: ['catalog','object_detail','task_briefs','task_detail'], description: '必填查询类型；kind用于catalog的对象类型，不是查询类型。' }, kind: { enum: ['space','requirement'], description: 'mode=catalog时必填。' },
+    projectId: { type: 'string', description: 'mode=catalog且kind=requirement时填写所属项目ID。' }, objectId: { type: 'string', description: 'mode=object_detail时必填项目或需求ID。' }, taskId: { type: 'string', description: 'mode=task_detail时必填任务ID。' }, cursor: { type: 'string' },
     sourceRef: { type: 'string', description: '仅供 object_detail 或 task_detail 读取来源正文，须同时填写对应 objectId 或 taskId；可直接使用来源条目的 continueWith。列表的 sourceRefs 是入口，不是正文。' }, refresh: { type: 'boolean' },
-    selectedScope: { description: '需求只填kind、requirementId；项目直属只填kind、projectId，不包含其需求任务。', ...selectedScopeSchema }
-  }, required: ['requestId','mode'], allOf: [
-    { if: { properties: { mode: { const: 'catalog' } } }, then: { required: ['kind'] } },
-    { if: { properties: { mode: { const: 'object_detail' } } }, then: { required: ['objectId'] } },
-    { if: { properties: { mode: { const: 'task_briefs' } } }, then: { required: ['selectedScope'] } },
-    { if: { properties: { mode: { const: 'task_detail' } } }, then: { required: ['taskId'] } },
-    { if: { required: ['sourceRef'] }, then: { properties: { mode: { enum: ['object_detail','task_detail'] } } } }
-  ], additionalProperties: false } },
+    selectedScope: { description: 'mode=task_briefs时必填。需求只填kind、requirementId；项目直属只填kind、projectId，不包含其需求任务。', ...selectedScopeSchema }
+  }, required: ['requestId','mode'], additionalProperties: false } },
   { name: 'router_assign_task', description: '提交本轮分配，使用宿主上下文或最近工具结果的version；按action填写目标和reason。资料充分即可提交；必要补读后仍有实质歧义才clarify并给候选选择。宿主保留请求身份与版本、硬范围、目标类型与可写性、投递版本及防重，忙任务自动排队，原始输入与执行配置由宿主绑定。', inputSchema: {
-    type: 'object', properties: { requestId: { type: 'string' }, version: { type: 'integer' }, action: { enum: ['reuse_task','create_task_in_requirement','create_task_in_space','create_requirement_and_task','clarify'] }, reason: { type: 'string' }, taskId: { type: 'string' }, requirementId: { type: 'string' }, projectId: { type: 'string' }, title: { type: 'string' }, requirementName: { type: 'string' }, clarification: { type: 'string' },
-      initialRequirementContext: { type: 'string', description: '可选：基于本轮已读资料，补充当前任务相关目标、约束、已确认决定、背景与真实来源入口。含宿主资料包装最多 2000 token，超限请压缩后重新提交，不截断语义。仅目标首次初始化承接；复用已初始化任务不再次注入，不改原始业务请求或授权。' },
+    type: 'object', properties: { requestId: { type: 'string' }, version: { type: 'integer' }, action: { enum: ['reuse_task','create_task_in_requirement','create_task_in_space','create_requirement_and_task','clarify'] }, reason: { type: 'string' }, taskId: { type: 'string', description: 'action=reuse_task时必填。' }, requirementId: { type: 'string', description: 'action=create_task_in_requirement时必填。' }, projectId: { type: 'string', description: 'action=create_task_in_space或create_requirement_and_task时必填。' }, title: { type: 'string' }, requirementName: { type: 'string', description: 'action=create_requirement_and_task时必填。' }, clarification: { type: 'string', description: 'action=clarify时必填问题，同时填写clarificationOptions。' },
+      initialRequirementContext: { type: 'string', description: '可选，仅新建任务时使用：传递需求中与当前任务相关的前置信息（目标、约束、已确认决定、背景与真实来源入口）。只能简单分析任务并从需求已有的相关信息中查找，不能深入分析或探索任务本身，后者属于执行者。含宿主资料包装最多 2000 token，超限请压缩后重新提交，不截断语义。仅目标首次初始化承接；复用已初始化任务不再次注入，不改原始业务请求或授权。' },
       clarificationOptions: { type: 'array', description: '必要澄清必须提供有依据的候选或可行处理选项，通常2至4个，并简述区别；不编造已有对象。无需绑定项目、需求或任务。label使用纯文本，用户选择后仅作为补充继续原请求，不直接确定目标。宿主提供“其他”自填，不提交空数组。', minItems: 1, maxItems: 6, items: { type: 'object', properties: { label: { type: 'string', minLength: 1, maxLength: 120 }, description: { type: 'string', maxLength: 300 } }, required: ['label'], additionalProperties: false } },
-    }, required: ['requestId','version','action','reason'], allOf: [
-      { if: { properties: { action: { const: 'reuse_task' } } }, then: { required: ['taskId'] } },
-      { if: { properties: { action: { const: 'create_task_in_requirement' } } }, then: { required: ['requirementId'] } },
-      { if: { properties: { action: { enum: ['create_task_in_space','create_requirement_and_task'] } } }, then: { required: ['projectId'] } },
-      { if: { properties: { action: { const: 'create_requirement_and_task' } } }, then: { required: ['requirementName'] } },
-      { if: { properties: { action: { const: 'clarify' } } }, then: { required: ['clarification','clarificationOptions'] } }
-    ], additionalProperties: false
+    }, required: ['requestId','version','action','reason'], additionalProperties: false
   } }
 ]
 export const ROUTER_SERVER_SOURCE = `

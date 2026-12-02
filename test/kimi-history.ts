@@ -9,6 +9,7 @@ import { loadKimiSessionEvents } from '../src/main/grokACPRunner.ts'
 import { hydrateSubmittedUserMessages, submittedTextHash } from '../src/main/submittedUserMessages.ts'
 import type { UAEvent } from '../src/shared/types.ts'
 import { EventStream } from '../src/renderer/components/EventStream'
+import { sessionCwd } from '../src/main/kimiHistory.ts'
 
 Object.assign(DOMPurify, { sanitize: (html: string) => html })
 
@@ -117,3 +118,13 @@ try {
   await rm(root, { recursive: true, force: true })
 }
 console.log('kimi-history: full transcript, origins, pagination, native boundaries and read-only lifecycle passed')
+
+// --- KAP 1.0.0 (Kimi 2.8.1): cwd moved out of `metadata` ---
+assert.equal(sessionCwd({ metadata: { cwd: '/legacy' } }), '/legacy', 'legacy metadata.cwd still wins')
+assert.equal(sessionCwd({ cwd: '/top' }), '/top', 'KAP exposes a top-level cwd')
+assert.equal(sessionCwd({ workspace_root: '/root' }), '/root', 'workspace_root is the last resort')
+assert.equal(sessionCwd({ metadata: { cwd: '/legacy' }, cwd: '/top', workspace_root: '/root' }), '/legacy', 'metadata.cwd keeps precedence')
+assert.equal(sessionCwd({ metadata: { cwd: '' }, cwd: '/top' }), '/top', 'an empty metadata.cwd falls through')
+assert.equal(sessionCwd({ metadata: {}, cwd: 42, workspace_root: '/root' }), '/root', 'non-string candidates are skipped')
+assert.equal(sessionCwd({}), undefined, 'a session without any cwd stays undefined')
+console.log('Kimi KAP 1.0.0 history: metadata.cwd, top-level cwd and workspace_root resolution passed')

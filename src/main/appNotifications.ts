@@ -1,7 +1,44 @@
 import { isToolSession, type NotificationMode, type Session, type UAEvent } from '../shared/types.ts'
-import { isSessionBusy } from '../shared/sessionStatus.ts'
+import { hasAutoResumablePendingQueue, isSessionBusy } from '../shared/sessionStatus.ts'
 import { attentionRequestIdentity, type LegacySessionAttention, type ReplyUnreadKind, type SessionAttentionChannel, type SessionAttentionData, type SessionAttentionSnapshot } from '../shared/sessionAttention'
 import { interactionRequestKey, isPendingInteraction } from '../shared/interactionRequests'
+
+/** Statuses that mean the task still owes the user work; they clear old results instead of marking one. */
+const ACTIVE_STATUSES = ['running', 'queued', 'cancelling', 'waiting_members']
+/** Terminal statuses that end a previously busy turn and therefore deserve one unread result. */
+const ENDED_STATUSES = ['idle', 'completed', 'cancelled', 'interrupted']
+
+function isActiveStatus(status: string | undefined): boolean {
+  return !!status && ACTIVE_STATUSES.includes(status)
+}
+
+/** A logical request stays busy while its automatic recovery chain is still retrying it. */
+export function sessionHasActiveRecovery(session: Session | undefined): boolean {
+  return !!session?.recovery && session.recovery.phase !== 'stopped'
+}
+
+/** A native autonomous goal keeps the task running between the provider's own turns. */
+export function isNativeAutonomousGoalActive(session: Session | undefined): boolean {
+  const goal = session?.goal
+  return !!goal && goal.continuation === 'native' && !!goal.autonomous &&
+    goal.status !== 'complete' && goal.status !== 'paused' && goal.status !== 'blocked'
+}
+
+/**
+ * Whether a terminal native event is only an intermediate step the host continues by itself.
+ * A blocked queue never hides a real failure/cancellation, and the final recovery failure is
+ * always a result; only the in-flight automatic continuation is not.
+ */
+function terminalEventIsIntermediate(session: Session, event: UAEvent): boolean {
+  const activeRecovery = sessionHasActiveRecovery(session)
+  if (event.type === 'error' || event.state === 'failed' || event.state === 'cancelled') {
+    return activeRecovery && !event.payload.recoveryFinal
+  }
+  return activeRecovery || hasAutoResumablePendingQueue(session, session.status) || isNativeAutonomousGoalActive(session)
+}
+
+/** Whether this entry point may mark a finished native turn as an unread result. */
+export interface AttentionRecordOptions { recordResult?: boolean }
 
 /** The single unread ledger used by the Dock, sidebar and task board. */
 export class SessionAttentionBadge {
@@ -18,13 +55,14 @@ export class SessionAttentionBadge {
   constructor(private setBadge: (text: string) => void, private windowFocused: () => boolean,
     private onChange: (snapshot: SessionAttentionSnapshot) => void = () => {}) {}
 
-  handleEvent(event: UAEvent, session: Session | undefined, source: ReplyUnreadKind = 'main'): void {
+  handleEvent(event: UAEvent, session: Session | undefined, source: ReplyUnreadKind = 'main', options?: AttentionRecordOptions): void {
     if (!this.available(session, true) || event.payload.recoveryIntermediate || event.payload.automaticRecovery) return
     const archived = this.archived(session)
     if (archived) this.archiveSession(session.id)
     const key = this.key(event.sessionId, source)
     const channel = this.channel(event.sessionId, session.id, source)
     const requestId = interactionRequestKey(event)
+    const recordResult = options?.recordResult !== false
     if (requestId && (event.payload.submittedAnswer !== undefined || event.payload.interactionExpired ||
       event.type === 'approval_request' && ['cancelled', 'failed'].includes(event.state || ''))) {
       const identity = attentionRequestIdentity(event), previous = channel.requests[identity]
@@ -41,6 +79,7 @@ export class SessionAttentionBadge {
       channel.result.unread = false
     } else if (event.type === 'error' && event.state === 'failed' ||
       event.type === 'turn_completed' && ['success', 'failed', 'cancelled'].includes(event.state || '')) {
+      if (!recordResult || source === 'main' && terminalEventIsIntermediate(session, event)) return
       const identity = JSON.stringify([event.type, event.seq, event.ts])
       if (channel.result?.identity === identity) return
       channel.result = { identity, unread: !archived && this.shouldMark(session.id) }
@@ -48,31 +87,47 @@ export class SessionAttentionBadge {
     this.publish()
   }
 
-  handleStatus(session: Session | undefined, status: string, owner: Session | undefined = session, source: ReplyUnreadKind = 'main'): void {
+  handleStatus(session: Session | undefined, status: string, owner: Session | undefined = session, source: ReplyUnreadKind = 'main', options?: AttentionRecordOptions): void {
     if (!session) return
     if (!this.available(session, true) || !this.available(owner, true)) { this.removeSession(session.id); return }
+    const key = this.key(session.id, source)
     if (this.archived(session) || this.archived(owner)) {
       this.archiveSession(this.archived(owner) ? owner.id : session.id)
-      this.statuses.set(this.key(session.id, source), status)
+      this.statuses.set(key, status)
       return
     }
-    const key = this.key(session.id, source), previous = this.statuses.get(key)
-    this.statuses.set(key, status)
-    if (previous === status) return
+    // An unfinished recovery or a queue the host can still dispatch keeps the row conceptually
+    // running: the next turn ends in a real result, and this intermediate idle must not mark one.
+    // A blocked queue (error, unknown delivery, rejected ZCode receipt) does not.
+    const keepingWork = source === 'main' && (sessionHasActiveRecovery(session) || hasAutoResumablePendingQueue(session, status))
+    const next = keepingWork && !isActiveStatus(status) ? 'running' : status
+    const previous = this.statuses.get(key)
+    this.statuses.set(key, next)
+    if (previous === next) return
     const channel = this.channel(session.id, owner.id, source)
-    if (status === 'running' || status === 'queued') {
+    if (isActiveStatus(next)) {
       this.clearedResults.add(key)
-      if (channel.result?.unread) { channel.result.unread = false; this.publish() }
+      let changed = !!channel.result?.unread
+      if (channel.result) channel.result.unread = false
+      // A team continues through member sessions owned by this row, so resuming any of them
+      // must clear the whole row; otherwise a member's intermediate delivery keeps the badge.
+      if (source === 'main') for (const other of this.channels.values()) {
+        if (other.ownerId !== owner.id || other.source !== 'main' || !other.result?.unread) continue
+        other.result.unread = false
+        changed = true
+      }
+      if (changed) this.publish()
       return
     }
-    if (status === 'error' || isSessionBusy(previous) && ['idle', 'completed', 'cancelled', 'interrupted'].includes(status)) {
+    if (options?.recordResult === false) return
+    if (status === 'error' || isSessionBusy(previous) && ENDED_STATUSES.includes(status)) {
       channel.result = { identity: 'status:' + status, unread: this.shouldMark(owner.id) }
       this.publish()
     }
   }
 
-  handleSession(session: Session, owner: Session = session): void {
-    this.handleStatus(session, session.status, owner)
+  handleSession(session: Session, owner: Session = session, status: string = session.status, options?: AttentionRecordOptions): void {
+    this.handleStatus(session, status, owner, 'main', options)
   }
 
   remapOwners(ownerId: (id: string) => string): void {
@@ -89,20 +144,23 @@ export class SessionAttentionBadge {
 
   snapshot(): SessionAttentionSnapshot {
     const unreadBySession: SessionAttentionSnapshot['unreadBySession'] = {}
+    const sideUnreadBySession: NonNullable<SessionAttentionSnapshot['sideUnreadBySession']> = {}
     for (const channel of this.channels.values()) {
-      if (channel.result?.unread || Object.values(channel.requests).some(request => request.unread && !request.settled)) {
-        // Main questions/results retain the blue marker when both branches are unread.
-        if (unreadBySession[channel.ownerId] !== 'main') unreadBySession[channel.ownerId] = channel.source
-      }
+      if (!(channel.result?.unread || Object.values(channel.requests).some(request => request.unread && !request.settled))) continue
+      // The sidebar/task board hide the main marker while a task runs, so the side branch
+      // needs its own flag to keep its blue dot visible on the same spinning card.
+      if (channel.source === 'side') sideUnreadBySession[channel.ownerId] = true
+      // Main questions/results retain the blue marker when both branches are unread.
+      if (unreadBySession[channel.ownerId] !== 'main') unreadBySession[channel.ownerId] = channel.source
     }
-    return { revision: this.revision, unreadBySession }
+    return { revision: this.revision, unreadBySession, sideUnreadBySession }
   }
 
   serialize(): SessionAttentionData {
     return structuredClone({ version: 1, legacyImported: this.legacyImported, channels: [...this.channels.values()] })
   }
 
-  restore(data: SessionAttentionData, sessions: readonly Session[], ownerId: (id: string) => string = id => id): void {
+  restore(data: SessionAttentionData, sessions: readonly Session[], ownerId: (id: string) => string = id => id, effectiveStatus?: (session: Session) => string): void {
     const known = new Map(sessions.map(session => [session.id, session]))
     this.legacyImported = data.legacyImported
     for (const saved of data.channels) {
@@ -111,7 +169,18 @@ export class SessionAttentionBadge {
       if (!this.available(session, true) || !this.available(owner, true) || this.removedSessions.has(saved.sessionId) || this.removedSessions.has(owner.id)) continue
       const channel = structuredClone(saved)
       channel.ownerId = owner.id
-      if ((this.clearedResults.has(key) || channel.source === 'main' && ['running', 'queued'].includes(session.status)) && channel.result) channel.result.unread = false
+      // The saved result may belong to a turn that is still continuing: queued input the host
+      // will dispatch, unfinished recovery, a team that is still running, or a member whose
+      // delivery only went to the Leader. A blocked queue stays a real failure the user reads.
+      const ownerStatus = effectiveStatus?.(owner) || owner.status
+      const sessionStatus = effectiveStatus?.(session) || session.status
+      const stillActive = channel.source === 'main' && (
+        isActiveStatus(ownerStatus) || isActiveStatus(session.status) ||
+        sessionHasActiveRecovery(session) || sessionHasActiveRecovery(owner) ||
+        hasAutoResumablePendingQueue(session, sessionStatus) || hasAutoResumablePendingQueue(owner, ownerStatus) ||
+        !!session.teamBinding && !session.teamBinding.isLeader
+      )
+      if ((this.clearedResults.has(key) || stillActive) && channel.result) channel.result.unread = false
       if (this.archived(session) || this.archived(owner) || this.readOwners.has(owner.id) || !this.shouldMark(owner.id)) this.readChannel(channel)
       const live = this.channels.get(key)
       if (live) {
@@ -122,7 +191,9 @@ export class SessionAttentionBadge {
     }
     for (const session of sessions) {
       const key = this.key(session.id, 'main')
-      if (!this.statuses.has(key)) this.statuses.set(key, session.status)
+      // Seed the baseline with what the user is shown now. A restored failed/interrupted team
+      // must not look like a fresh terminal transition on the next unrelated team change.
+      if (!this.statuses.has(key)) this.statuses.set(key, effectiveStatus ? effectiveStatus(session) : session.status)
     }
     this.publish()
   }

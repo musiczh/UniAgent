@@ -6,7 +6,7 @@ import type { TeamDefinitionInput } from '../../shared/teamTypes'
 import type { Orchestrator } from '../orchestrator'
 import type { TeamService } from '../teamService'
 import { sessionActivityStatus } from '../../shared/sessionStatus'
-import { teamInteractionForUser, teamQuestionParams, teamRequestId } from '../../shared/teamQuestions'
+import { teamInteractionForUser, teamRequestId } from '../../shared/teamQuestions'
 import { assistantIndexedMessage } from './transcript'
 import { encodeAnswer, isMcpToolApproval, normalizeQuestions, OTHER_VALUE, questionAnswerKind } from '../../shared/questions'
 import { MANAGE_CONFIRMATION_PREFIX, MANAGE_RESOURCES, type ManageOperation, type ManageRequest, type ManageResource } from '../../shared/uniagentManage'
@@ -265,7 +265,7 @@ export class UniAgentManagement {
     try { await this.persist(record) }
     catch { record.error = '操作可能已执行，但回执保存失败，请查询目标的实际状态；不要更换 operationId 重试' }
     const labels: Record<string,string> = { create:'创建', update:'更新', delete:'删除', continue:'继续', answer:'回答问题', stop:'发送停止请求', archive:'归档设置', rename:'改名', enable:'启用设置', initialize:'创建初始化任务', detect:'重新检测', document:'更新身份文档', restart:'安排重启并续聊', cancelRestart:'取消重启', reconsiderRestart:'重新选择重启时机' }
-    const subjects: Record<string,string> = { tasks:'任务', roles:'角色', teams:'专家团', agents:'Agent', settings:'配置' }
+    const subjects: Record<string,string> = { tasks:'任务', roles:'角色', teams:'agent团队', agents:'Agent', settings:'配置' }
     this.deps.orchestrator.appendSystemNotice(record.callerSessionId, `${subjects[record.resource] || 'UniAgent'}操作${record.state === 'completed' ? '已完成' : record.state === 'failed' ? '失败' : '等待用户确认'}：${labels[record.operation] || record.operation}${record.error ? ' · '+record.error : ''}\n回执：${record.id}`, 'assistant_management_result')
   }
   private async refreshRestartReceipt(record: ManageOperation): Promise<ManageOperation> {
@@ -289,7 +289,6 @@ export class UniAgentManagement {
       return project.interactions.filter(i => i.state === 'pending' && i.runId === project.runId && (leader ? teamInteractionForUser(i,project.team.leaderMemberId) : i.sessionId === sessionId))
         .map(i => ({ sessionId, seq: i.event?.seq || 0, ts: i.createdAt, type: 'approval_request', state: 'pending', payload: {
           ...i.event?.payload, requestId: leader ? teamRequestId(i) : i.requestId || i.id,
-          ...(i.kind === 'leader_question' ? { kind: 'question', method: 'team/askUser', params: teamQuestionParams(i) } : {}),
           managementRecipientBlocked: !leader || i.kind === 'native_approval', teamRevision: i.revision
         } }))
     }
@@ -381,7 +380,7 @@ export class UniAgentManagement {
   private taskConfigUpdate(p: Params, callerId: string): { target: Session; patch: Partial<SessionConfig> } {
     const target = this.mutableTarget(p.sessionId,callerId)
     if (target.archived || target.status === 'archived') throw new Error('归档会话不能修改配置')
-    if (target.teamBinding) throw new Error('专家团会话配置已锁定')
+    if (target.teamBinding) throw new Error('agent团队会话配置已锁定')
     if (target.config.roleSnapshot) throw new Error('角色会话配置已锁定')
     if (!['idle','completed','cancelled','interrupted','error'].includes(target.status) || this.deps.orchestrator.getQueue(target.id).length) throw new Error('会话正在忙碌，请结束当前回合和待发消息后再修改配置')
     this.checkRevision(target.config,p.expectedRevision)
@@ -444,7 +443,7 @@ export class UniAgentManagement {
         await this.deps.answerTask(target.id,text(p.requestId,'request_id'),this.encode(event,p.answers))
         return { accepted: true, sessionId: target.id, requestId: p.requestId }
       }
-      if (target.teamBinding) throw new Error('专家团任务请使用 teams 的管理动作')
+      if (target.teamBinding) throw new Error('agent团队任务请使用 teams 的管理动作')
       if (operation === 'continue') await this.deps.orchestrator.sendMessage(target.id,text(p.prompt,'prompt',32000),undefined,undefined,false,{ source: 'mcp' })
       else if (operation === 'stop') this.deps.orchestrator.interrupt(target.id)
       else if (operation === 'archive') await this.deps.orchestrator.setArchived(target.id,bool(p.archived,'archived'))

@@ -142,9 +142,9 @@
   color: inherit;
   white-space: normal;
 }
-.interaction-step { position: relative; display: flex; gap: 12px; padding: 6px 0; font-size: 12.5px; }
-.interaction-step > .interaction-node { width: 1em; height: 1em; margin-top: 7px; border: 0; border-radius: 0; color: var(--orange); }
-.interaction-step::before { left: 5.75px; }
+.interaction-step { position: relative; display: flex; gap: 12px; padding: 5px 0; font-size: 12.5px; }
+.interaction-step > .interaction-node { width: 16px; height: 16px; margin-top: 3px; border: 1px solid color-mix(in srgb, var(--orange) 45%, transparent); border-radius: 50%; color: var(--orange); font-size: 11px; }
+.interaction-step::before { left: 7.5px; }
 .interaction-step.answered .interaction-node { color: var(--orange); }
 .interaction-timeline {
   flex: 1;

@@ -91,8 +91,13 @@ try {
   handoff.ensureHandoffServer()
   const serverSource = await readFile(handoff.handoffServerPath(), 'utf8')
   assert.match(serverSource, /startedAt \+ 3 \* 60 \* 60 \* 1000/)
-  assert.match(serverSource, /deadline = Math\.min\(now \+ 10 \* 60 \* 1000, hardDeadline\)/)
+  assert.match(serverSource, /deadline = Math\.min\(now \+ 10 \* 60 \* 1000, hardDeadline, callDeadline\)/)
   assert.match(serverSource, /method === 'notifications\/cancelled'/)
+  // ACP clients abort tools/call after ~3 minutes, so their descriptor carries a
+  // per-call cap; Codex/Claude keep the multi-hour timeout they configure themselves.
+  const acpServer = handoff.handoffMcpServers('caller').find(server => server.name === 'uniagent')!
+  assert.ok(acpServer.env.some(row => row.name === 'UNIAGENT_CALLER_WAIT_CAP' && row.value === '150'))
+  assert.ok(!handoff.handoffMcpArgs('codex').some(arg => arg.includes('UNIAGENT_CALLER_WAIT_CAP')))
   const codexArgs = handoff.handoffMcpArgs('codex')
   assert.ok(codexArgs.includes('mcp_servers.uniagent.tool_timeout_sec=10860'))
   const claudeArgs = handoff.handoffMcpArgs('claude')

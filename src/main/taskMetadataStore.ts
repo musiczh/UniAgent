@@ -57,6 +57,7 @@ export class TaskMetadataStore {
     if (row.description !== undefined && typeof row.description !== 'string') throw new Error('任务描述元数据格式错误')
     if (row.conversationId !== undefined && typeof row.conversationId !== 'string') throw new Error('任务生成会话标识格式错误')
     if (row.generatedInputId !== undefined && typeof row.generatedInputId !== 'string') throw new Error('任务生成输入标识格式错误')
+    if (row.recoveryAttempted !== undefined && typeof row.recoveryAttempted !== 'boolean') throw new Error('任务标题恢复标记格式错误')
     if (row.seed !== undefined && (!row.seed || typeof row.seed !== 'object' || typeof row.seed.primaryIntent !== 'string')) throw new Error('任务标题元数据格式错误')
     if (row.seed?.assistantResponse !== undefined && typeof row.seed.assistantResponse !== 'string') throw new Error('任务标题元数据格式错误')
     for (const key of ['inputId', 'currentInput', 'previousAssistantResponse']) {

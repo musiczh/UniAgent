@@ -4,6 +4,7 @@
  * Custom / generic agents keep a neutral fallback.
  */
 import { QODER_ICON_DATA } from './qoderIconData'
+import { ANTIGRAVITY_ICON_DATA } from './antigravityIconData'
 import { AGENT_ICON_DATA } from './agentIconData'
 
 export function AgentIcon({
@@ -27,7 +28,7 @@ export function AgentIcon({
     focusable: false as const
   }
 
-  const brand = key === 'qoder' ? QODER_ICON_DATA : AGENT_ICON_DATA[key]
+  const brand = key === 'antigravity' ? ANTIGRAVITY_ICON_DATA : key === 'qoder' ? QODER_ICON_DATA : AGENT_ICON_DATA[key]
   if (brand) {
     return (
       <img
@@ -88,6 +89,15 @@ export function AgentIcon({
     )
   }
 
+  if (key === 'stepcode') {
+    // Step Code — ascending staircase mark.
+    return (
+      <svg {...common} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M3.5 21h4.5v-5.5h4.5V10H17V4.5h3.5" />
+      </svg>
+    )
+  }
+
   // Generic / custom agent — a neutral filled disc.
   return (
     <svg {...common} fill="currentColor">
@@ -99,10 +109,11 @@ export function AgentIcon({
 function pickKey(
   agentId?: string,
   adapter?: string
-): 'codex' | 'traex' | 'claude' | 'grok' | 'kimi' | 'deepseek' | 'mcode' | 'zcode'  | 'qoder' | 'generic' {
+): 'codex' | 'traex' | 'claude' | 'grok' | 'kimi' | 'deepseek' | 'mcode' | 'zcode' | 'stepcode'  | 'qoder' | 'antigravity' | 'generic' {
   const id = (agentId || '').toLowerCase()
   const adapterValue = (adapter || '').toLowerCase()
   const v = adapterValue && adapterValue !== 'generic' ? adapterValue : id
+  if (v === 'antigravity') return 'antigravity'
   if (v.includes('qoder')) return 'qoder'
   if (v.includes('codex') || v === 'openai') return 'codex'
   if (v.includes('trae')) return 'traex'
@@ -111,6 +122,7 @@ function pickKey(
   if (v.includes('deepseek')) return 'deepseek'
   if (v.includes('grok')) return 'grok'
   if (v.includes('mcode') || v.includes('minimax')) return 'mcode'
+  if (v.includes('stepcode') || v === 'step') return 'stepcode'
   if (v.includes('zcode')) return 'zcode'
   
   return 'generic'

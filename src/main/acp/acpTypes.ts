@@ -15,6 +15,7 @@ export interface ACPInitialize {
   agentInfo?: { name?: string; version?: string }
   authMethods?: Array<Record<string, any>>
   agentCapabilities?: {
+    _meta?: Record<string, any>
     loadSession?: boolean
     promptCapabilities?: { image?: boolean; audio?: boolean; embeddedContext?: boolean }
     sessionCapabilities?: {

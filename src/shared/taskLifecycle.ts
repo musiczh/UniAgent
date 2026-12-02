@@ -1,6 +1,7 @@
 import type { Session, UAEvent } from './types'
 
-export type TaskPhase = 'active' | 'standby' | 'archived'
+export type TaskPhase = 'active' | 'standby' | 'verifying' | 'archived'
+export type TaskDecisionDisposition = 'standby' | 'verifying' | 'archive'
 export interface TaskDecisionHint { count: number; priority: 'high' | 'medium' }
 export interface TaskStateSummary { phase: TaskPhase; version: number; updatedAt: number; awaitingAcceptance: boolean; decisionHint?: TaskDecisionHint; error?: string }
 /** Historical report shape retained for reading existing task records. */
@@ -19,7 +20,7 @@ export interface TaskLifecycleRecord {
   taskId: string
   version: number
   phase: TaskPhase
-  previousPhase?: 'active' | 'standby'
+  previousPhase?: 'active' | 'standby' | 'verifying'
   inputRevision: string
   delivery?: DeliveryReport
   decisionHint?: TaskDecisionHint
@@ -29,8 +30,8 @@ export interface TaskLifecycleRecord {
   operations: Array<{ id: string; fingerprint: string }>
 }
 export interface TaskLifecycleSnapshot { record: TaskLifecycleRecord; inputRevision: string; turnRevision: string; busy: boolean; pendingDecisions: number }
-export interface TaskDecisionInput { actionId: string; expectedVersion: number; inputRevision: string; turnRevision: string; disposition: 'standby' | 'archive' }
-export interface TaskUserDecision { actionId: string; inputRevision: string; turnRevision: string; disposition: 'standby' | 'archive' }
+export interface TaskDecisionInput { actionId: string; expectedVersion: number; inputRevision: string; turnRevision: string; disposition: TaskDecisionDisposition }
+export interface TaskUserDecision { actionId: string; inputRevision: string; turnRevision: string; disposition: TaskDecisionDisposition }
 
 /** Persisted decoration identity survives native transcript re-numbering. */
 export function taskInputRevision(session: Session): string {

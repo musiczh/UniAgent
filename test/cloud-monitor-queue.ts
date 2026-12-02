@@ -98,5 +98,50 @@ try {
   await writeFile(join(root, 'transport', 'state.json'), '{broken')
   await assert.rejects(new MonitorQueue(join(root, 'transport')).init())
   assert.equal(await readFile(join(root, 'transport', 'state.json'), 'utf8'), '{broken', 'corrupt identity state is preserved, not silently reset')
+
+  now = Date.now()
+  const deferredDir = join(root, 'deferred')
+  const deferred = new (MonitorQueue as any)(deferredDir, () => now, undefined, 5_000)
+  await deferred.init(now)
+  const initialRaw = await readFile(join(deferredDir, 'state.json'), 'utf8')
+  assert.equal(JSON.parse(initialRaw).records.length, 0)
+  const batchRecords = Array.from({ length: 50 }, (_, index) =>
+    factory.performance('main_stall', { rssBytes: 1000 + index, heapBytes: 500 + index, eventLoopDelayMs: 200 + index }, now + index)!
+  )
+  for (const item of batchRecords) {
+    assert.equal(await deferred.enqueue(item, { deferPersist: true }), true)
+  }
+  const duringBurstRaw = await readFile(join(deferredDir, 'state.json'), 'utf8')
+  assert.equal(JSON.parse(duringBurstRaw).records.length, 0, 'deferred enqueue must not rewrite state.json on every record')
+  assert.equal(await deferred.enqueue(batchRecords[0], { deferPersist: true }), true, 'duplicate enqueue is a no-op')
+  assert.deepEqual(deferred.status(), {
+    queued: 50,
+    dropped: 0,
+    nextAttemptAt: deferred.snapshot().nextAttemptAt,
+    lastError: deferred.snapshot().lastError
+  })
+  assert.equal(deferred.salt(), deferred.snapshot().salt)
+  assert.deepEqual(deferred.feedbackWatermarks(), {
+    enabledAt: deferred.snapshot().enabledAt,
+    feedbackScannedAt: deferred.snapshot().feedbackScannedAt
+  })
+  assert.equal(deferred.sessionToken(), deferred.snapshot().session)
+  await deferred.drain()
+  const reloadedDeferred = new MonitorQueue(deferredDir, () => now)
+  await reloadedDeferred.init()
+  assert.equal(reloadedDeferred.snapshot().records.length, 50, 'drain flushes all deferred enqueues to disk')
+
+  const byteCheck = new MonitorQueue(join(root, 'byte-check'), () => now, monitorBytes([batchRecords[0], batchRecords[1], row]) + 20)
+  await byteCheck.init(now)
+  await byteCheck.enqueue(batchRecords[0])
+  await byteCheck.enqueue(batchRecords[1])
+  await byteCheck.enqueue(row)
+  await byteCheck.enqueue(batchRecords[2])
+  await byteCheck.enqueue(diagnostic())
+  assert.equal(
+    (byteCheck as any).recordsArrayBytes(),
+    monitorBytes(byteCheck.snapshot().records),
+    'incremental byte accounting must match monitorBytes(records) exactly after evictions'
+  )
   console.log('cloud monitor queue, recovery, identity refresh: passed')
 } finally { await rm(root, { recursive: true, force: true }) }

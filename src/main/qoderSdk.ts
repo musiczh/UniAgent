@@ -12,8 +12,18 @@ export interface QoderSdkLaunch {
   initializeTimeoutMs?: number
 }
 
+export const QODER_INITIALIZE_TIMEOUT_MS = 60_000
+const MAX_QODER_INITIALIZE_TIMEOUT_MS = 2_147_483_647
+
+function normalizeQoderInitializeTimeoutMs(timeoutMs?: number): number {
+  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) return QODER_INITIALIZE_TIMEOUT_MS
+  return Math.min(MAX_QODER_INITIALIZE_TIMEOUT_MS, Math.max(1, Math.round(timeoutMs)))
+}
+
 export class QoderSdkClient extends SdkWorkerClient {
-  constructor(launch: QoderSdkLaunch) { super({ ...launch, closeTimeoutMs: 15_000 }, 'Qoder', 'qoderSdkWorker') }
+  constructor(launch: QoderSdkLaunch) {
+    super({ ...launch, initializeTimeoutMs: normalizeQoderInitializeTimeoutMs(launch.initializeTimeoutMs), closeTimeoutMs: 15_000 }, 'Qoder', 'qoderSdkWorker')
+  }
 }
 
 export function qoderAuth(sdk: Pick<typeof import('@qoder-ai/qoder-agent-sdk'), 'DEFAULT_ACCESS_TOKEN_ENV_VAR' | 'accessToken' | 'qodercliAuth'>, env: NodeJS.ProcessEnv) {
@@ -29,21 +39,12 @@ export function qoderToolCall(name: string, input: Record<string, unknown>): { n
   return { name, input }
 }
 
-type QoderMcpInitialization = Pick<Query, 'initializationResult' | 'setModel' | 'mcpServerStatus'> & {
-  setMcpServers?: (servers: Record<string, import('@qoder-ai/qoder-agent-sdk').McpServerConfigForProcessTransport>) => Promise<unknown>
-}
-
-export async function initializeQoderQuery(query: QoderMcpInitialization,
-  model?: string, mcpServers?: Options['mcpServers'], strictMcpConfig = false): Promise<Awaited<ReturnType<Query['initializationResult']>>> {
+export async function initializeQoderQuery(
+  query: Pick<Query, 'initializationResult' | 'setModel'>,
+  model?: string
+): Promise<Awaited<ReturnType<Query['initializationResult']>>> {
   const result = await query.initializationResult()
   if (model) await query.setModel(model)
-  if (model || mcpServers && Object.keys(mcpServers).length || strictMcpConfig) {
-    if (typeof query.setMcpServers !== 'function') throw new Error('当前 Qoder SDK 无法在初始化后连接支持提问的 MCP 服务')
-    const native = strictMcpConfig ? {} : Object.fromEntries((await query.mcpServerStatus())
-      .filter(server => server.status !== 'disabled' && server.config && server.config.type !== 'sdk')
-      .map(server => [server.name, server.config!]))
-    await query.setMcpServers({ ...native, ...mcpServers })
-  }
   return result
 }
 
@@ -51,7 +52,8 @@ export async function qoderDaemonRequest(daemon: Daemon, method: string, args?: 
   switch (method) {
     case 'auth': return daemon.auth()
     case 'account': return daemon.accountInfo()
-    case 'models': return daemon.getModels({ fetchStrategy: 'live' })
+    case 'models': return daemon.getModels({ fetchStrategy: 'live',
+      ...(Array.isArray(args?.outerProviders) && args.outerProviders.length ? { outerProviders: args.outerProviders.filter((id: unknown) => typeof id === 'string') } : {}) })
     case 'usage': return daemon.getUsageInfo()
     case 'byok.list': return daemon.listByokConfigs()
     case 'byok.providers': return daemon.getByokConfig()
@@ -68,7 +70,7 @@ export function qoderRegionForBin(bin: string): QoderRegion {
 }
 
 
-export function qoderPermission(mode: PermissionMode | undefined): Options['permissionMode'] {
+export function qoderPermission(mode: PermissionMode = 'full-access'): Options['permissionMode'] {
   switch (mode) {
     case 'ask': return 'default'
     case 'auto-edit': return 'acceptEdits'
@@ -85,8 +87,10 @@ export function projectQoderModels(models: ModelInfo[]): ModelDef[] {
     const levels = m.efforts || Object.keys(enabled?.efforts || {})
     const efforts = levels.filter((e): e is NonNullable<ModelDef['defaultEffort']> => ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(e))
     const preferred = m.defaultEffort || Object.entries(enabled?.efforts || {}).find(([, value]) => value.is_default)?.[0]
+    const priceFactor = typeof m.priceFactor === 'number' && Number.isFinite(m.priceFactor) && m.priceFactor >= 0 ? m.priceFactor : m.isFree === true ? 0 : undefined
     return { id: m.value, label: m.displayName || m.value, efforts,
       defaultEffort: efforts.find(e => e === preferred) || efforts[0], imageInput: m.isVl === true,
+      ...(priceFactor !== undefined ? { pricing: { kind: 'credits-multiplier' as const, multiplier: priceFactor } } : {}),
       contextWindow: m.defaultContextWindow || Object.values(m.context_config || {}).find(v => v.is_default)?.token_count || m.maxInputTokens,
       qoderContextWindows: m.availableContextWindows || Object.values(m.context_config || {}).map(v => v.token_count),
       qoderThinkingDisabled: m.supportsDisabled === true || !!m.thinking_config?.disabled }
@@ -105,7 +109,7 @@ export function qoderLaunch(bin: string, config: SessionConfig, instructions: st
     includePartialMessages: true, includeHookEvents: true, includeShellProgress: true,
     settingSources: review ? [] : ['user', 'project', 'local'], enableFileCheckpointing: true,
     ...(review ? { settings: { disableAllHooks: true }, strictMcpConfig: true } : {}),
-    permissionMode: qoderPermission(config.permissionMode), allowDangerouslySkipPermissions: config.permissionMode === 'full-access',
+    permissionMode: qoderPermission(config.permissionMode), allowDangerouslySkipPermissions: (config.permissionMode || 'full-access') === 'full-access',
     systemPrompt: { type: 'preset', preset: 'qodercli', append: instructions },
     model: config.model, resume, additionalDirectories: config.additionalDirectories,
     planMode: config.collaborationMode === 'plan', skills: role?.skills,
@@ -122,6 +126,6 @@ export async function qoderOperation(bin: string, method: string, args?: unknown
   const { nativeCredentialEnv } = await import('./agentSetupCredentials.ts')
   const client = new QoderSdkClient({ region, operationOnly: method !== 'mcp', options: {
     pathToQoderCLIExecutable: bin, cwd, tools: [], persistSession: false, settingSources: ['user'], env: { ...process.env, ...nativeCredentialEnv(region === 'cn' ? 'qoder-cn' : 'qoder'), ...env }
-  }, initializeTimeoutMs: 30_000 })
+  } })
   try { await client.ready; return await client.request(method, args) } finally { await client.close() }
 }

@@ -6,7 +6,7 @@ import { EventStream } from '../src/renderer/components/EventStream.tsx'
 import type { UAEvent } from '../src/shared/types.ts'
 
 // DOMPurify 依赖浏览器 DOM；SSR 下直透（同 test/process-timeline.tsx）。
-Object.assign(DOMPurify, { sanitize: (html: string) => html })
+Object.assign(DOMPurify, { sanitize: (html: string) => html, addHook: () => {}, removeHook: () => {} })
 
 // 展开的工作步骤，其旁白标题（Markdown）也可点击收起；拖选文字时不收起。
 // SSR 下保留 EventStream/ProcessStepRow 的 useState 槽位，直接调用标题 div 的

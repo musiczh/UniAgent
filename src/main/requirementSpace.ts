@@ -22,7 +22,7 @@ export interface RequirementSnapshot {
   operations: Record<string, { fingerprint: string; revision: string }>
   projectionStatus?: 'ready' | 'pending'
 }
-export interface RequirementCursor { throughSeq: number; completedSeq: number; processedSeq: number; processedOffset?: number; origin: 'user' | 'team'; status: 'pending' | 'synced' | 'interrupted' }
+export interface RequirementCursor { throughSeq: number; completedSeq: number; processedSeq: number; processedOffset?: number; origin: 'user' | 'team'; status: 'pending' | 'synced' | 'interrupted'; syncedUpdatedAt?: number }
 export interface RequirementSync { sessions: Record<string, RequirementCursor>; background?: { status: 'pending' | 'unsupported' | 'failed' | 'synced'; reason?: string } }
 export interface RequirementAccess {
   readOnly?: boolean
@@ -273,7 +273,7 @@ export async function requirementSync(r: Requirement): Promise<RequirementSync> 
     if (!state.sessions && state.turns && typeof state.turns === 'object') return { sessions: {} }
     if (!state.sessions || typeof state.sessions !== 'object' || Array.isArray(state.sessions)) throw new Error('需求同步游标损坏，未重置数据')
     for (const cursor of Object.values(state.sessions) as RequirementCursor[]) {
-      if (!cursor || !Number.isInteger(cursor.throughSeq) || cursor.throughSeq < 0 || !Number.isInteger(cursor.processedSeq) || cursor.processedSeq < -1 || cursor.processedSeq > cursor.throughSeq || !Number.isInteger(cursor.completedSeq) || cursor.completedSeq < -1 || cursor.completedSeq > cursor.throughSeq || !Number.isInteger(cursor.processedOffset ?? 0) || (cursor.processedOffset ?? 0) < 0 || !['user','team'].includes(cursor.origin) || !['pending','synced','interrupted'].includes(cursor.status)) throw new Error('需求同步游标损坏，未重置数据')
+      if (!cursor || !Number.isInteger(cursor.throughSeq) || cursor.throughSeq < 0 || !Number.isInteger(cursor.processedSeq) || cursor.processedSeq < -1 || cursor.processedSeq > cursor.throughSeq || !Number.isInteger(cursor.completedSeq) || cursor.completedSeq < -1 || cursor.completedSeq > cursor.throughSeq || !Number.isInteger(cursor.processedOffset ?? 0) || (cursor.processedOffset ?? 0) < 0 || (cursor.syncedUpdatedAt !== undefined && (typeof cursor.syncedUpdatedAt !== 'number' || !Number.isFinite(cursor.syncedUpdatedAt) || cursor.syncedUpdatedAt < 0)) || !['user','team'].includes(cursor.origin) || !['pending','synced','interrupted'].includes(cursor.status)) throw new Error('需求同步游标损坏，未重置数据')
     }
     return state
   } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { sessions: {} }; throw error }

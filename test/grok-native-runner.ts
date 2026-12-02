@@ -3,15 +3,27 @@ import { mock } from 'node:test'
 import { mkdtemp, writeFile, readFile, rm, chmod } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { deflateSync } from 'node:zlib'
 import { GrokACPRunner } from '../src/main/grokACPRunner.ts'
 import { ACPTimeoutError } from '../src/main/acp/acpConnection.ts'
 import type { AgentDef, UAEvent } from '../src/shared/types.ts'
+
+function png(width:number,height:number):Buffer {
+  const chunk=(type:string,data:Buffer) => {
+    const content=Buffer.concat([Buffer.from(type),data]); let crc=0xffffffff
+    for(const byte of content){crc^=byte;for(let bit=0;bit<8;bit++)crc=(crc>>>1)^((crc&1)?0xedb88320:0)}
+    const result=Buffer.alloc(data.length+12);result.writeUInt32BE(data.length);content.copy(result,4);result.writeUInt32BE((crc^0xffffffff)>>>0,result.length-4);return result
+  }
+  const header=Buffer.alloc(13);header.writeUInt32BE(width);header.writeUInt32BE(height,4);header[8]=8;header[9]=2
+  return Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),chunk('IHDR',header),chunk('IDAT',deflateSync(Buffer.alloc((width*3+1)*height))),chunk('IEND',Buffer.alloc(0))])
+}
+const declaredImageModels=[{value:'grok-4.7',name:'Grok 4.7'},{value:'grok-4.7-build-fast',name:'Grok 4.7 Build Fast'},{value:'grok-4.6',name:'Grok 4.6'},{value:'grok-4.5',name:'Grok 4.5'}]
 
 async function until(predicate:()=>boolean):Promise<void> {
   const end=Date.now()+2500
   while(!predicate()){if(Date.now()>end)throw new Error('Grok fixture condition timed out');await new Promise(r=>setTimeout(r,10))}
 }
-async function fixture(scenario:Record<string,unknown>, action:(runner:GrokACPRunner,events:UAEvent[],frames:()=>Promise<any[]>)=>Promise<void>,probe=true):Promise<void> {
+async function fixture(scenario:Record<string,unknown>, action:(runner:GrokACPRunner,events:UAEvent[],frames:()=>Promise<any[]>,root:string)=>Promise<void>,probe=true):Promise<void> {
   const root=await mkdtemp(join(tmpdir(),'ua-grok-native-runner-')),log=join(root,'frames.jsonl'),state=join(root,'state.json'),bin=join(root,'grok.cjs')
   await writeFile(state,JSON.stringify({sessions:[]}))
   await writeFile(bin,`#!${process.execPath}\nrequire(${JSON.stringify(resolve('test/fixtures/fake-grok.cjs'))})\n`);await chmod(bin,0o700)
@@ -19,7 +31,7 @@ async function fixture(scenario:Record<string,unknown>, action:(runner:GrokACPRu
   const runner=new GrokACPRunner('local',{n:0},agent,{agentId:'grok',model:'grok-4.7',workdir:root,permissionMode:'ask'},undefined,
     {HOME:root,GROK_HOME:join(root,'.grok'),FAKE_GROK_LOG:log,FAKE_GROK_STATE:state,FAKE_GROK_SCENARIO:JSON.stringify({native:true,...scenario})})
   const events:UAEvent[]=[];runner.on('event',event=>events.push(event))
-  try {if(probe)await runner.probeSession(false);await action(runner,events,async()=>String(await readFile(log,'utf8')).trim().split('\n').map(line=>JSON.parse(line)))}
+  try {if(probe)await runner.probeSession(false);await action(runner,events,async()=>String(await readFile(log,'utf8')).trim().split('\n').map(line=>JSON.parse(line)),root)}
   finally {await runner.disposeAndWait();await rm(root,{recursive:true,force:true})}
 }
 
@@ -48,6 +60,41 @@ await fixture({nativeVersion:'1.0.78'},async(runner,events,frames)=>{
   assert.equal(changed.contract?.nativeGoal,true,'model refresh preserves native capabilities')
   assert.equal((await runner.updateConfig({...prior,model:'grok-4.7'})).contract?.imageAttachments,true)
   assert.equal(events.some(e=>e.payload.kind==='context'),false,'no bounded signal means no fabricated occupancy')
+})
+
+// Break caught: the native projection hard-coded image input to grok-4.7 and
+// ignored the standard ACP image declaration newer Grok CLIs publish for every
+// model, so switching models silently disabled image transport.
+await fixture({promptImages:true,models:declaredImageModels},async(runner,_events,frames,root)=>{
+  const probed=(await runner.probeSession(false)).contract
+  assert.equal(probed.imageAttachments,true)
+  assert.deepEqual(probed.models.map(model=>model.id),['grok-4.7','grok-4.7-build-fast','grok-4.6','grok-4.5'])
+  assert.ok(probed.models.every(model=>model.imageInput===true))
+  const prior=(runner as any).config
+  const fast=await runner.updateConfig({...prior,model:'grok-4.7-build-fast'})
+  assert.equal(fast.contract?.imageAttachments,true)
+  const imagePath=join(root,'declared.png'),bytes=png(32,16)
+  await writeFile(imagePath,bytes)
+  await runner.startTurn('image for build fast',[{kind:'image',path:imagePath,name:'declared.png',mime:'image/png'}])
+  const switched=await runner.updateConfig({...prior,model:'grok-4.6'})
+  assert.equal(switched.contract?.imageAttachments,true)
+  await runner.startTurn('image for 4.6',[{kind:'image',path:imagePath,name:'declared.png',mime:'image/png'}])
+  const prompts=(await frames()).filter(row=>row.kind==='inbound'&&row.frame?.method==='session/prompt')
+  assert.equal(prompts.length,2,'every switched model must actually send the image prompt')
+  for(const row of prompts) {
+    const images=(row.frame.params.prompt as any[]).filter(block=>block?.type==='image')
+    assert.equal(images.length,1)
+    assert.equal(images[0].mimeType,'image/png')
+    assert.equal(images[0].data,bytes.toString('base64'))
+  }
+  const contracts:any[]=[]
+  runner.on('contract',contract=>contracts.push(contract))
+  runner.dispose()
+  const disconnected=contracts.at(-1)
+  assert.equal(disconnected?.grokNative?.confirmed,false)
+  assert.equal(disconnected?.nativeGoal,false,'disconnect still revokes the unconfirmed native extensions')
+  assert.equal(disconnected?.imageAttachments,true,'disconnect must not clear the standard ACP image declaration')
+  assert.ok(disconnected?.models.every((model:any)=>model.imageInput===true))
 })
 
 // Break caught: the meter stayed at 0 for the whole turn because Grok's live

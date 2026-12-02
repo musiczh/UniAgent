@@ -10,11 +10,11 @@ import {
   type NativeCapabilitySnapshot
 } from '@shared/nativeCapabilities'
 
-export function useSessionAttention(sessionId: string | null): void {
+export function useSessionAttention(sessionId: string | null, transcriptSessionId: string | null = sessionId): void {
   useEffect(() => {
     const isReading = (): boolean => document.visibilityState !== 'hidden' && document.hasFocus()
     const report = (): void => {
-      void window.uniagent.setBadgeVisibleSession(sessionId).catch(error => console.warn('[session-badge]', error))
+      void window.uniagent.setBadgeVisibleSession(sessionId, transcriptSessionId).catch(error => console.warn('[session-badge]', error))
     }
     const read = (): void => { if (isReading()) report() }
     report()
@@ -24,7 +24,7 @@ export function useSessionAttention(sessionId: string | null): void {
       window.removeEventListener('focus', read)
       document.removeEventListener('visibilitychange', read)
     }
-  }, [sessionId])
+  }, [sessionId, transcriptSessionId])
 }
 
 export function useAgentPreferences(): PrefsData | null {
@@ -563,28 +563,46 @@ export function retainAttachmentPreviews(
 
 /** Give native <details> menus the expected outside-click and Escape behavior. */
 export function useDismissableDetails(
-  root: RefObject<HTMLElement>
+  root: RefObject<HTMLElement>,
+  onDismiss?: () => void
 ): void {
+  const onDismissRef = useRef(onDismiss)
+  onDismissRef.current = onDismiss
   useEffect(() => {
-    const onPointerDown = (event: PointerEvent): void => {
-      closeOpenDetails(root.current, event.target as Node)
+    const dismissOutside = (event: Event): void => {
+      if (closeOpenDetails(root.current, event)) onDismissRef.current?.()
     }
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') closeOpenDetails(root.current)
+      if (event.key === 'Escape' && closeOpenDetails(root.current)) onDismissRef.current?.()
     }
-    document.addEventListener('pointerdown', onPointerDown)
-    document.addEventListener('keydown', onKeyDown)
+    document.addEventListener('pointerdown', dismissOutside, true)
+    document.addEventListener('mousedown', dismissOutside, true)
+    document.addEventListener('keydown', onKeyDown, true)
     return () => {
-      document.removeEventListener('pointerdown', onPointerDown)
-      document.removeEventListener('keydown', onKeyDown)
+      document.removeEventListener('pointerdown', dismissOutside, true)
+      document.removeEventListener('mousedown', dismissOutside, true)
+      document.removeEventListener('keydown', onKeyDown, true)
     }
   }, [root])
 }
 
-function closeOpenDetails(root: HTMLElement | null, keepTarget?: Node): void {
-  root?.querySelectorAll('details[open]').forEach((detail) => {
-    if (!keepTarget || !detail.contains(keepTarget)) detail.removeAttribute('open')
+function closeOpenDetails(root: HTMLElement | null, event?: Event): boolean {
+  if (!root) return false
+  const openDetails = new Set<HTMLDetailsElement>()
+  if (root instanceof HTMLDetailsElement && root.hasAttribute('open')) openDetails.add(root)
+  root.querySelectorAll<HTMLDetailsElement>('details[open]').forEach((detail) => openDetails.add(detail))
+  if (openDetails.size === 0) return false
+  const path = typeof event?.composedPath === 'function' ? event.composedPath() : undefined
+  const target = event?.target instanceof Node ? event.target : null
+  let closed = false
+  openDetails.forEach((detail) => {
+    const inside = path ? path.includes(detail) : target ? detail.contains(target) : false
+    if (!inside) {
+      detail.removeAttribute('open')
+      closed = true
+    }
   })
+  return closed
 }
 
 /** Turn an absolute path into an Attachment, guessing image vs file by ext. */

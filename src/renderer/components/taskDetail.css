@@ -42,7 +42,6 @@
 .task-decision-notices { flex:none; padding:12px 32px 0; }
 .task-decision-notices:empty { display:none; }
 .task-decision-notices>.scope-error { font-size:12px; }
-.task-current-error { color:var(--amber); background:var(--bg-elev); border:1px solid var(--border); border-radius:8px; padding:12px; font-size:13px; line-height:1.8; white-space:pre-wrap; }
 .task-decision-extra { flex:none; padding:0 32px; max-height:40vh; overflow:auto; }
 .session-task-content .plan-bar:has(>.task-decision-actions) { display:flex; justify-content:center; align-items:stretch; flex-wrap:wrap; }
 .task-decision-actions { display:flex; gap:8px; justify-content:center; flex-wrap:wrap; }

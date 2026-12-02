@@ -113,9 +113,14 @@ export type SessionStatus =
   | 'idle'
   | 'archived'
 
+export type ModelPricing =
+  | { kind: 'credits-multiplier'; multiplier: number }
+  | { kind: 'usd-per-mtok'; input: number; output: number; cachedInput?: number; cacheWrite?: number }
+
 /** A selectable model with its real per-model reasoning-effort support. */
 export interface ModelDef {
   nikaHealth?: { status: 'available' | 'degraded' | 'service_down' | 'admin_disabled' | 'unknown'; checkedAt?: number }
+  pricing?: ModelPricing
   /** Selection key; supplemental Codex keys are decoded before protocol calls. */
   id: string
   /** Human-facing label (may differ from id, e.g. codex display_name). */
@@ -160,13 +165,18 @@ export interface ModelDef {
 }
 
 /** A built-in or custom agent definition. */
+export interface AgentCommandMeta {
+  name: string
+  description?: string
+}
+
 export interface AgentDef {
   id: string
   name: string
   /** Executable name resolved on PATH, or absolute path. */
   bin: string
   /** Which built-in adapter drives this agent. */
-  adapter: 'codex' | 'traex' | 'claude' | 'grok' | 'kimi' | 'deepseek' | 'mcode' | 'zcode' | 'nika' | 'qoder' | 'generic'
+  adapter: 'codex' | 'traex' | 'claude' | 'grok' | 'kimi' | 'deepseek' | 'mcode' | 'zcode' | 'nika' | 'qoder' | 'antigravity' | 'stepcode' | 'generic'
   icon: string
   builtin: boolean
   /** Capability manifest — UI collapses config accordingly. */
@@ -227,10 +237,12 @@ export interface AgentDef {
     additionalDirectoriesResume?: boolean
     /** Slash commands advertised by the live protocol session. */
     commands?: string[]
+    /** Slash command metadata (name + optional description) when advertised by the provider. */
+    commandDetails?: AgentCommandMeta[]
     /** Collaboration modes advertised by the live protocol session. */
     collaborationModes?: CollaborationModeId[]
     /** `acp` for protocol-native providers such as Grok. */
-    protocol?: 'sdk' | 'acp' | 'web' | 'app-server' | 'stream-json' | 'exec' | 'zcode-protocol'
+    protocol?: 'sdk' | 'acp' | 'web' | 'app-server' | 'stream-json' | 'exec' | 'zcode-protocol' | 'step-rpc'
   }
   /** Real, per-model list (populated from the CLI's model cache at detect time). */
   models: ModelDef[]
@@ -241,6 +253,8 @@ export interface AgentDef {
   nika?: NikaSnapshot
   /** MiniMax Code 账号区域，决定额度控制台的站点域名。 */
   mcode?: { region: 'cn' | 'global' }
+  /** Step Code 账号区域与接入方式，决定端点、额度与控制台。 */
+  stepcode?: { region: 'cn' | 'global'; accessMode: 'step_plan' | 'platform'; profile?: string }
   version?: string
   lifecycle?: AgentLifecycleState
   /** Installed but unable to satisfy the production protocol contract. */
@@ -259,6 +273,7 @@ export interface AgentLifecycleState {
   detectionPhase?: 'preparing' | 'recovering'
   /** Detection failures survive independent update checks until a successful re-probe. */
   detectionError?: string
+  detectionErrorSummary?: string
   lastReadyAt?: number
   auth: 'unknown' | 'authenticated' | 'required' | 'error'
   health: 'unknown' | 'healthy' | 'unhealthy'
@@ -289,6 +304,7 @@ export const DEFAULT_ENABLED_AGENT_IDS = (['codex', 'traex'] as const).filter(id
 export interface AppSettings {
   sessionRecovery?: import('./sessionRecovery').RecoverySettings
   schemaVersion: 1
+  permissionDefaultsVersion?: number
   autoUpdateAgentsOnLaunch: boolean
   /** Update enabled Agent CLIs after five minutes without pending or active work; default false. */
   autoUpdateAgentsWhenIdle?: boolean
@@ -410,6 +426,7 @@ export interface TaskTitleMetadata {
   attempts: number
   nextEligibleAt?: number
   lastErrorCode?: string
+  recoveryAttempted?: boolean
   generator?: TaskTitleGeneratorRef
   generatedAt?: number
   seed?: TaskTitleSeed
@@ -486,10 +503,7 @@ export interface FeishuGroupChat {
 }
 
 /**
- * 需求4 — session ↔ Feishu 话题(thread) mapping, persisted to
- * `~/.uniagent/feishu-threads.json`. One session binds one thread; every later
- * push replies into the same thread. `lastPushedSeq` is the水位 used to dedupe
- * (only terminal events past the水位 are pushed).
+ * One Feishu topic bound to a Session. Each topic has its own delivery cursor.
  */
 export interface FeishuThreadLink {
   sessionId: string
@@ -510,6 +524,8 @@ export interface FeishuThreadLink {
   rootTitleRetryAt?: number
   /** Feishu thread_id, back-filled after the first reply_in_thread. */
   threadId?: string
+  /** Only events from this point on are eligible for recovery in this topic. */
+  boundAt?: number
   /** High-water mark of already-pushed event seq (dedupe). */
   lastPushedSeq: number
   /** The approval/question request id currently awaiting an answer in the thread. */
@@ -672,6 +688,21 @@ export interface TurnBubbleInput {
 }
 
 /**
+ * Why a turn ended before producing its final answer. `user` = the user pressed
+ * stop, `error` = a terminal runtime error, `exception` = an abnormal provider
+ * stop reason (quota/token/request limits, refusal), `unexpected` = the process
+ * vanished, the app restarted, or a native cancel nobody attributed.
+ */
+export type TurnInterruptionKind = 'user' | 'error' | 'exception' | 'unexpected'
+
+/** Persisted + wire shape of a turn interruption (renderer folds it into 正文). */
+export interface TurnInterruption {
+  kind: TurnInterruptionKind
+  reason?: string
+  detail?: string
+}
+
+/**
  * Small, bounded UI snapshot for a submitted user turn. Native provider
  * histories do not consistently retain attachments, MCP selections, or slash
  * commands, so SessionStore keeps these decorations alongside session metadata.
@@ -679,6 +710,10 @@ export interface TurnBubbleInput {
 export interface SubmittedUserMessage {
   clientTurnKey?: string
   routedInputId?: string
+  /** Native turn identity (ZCode turnId / provider turn id) for paginated history windows. */
+  nativeTurnId?: string
+  /** ZCode native delivery identity; stable when only a later history window is reloaded. */
+  sourceCommandId?: string
   automaticRecovery?: string
   /** Assistant-only original input, separate from the native memory context. */
   assistantText?: string
@@ -693,6 +728,9 @@ export interface SubmittedUserMessage {
   /** SHA-256 of the visible text; avoids duplicating prompts in sessions.json. */
   textHash: string
   acceptedAt: number
+  completedAt?: number
+  /** Recorded when this turn ended without a final answer (see TurnInterruptionKind). */
+  interruption?: TurnInterruption
   command?: ComposerCommand
   attachments?: Attachment[]
   nativeContext?: ResolvedNativeTurnContext
@@ -950,6 +988,7 @@ export function isCrossForkSourceAgent(
  * they must not be read solely from the process-wide AgentDef.
  */
 export interface SessionAgentContract {
+  startupSystemPrompt?: boolean
   grokNative?: GrokNativeContract
   models: ModelDef[]
   currentModelId?: string
@@ -976,6 +1015,7 @@ export interface SessionAgentContract {
   additionalDirectoriesNew?: boolean
   additionalDirectoriesResume?: boolean
   commands: string[]
+  commandDetails?: AgentCommandMeta[]
   collaborationModes?: CollaborationModeId[]
 }
 
@@ -1026,6 +1066,8 @@ export interface Session {
   promptContext?: import('./promptContext').SessionPromptContext
   /** Router's bounded, immutable first-initialization supplement. */
   initialRequirementContext?: string
+  /** One-time context carried into a new native session after a provider switch. */
+  providerSwitchHandoff?: import('./providerSwitch').ProviderSwitchHandoff
   quickReplies?: import('./quickReplies').QuickReply[]
   taskState?: import('./taskLifecycle').TaskStateSummary
   taskMetadata?: TaskTitleMetadata
@@ -1040,7 +1082,7 @@ export interface Session {
   assistantEndReason?: 'new' | 'clear'
   id: string
   /** Managed team seat: ordinary session mutation routes must respect this binding. */
-  teamBinding?: { teamProjectId: string; memberId: string }
+  teamBinding?: { teamProjectId: string; memberId: string; isLeader?: boolean }
   title: string
   config: SessionConfig
   status: SessionStatus
@@ -1180,6 +1222,7 @@ export function agentForSession(agent: AgentDef, session?: Session | null): Agen
       ...agent.capabilities,
       ...(agent.adapter === 'nika' ? { attachments: contract.imageAttachments } : {}),
       ...(agent.adapter === 'zcode' ? { modelSelect: contract.models.length > 0, reasoningEffort: contract.models.some(model => (model.thinkingOptions?.length ?? 0) > 0) } : {}),
+      ...(agent.adapter === 'antigravity' ? { reasoningEffort: (contract.models.find(model => model.id === contract.currentModelId)?.efforts.length ?? 0) > 0 } : {}),
       permissionModes: contract.permissionModes,
       imageAttachments: contract.imageAttachments,
       fileAttachments: contract.fileAttachments,
@@ -1202,6 +1245,7 @@ export function agentForSession(agent: AgentDef, session?: Session | null): Agen
       additionalDirectoriesNew: contract.additionalDirectoriesNew ?? agent.capabilities.additionalDirectoriesNew,
       additionalDirectoriesResume: contract.additionalDirectoriesResume ?? agent.capabilities.additionalDirectoriesResume,
       commands: contract.commands,
+      commandDetails: contract.commandDetails ?? agent.capabilities.commandDetails,
       collaborationModes: contract.collaborationModes
     }
   }
@@ -1705,6 +1749,8 @@ export interface Project {
   createdAt: number
   updatedAt: number
   isDefault?: boolean
+  /** Archived projects stay readable but are hidden from creation pickers. */
+  archived?: boolean
 }
 
 export interface ProjectInput {
@@ -1872,8 +1918,9 @@ export interface AutomationEditPatch {
   /** New schedule expression (rrule). */
   schedule?: string
   weekdayOnly?: boolean
-  model?: string
-  reasoningEffort?: ReasoningEffort
+  model?: string | null
+  reasoningEffort?: ReasoningEffort | null
+  status?: 'active' | 'paused'
 }
 
 export interface NativeAutomationInput {
@@ -1884,7 +1931,7 @@ export interface NativeAutomationInput {
   schedule: string
   agentId: string
   projectId?: string
-  permissionMode: PermissionMode
+  permissionMode?: PermissionMode
   model?: string
   reasoningEffort?: ReasoningEffort
 }
@@ -1950,6 +1997,7 @@ export interface AgentPref {
 export interface PrefsData {
   lastByAgent: Record<string, AgentPref>
   lastAgentId?: string
+  permissionDefaultsVersion?: number
 }
 
 /** IPC channel names. */
@@ -2000,6 +2048,8 @@ export const IPC = {
   openExternal: 'shell:openExternal',
   // Doc1 需求3: adjust model/effort/permission between turns.
   updateSessionConfig: 'session:updateConfig',
+  providerSwitchPreflight: 'session:providerSwitchPreflight',
+  providerSwitchExecute: 'session:providerSwitchExecute',
   // Doc2: session persistence + resume from native history.
   listAgentHistory: 'history:list',
   importSession: 'history:import',
@@ -2050,6 +2100,8 @@ export const IPC = {
   createProject: 'projects:create',
   updateProject: 'projects:update',
   deleteProject: 'projects:delete',
+  setProjectArchived: 'projects:setArchived',
+  projectsChanged: 'projects:changed',
   // Doc11: self-test the injected handoff MCP server (verification harness).
   handoffSelfTest: 'handoff:selfTest',
   // Doc3: respond to server→client questions / approvals.
@@ -2161,6 +2213,8 @@ export const IPC = {
   claudeRateLimitsChanged: 'claudeRateLimits:changed',
   getGrokQuota: 'grokQuota:get',
   getAgentQuota: 'agentQuota:get',
+  getCachedAgentQuotas: 'agentQuota:cached',
+  agentQuotaChanged: 'agentQuota:changed',
   // 需求4（飞书 Bot 远程驱动）: one-click install wizard (streamed progress) +
   // live status query, plus a main→renderer push for install/connection updates.
   feishuInstall: 'feishu:install',

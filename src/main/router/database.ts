@@ -153,9 +153,11 @@ export class RouterDatabase {
     const previous = this.request(id)
     if (!previous || previous.version !== expectedVersion) throw new Error('router_revision_conflict')
     const now = Date.now()
+    const recordsRoutingConfig = previous.state === 'queued' && (patch.state === 'routing' ||
+      patch.state === 'queued' && patch.autoRecovery?.phase === 'routing' && patch.autoRecovery.attempts > 0)
     const next: RouterRequest = { ...previous, ...structuredClone(patch), requestId: id, prompt: previous.prompt,
       attachments: previous.attachments, scope: previous.scope,
-      config: previous.state === 'queued' && patch.state === 'routing' && patch.config ? structuredClone(patch.config) : previous.config,
+      config: recordsRoutingConfig && patch.config ? structuredClone(patch.config) : previous.config,
       createdAt: previous.createdAt, version: expectedVersion + 1, updatedAt: now }
     if (patch.state === 'queued' && ['needs_input','failed','cancelled'].includes(previous.state)) next.queuedAt = this.nextQueuedAt()
     next.timing = requestTiming(previous, next, now)

@@ -316,9 +316,6 @@
 :root[data-color-theme] { color-scheme: var(--scheme); }
 :root[data-color-theme] body:not(.detached-detail), :root[data-color-theme] body:not(.detached-detail) #root { background: var(--bg); color: var(--text); }
 :root[data-color-theme] .sidebar { background: var(--sidebar-bg, var(--bg-elev)); }
-:root[data-color-theme] .user-msg .bubble { background: var(--bubble); color: var(--on-bubble); }
-:root[data-color-theme] .user-msg .bubble-capability-chips .capability-chip,
-:root[data-color-theme] .bubble-comment-note { color: var(--on-bubble); }
 :root[data-color-theme] .agent-md strong,
 :root[data-color-theme] .goal-status-title,
 :root[data-color-theme] .sl-group-pin.pinned { color: var(--text); }

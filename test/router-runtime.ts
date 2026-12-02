@@ -41,13 +41,25 @@ try {
     assert.deepEqual(tools.map((row: any) => row.name), ['router_query', 'router_assign_task'])
     const assignment = tools.find((row: any) => row.name === 'router_assign_task')
     assert.deepEqual(assignment.inputSchema.required, ['requestId','version','action','reason'])
-    assert.deepEqual(assignment.inputSchema.allOf.map((row: any) => row.then.required), [['taskId'],['requirementId'],['projectId'],['requirementName'],['clarification','clarificationOptions']])
+    for (const tool of tools) {
+      assert.equal(tool.inputSchema.type, 'object')
+      for (const composition of ['allOf', 'anyOf', 'oneOf']) assert.equal(tool.inputSchema[composition], undefined,
+        `${tool.name} must publish its root fields directly: TraeX converts conditional allOf branches to unknown intersections`)
+      assert.ok(tool.inputSchema.properties.requestId)
+    }
+    assert.match(assignment.inputSchema.properties.taskId.description, /reuse_task/)
+    assert.match(assignment.inputSchema.properties.requirementId.description, /create_task_in_requirement/)
+    assert.match(assignment.inputSchema.properties.projectId.description, /create_task_in_space.*create_requirement_and_task/)
+    assert.match(assignment.inputSchema.properties.requirementName.description, /create_requirement_and_task/)
+    assert.match(assignment.inputSchema.properties.clarification.description, /clarify/)
     assert.equal(assignment.inputSchema.properties.clarificationOptions.maxItems,6)
     assert.deepEqual(assignment.inputSchema.properties.clarificationOptions.items.required,['label'])
     assert.equal(assignment.inputSchema.properties.scopeAssessment, undefined, 'the removed optional assessment fields are not advertised')
     assert.equal(assignment.inputSchema.properties.reuseAssessment, undefined)
     const queryTool = tools.find((row: any) => row.name === 'router_query')
     assert.deepEqual(queryTool.inputSchema.properties.mode.enum, ['catalog','object_detail','task_briefs','task_detail'])
+    assert.deepEqual(queryTool.inputSchema.required, ['requestId','mode'])
+    assert.equal(queryTool.inputSchema.properties.version, undefined, 'queries do not accept assignment versions')
     assert.equal(queryTool.inputSchema.properties.reference, undefined)
     response = receive()
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'router_query', arguments: {} } }) + '\n')
@@ -86,7 +98,7 @@ try {
       async request(method: string, params: any) {
         this.calls.push({ method, params })
         if (method === 'config/read') return { config: { mcp_servers: nativeServers } }
-        if (method === 'thread/start') return { thread: { id: 'fresh-native-' + adapter } }
+        if (method === 'thread/start') return { thread: { id: 'fresh-native-' + adapter }, model: params.model, modelProvider: params.modelProvider }
         if (method === 'turn/start') return { turn: { id: 'native-turn' } }
         return {}
       }

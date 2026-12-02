@@ -28,6 +28,8 @@ export default defineConfig({
           performanceWorker: resolve(__dirname, 'src/main/performanceWorker.ts'),
           cloudMonitorWorker: resolve(__dirname, 'src/main/cloudMonitorWorker.ts'),
           nativeTokenUsageWorker: resolve(__dirname, 'src/main/nativeTokenUsageWorker.ts'),
+          planQuotaWorker: resolve(__dirname, 'src/main/planQuotaWorker.ts'),
+          antigravityHistoryWorker: resolve(__dirname, 'src/main/antigravityHistoryWorker.ts'),
           codexSourceRouter: resolve(__dirname, 'src/main/codexSourceRouter.ts'),
           modelSourceGateway: resolve(__dirname, 'src/main/model-source-gateway/worker.ts')
         },

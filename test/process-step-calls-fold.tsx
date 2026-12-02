@@ -6,7 +6,7 @@ import { EventStream } from '../src/renderer/components/EventStream.tsx'
 import type { UAEvent } from '../src/shared/types.ts'
 
 // DOMPurify 依赖浏览器 DOM；SSR 下直透（同 test/process-step-title-collapse.tsx）。
-Object.assign(DOMPurify, { sanitize: (html: string) => html })
+Object.assign(DOMPurify, { sanitize: (html: string) => html, addHook: () => {}, removeHook: () => {} })
 
 // 同一工作步骤内的调用/思考条目超过 12 条时，默认只直读最后 12 条，更早的
 // 收进「更早的 N 条」折叠行；点击展开全部，再点收起。harness 同

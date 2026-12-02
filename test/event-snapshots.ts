@@ -64,4 +64,47 @@ const legacy = event(5000, 'context_compaction', 'success', 'legacy')
 assert.equal(withCompactionTiming(legacy), legacy, '没有开始时间时不推算历史耗时')
 assert.equal(withCompactionTiming({ ...legacy, ts: 900 }, compactStart).payload.durationMs, 0, '时钟回退时耗时不为负数')
 assert.equal(withCompactionTiming(events[0]), events[0], '普通事件保持原样')
+
+const multiSeg: UAEvent[] = []
+appendEventSnapshot(multiSeg, event(0, 'turn_started'))
+appendEventSnapshot(multiSeg, { ...event(1, 'agent_message', 'running', 'msg-1'), payload: { id: 'msg-1', turnId: 't', text: '过程旁白' } })
+appendEventSnapshot(multiSeg, { ...event(2, 'agent_message', 'success', 'msg-1'), payload: { id: 'msg-1', turnId: 't', text: '过程旁白' } })
+appendEventSnapshot(multiSeg, { ...event(3, 'agent_message', 'running', 'msg-2'), payload: { id: 'msg-2', turnId: 't', text: '最终答案' } })
+appendEventSnapshot(multiSeg, { ...event(4, 'agent_message', 'success', 'msg-1'), payload: { id: 'msg-1', turnId: 't', text: '过程旁白' } })
+appendEventSnapshot(multiSeg, { ...event(5, 'agent_message', 'success', 'msg-2'), payload: { id: 'msg-2', turnId: 't', text: '最终答案' } })
+const msgEvents = multiSeg.filter(e => e.type === 'agent_message')
+assert.deepEqual(msgEvents.map(e => e.payload.id), ['msg-1', 'msg-2'], 'replaying settled segment keeps original timeline order')
+assert.equal(multiSeg[1].seq, 1, 'settled segment stays at its original index and seq')
+assert.equal(msgEvents.at(-1)?.payload.id, 'msg-2')
+
+for (const terminalState of ['success', 'failed', 'cancelled'] as const) {
+  for (const kind of ['agent_message', 'reasoning'] as const) {
+    const settledBuf: UAEvent[] = []
+    appendEventSnapshot(settledBuf, event(0, 'turn_started'))
+    appendEventSnapshot(settledBuf, { ...event(1, kind, terminalState, 'k1'), payload: { id: 'k1', turnId: 't', text: '完整文本内容' } })
+    appendEventSnapshot(settledBuf, { ...event(2, kind, 'running', 'k1'), payload: { id: 'k1', turnId: 't', text: '完整' } })
+    assert.equal(settledBuf.length, 2, `lagging running ${kind} after ${terminalState} must not duplicate`)
+    assert.equal(settledBuf[1].state, terminalState, `lagging running ${kind} must not downgrade ${terminalState}`)
+    assert.equal(settledBuf[1].payload.text, '完整文本内容', `lagging running ${kind} must not truncate settled text`)
+  }
+}
+
+const planBuf: UAEvent[] = []
+appendEventSnapshot(planBuf, event(0, 'turn_started'))
+appendEventSnapshot(planBuf, { ...event(1, 'plan_update', 'success', 'plan-1'), payload: { id: 'plan-1', turnId: 't', steps: [{ text: 's1', status: 'completed' }] } })
+appendEventSnapshot(planBuf, { ...event(2, 'plan_update', 'running', 'plan-1'), payload: { id: 'plan-1', turnId: 't', steps: [{ text: 's1', status: 'completed' }, { text: 's2', status: 'in_progress' }] } })
+assert.equal(planBuf.length, 2, 'plan_update returning to running updates in place')
+assert.equal(planBuf[1].state, 'running')
+assert.equal(planBuf[1].payload.steps.length, 2)
+
+const crossBoundary: UAEvent[] = []
+appendEventSnapshot(crossBoundary, event(0, 'turn_started'))
+appendEventSnapshot(crossBoundary, { ...event(1, 'agent_message', 'success', 'shared-id'), payload: { id: 'shared-id', turnId: 't1', text: 'turn 1' } })
+appendEventSnapshot(crossBoundary, { ...event(2, 'agent_message', 'success', 'shared-id'), payload: { id: 'shared-id', turnId: 't2', text: 'different turnId' } })
+appendEventSnapshot(crossBoundary, event(3, 'turn_completed', 'success'))
+appendEventSnapshot(crossBoundary, { ...event(4, 'agent_message', 'success', 'shared-id'), payload: { id: 'shared-id', turnId: 't1', text: 'after turn_completed' } })
+appendEventSnapshot(crossBoundary, event(5, 'user_message'))
+appendEventSnapshot(crossBoundary, { ...event(6, 'agent_message', 'success', 'shared-id'), payload: { id: 'shared-id', turnId: 't1', text: 'after user_message' } })
+assert.equal(crossBoundary.filter(e => e.type === 'agent_message').length, 4, 'different turnId or across boundaries still appends new items')
+
 console.log('event-snapshots: ok; 10,000 streaming snapshots → 1')

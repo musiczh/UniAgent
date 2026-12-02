@@ -10,7 +10,9 @@ import { createServer } from 'vite'
 // conversation turns after restart; this fixture reproduces that shape.
 const home = await mkdtemp(join(tmpdir(), 'ua-claude-internal-'))
 const priorHome = process.env.HOME
+const priorUserData = process.env.UNIAGENT_USER_DATA
 process.env.HOME = home
+process.env.UNIAGENT_USER_DATA = join(home, '.uniagent-public')
 const sessionId = '22222222-2222-4222-8222-222222222222'
 const project = join(home, '.claude', 'projects', '-repo')
 await mkdir(project, { recursive: true })
@@ -18,6 +20,15 @@ const summary = 'This session is being continued from a previous conversation th
 await writeFile(join(project, `${sessionId}.jsonl`), [
   // A meta note can precede the first real prompt; it must never title the session.
   { type: 'user', isMeta: true, message: { content: '[Image: original 2560x1640, displayed at 2000x1281.]' } },
+  { type: 'cost-state', sessionId, totalCostUSD: 1.2 },
+  { type: 'atis-latch', atis: '', sessionId },
+  { type: 'mode', mode: 'normal', sessionId },
+  { type: 'api-request', sessionId, id: 'req-1' },
+  { type: 'api-request-blob', sessionId, hash: 'abc', message: {} },
+  { type: 'api-request-shape', sessionId, shapeHash: 'def' },
+  { type: 'tools-used', tools: ['Read'], sessionId },
+  { type: 'file-history-delta', messageId: 'm-1' },
+  { type: 'future-unhandled-claude-record', sessionId },
   { type: 'user', cwd: '/repo', message: { content: '第一轮真实消息' } },
   { type: 'assistant', message: { id: 'reply-1', stop_reason: 'end_turn', content: [{ type: 'text', text: '压缩前的回复' }] } },
   { type: 'system', subtype: 'compact_boundary', uuid: 'compact-boundary-1' },
@@ -30,9 +41,19 @@ await writeFile(join(project, `${sessionId}.jsonl`), [
 
 const server = await createServer({ root: process.cwd(), server: { middlewareMode: true }, appType: 'custom', logLevel: 'silent' })
 try {
-  const { listAgentHistory, loadSessionEvents } = await server.ssrLoadModule('/src/main/history.ts')
+  const [{ listAgentHistory, loadSessionEvents }, { diagnostics }] = await Promise.all([
+    server.ssrLoadModule('/src/main/history.ts'),
+    server.ssrLoadModule('/src/main/diagnostics.ts')
+  ])
+  diagnostics.clear()
 
   const history = await loadSessionEvents('claude', sessionId)
+  const unknownClaude = diagnostics.list().filter((entry) => entry.code === 'unknown_claude_record')
+  assert.deepEqual(
+    unknownClaude.map((entry) => entry.field),
+    ['future-unhandled-claude-record'],
+    'known Claude internal telemetry records must not emit unknown_claude_record diagnostics'
+  )
   const users = history.events.filter((event) => event.type === 'user_message')
   assert.deepEqual(
     users.map((event) => event.payload.text),
@@ -53,5 +74,7 @@ try {
 } finally {
   await server.close()
   process.env.HOME = priorHome
+  if (priorUserData === undefined) delete process.env.UNIAGENT_USER_DATA
+  else process.env.UNIAGENT_USER_DATA = priorUserData
   await rm(home, { recursive: true, force: true })
 }

@@ -4,6 +4,8 @@ import { dirname, join } from 'node:path'
 import type { AgentRole, PermissionMode, ReasoningEffort } from '../shared/types.ts'
 import { PERMISSION_MODE_IDS } from '../shared/types.ts'
 import { resolveUserDataHome } from './userData.ts'
+import { defaultPermissionForAgent } from '../shared/agentChoices'
+import { migrateStoredPermissionDefaults, PermissionDefaultsMigrationError } from './permissionDefaults'
 
 const PERMISSION_MODES = new Set<PermissionMode>(PERMISSION_MODE_IDS)
 const REASONING_EFFORTS = new Set<ReasoningEffort>([
@@ -42,14 +44,21 @@ export class RoleStore {
 
   list(): AgentRole[] {
     try {
-      if (!existsSync(this.file)) return []
+      if (!existsSync(this.file)) return migrateStoredPermissionDefaults(this.file, [], () => {})
       const raw: unknown = JSON.parse(readFileSync(this.file, 'utf8'))
       if (!Array.isArray(raw)) return []
+      migrateStoredPermissionDefaults(this.file, raw, items => {
+        for (const value of items) {
+          const role = parseAgentRole(value)
+          if (role) (value as AgentRole).permissionMode = defaultPermissionForAgent(role.agentId)
+        }
+      })
       return raw.flatMap((value) => {
         const role = parseAgentRole(value)
         return role ? [role] : []
       })
-    } catch {
+    } catch (error) {
+      if (error instanceof PermissionDefaultsMigrationError) throw error
       return []
     }
   }
@@ -89,7 +98,7 @@ export function prepareAgentRoleInput(input: AgentRole): AgentRole {
   if (!input || typeof input !== 'object') throw new TypeError('invalid_role')
   const suppliedId = typeof input.id === 'string' ? input.id.trim() : ''
   if (suppliedId && !ROLE_ID.test(suppliedId)) throw new TypeError('invalid_role_id')
-  const role = { ...input, id: suppliedId || `role_${randomUUID()}` }
+  const role = { ...input, id: suppliedId || `role_${randomUUID()}`, permissionMode: input.permissionMode ?? defaultPermissionForAgent(input.agentId) }
   const parsed = parseAgentRole(role)
   if (!parsed) throw new TypeError('invalid_role')
   return parsed
@@ -144,4 +153,16 @@ export function copyAgentRole(role: AgentRole): AgentRole {
       ? { toolPolicy: { mode: role.toolPolicy.mode, tools: [...role.toolPolicy.tools] } }
       : {})
   }
+}
+
+/**
+ * Team seats deliberately do not carry role-level Skills/tool restrictions:
+ * members always run with their Agent's default Skills and tools. Global roles
+ * keep those fields for standalone use; copies that enter a team are reduced.
+ */
+export function teamMemberRole(role: AgentRole): AgentRole {
+  const copy = copyAgentRole(role)
+  delete copy.skills
+  delete copy.toolPolicy
+  return copy
 }

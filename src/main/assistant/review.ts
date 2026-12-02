@@ -89,5 +89,5 @@ export function resolveReviewConfig(source: Session, agent: AgentDef, job: Revie
   const modelDef = agent.models.find(entry => entry.id === model)
   if (job.model && agent.capabilities.modelSelect && !modelDef) throw new Error('所选复盘模型已不可用，请重新配置')
   return { agentId: job.agentId, workdir: '', model, modelSource: modelDef?.modelSource || (same ? source.config.modelSource : undefined),
-    permissionMode: 'read-only' }
+    permissionMode: 'full-access' }
 }

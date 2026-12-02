@@ -90,8 +90,11 @@ function renderSettingsWithUpdate(appUpdate: AppUpdateState): ReactElement {
       const value = index === 0
         ? 'general'
         : index === 1 ? 'update'
-        // SettingsPanel's current top-level state order injects appUpdate at slot 15.
-        : index === 15
+        // SettingsPanel's top-level state order injects appUpdate at slot 17
+        // (category, detailView, diag, teams, teamUnavailableReasons, teamMemberUnavailableReasons,
+        //  teamError, roles, rolesError, presets, copied, logFilter, selectedDiagnostics, appConfig,
+        //  shortcutSaving, shortcutError, appVersion, appUpdate).
+        : index === 17
           ? appUpdate
           : typeof initial === 'function' ? (initial as () => unknown)() : initial
       return [value, () => {}]

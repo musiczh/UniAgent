@@ -36,7 +36,7 @@ let deniedRequests=0
 assert.throws(()=>findGithubRelease('v1.1.0',()=>{deniedRequests++;throw new Error('HTTP 403')}),/403/)
 assert.equal(deniedRequests,1,'authentication failures must stop instead of creating a duplicate draft')
 
-const ids=['codex','claude','grok','kimi','deepseek','mcode','zcode','qoder','nika','traex']
+const ids=['codex','claude','grok','kimi','deepseek','mcode','zcode','qoder','stepcode','antigravity','nika','traex']
 const now=Date.parse('2026-10-29T08:00:00Z')
 const report={sourceFingerprint:'fixture',checkedAt:new Date(now).toISOString(),agents:ids.map(id=>({id,status:'passed',beforeVersion:'1',latestVersion:'2',afterVersion:'2',latestSource:'https://example.com/versions',protocolSource:'https://example.com/protocol',checks:[{command:'isolated native protocol fixture',exitCode:0}]}))}
 validateCompatibility(report,'fixture',true,now)
@@ -47,6 +47,8 @@ for(const change of [r=>r.sourceFingerprint='other',r=>r.checkedAt=new Date(now-
 validateCompatibility({...report,agents:report.agents.filter(agent=>!['nika','traex'].includes(agent.id))},'fixture',false,now)
 assert.throws(()=>validateCompatibility({...report,agents:report.agents.filter(agent=>agent.id!=='nika')},'fixture',true,now),/incomplete: nika/)
 assert.throws(()=>validateCompatibility({...report,agents:report.agents.filter(agent=>agent.id!=='qoder')},'fixture',true,now),/incomplete: qoder/)
+assert.throws(()=>validateCompatibility({...report,agents:report.agents.filter(agent=>agent.id!=='antigravity')},'fixture',true,now),/incomplete: antigravity/)
+assert.throws(()=>validateCompatibility({...report,agents:report.agents.filter(agent=>agent.id!=='antigravity')},'fixture',false,now),/incomplete: antigravity/)
 const baselineRoot=await mkdtemp(join(tmpdir(),'ua-agent-baseline-'))
 try {
   const file=join(baselineRoot,'agentCompatibility.json'),original={deepseek:['0.2.2-rc.1'],grok:['1.0.62','1.0.77']}

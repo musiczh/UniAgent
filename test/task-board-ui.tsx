@@ -8,12 +8,12 @@ const result = await renderEventStream([], 'idle', 'task-board-ui', {
     const sessions=Array.from({length:75},(_,i)=>({id:'s'+i,title:'任务 '+i+' · 较长内容'.repeat(8),status:'idle',createdAt:i+1,config:{agentId:i===74?'company-agent':'codex',workdir:'/fixture',projectId:'p',requirementId:'r'}}));
     sessions.push({id:'wait',title:'需要用户决策',status:'awaiting-approval',createdAt:100,config:{agentId:'codex',workdir:'/fixture',projectId:'p',requirementId:'r'}},{id:'old',title:'已归档样例',status:'idle',archived:true,createdAt:1,config:{agentId:'codex',workdir:'/fixture',projectId:'p',requirementId:'r'}});
     sessions.push(...Array.from({length:35},(_,i)=>({id:'archive'+i,title:'归档任务 '+i,status:'idle',archived:true,createdAt:i+2,config:{agentId:'codex',workdir:'/fixture',projectId:'p',requirementId:'r'}})));
-    let offline=false,listener=()=>{},unreadBySession={};const calls=[],opened=[],openedRequirements=[];
+    let offline=false,listener=()=>{},unreadBySession={},sideUnreadBySession={};const calls=[],opened=[],openedRequirements=[];
     const decisions=id=>{const session=sessions.find(row=>row.id===id);return session.status==='error'?projectTaskDecisions(session,[{sessionId:id,seq:1,ts:1,type:'error',state:'failed',payload:{message:'需求文档写入等待超时，请稍后重试'}}]):[]};
     window.uniagent=new Proxy({getTaskBoard:async query=>{calls.push(query);if(offline)throw Error('offline');return projectTaskBoard(sessions,decisions,query,()=>true)},getEvents:async()=>[],getTaskDecisions:async()=>[],onTaskBoardChanged:cb=>{listener=cb;return()=>{listener=()=>{}}}}, {get:(t,k)=>k in t?t[k]:()=>()=>{}});
     const host=document.body.appendChild(document.createElement('div'));host.style.cssText='position:absolute;inset:0;width:1024px;height:640px;background:var(--bg);display:flex';
-    let root;const mount=(scoped=false,extra={})=>{root=createRoot(host);root.render(React.createElement(scoped?TaskBoardWorkspace:TaskBoard,{agents,projects:[{id:'p',name:'产品空间'}],requirements:[{id:'r',name:'样例需求'}],attentionBySession:browserTaskAttentionBySession(sessions,{},{}),unreadBySession,...(scoped?{requirementId:'r'}:{}),...extra,onOpenTask:id=>opened.push(id),onOpenRequirement:id=>openedRequirements.push(id),onCreate:()=>opened.push('new')}))};localStorage.clear();localStorage.setItem('ua.taskBoard.all.archiveList','false');localStorage.setItem('ua.taskBoard.r.archiveList','false');mount();
-    window.boardFixture={host,calls,opened,openedRequirements,mount,unmount:()=>root.unmount(),offline:()=>{offline=true;listener()},refresh:()=>{offline=false;listener()},replace:(rows,unread)=>{sessions.splice(0,sessions.length,...rows);unreadBySession=unread}};
+    let root;const mount=(scoped=false,extra={})=>{root=createRoot(host);root.render(React.createElement(scoped?TaskBoardWorkspace:TaskBoard,{agents,projects:[{id:'p',name:'产品空间'}],requirements:[{id:'r',name:'样例需求'}],attentionBySession:browserTaskAttentionBySession(sessions,{},{}),unreadBySession,sideUnreadBySession,...(scoped?{requirementId:'r'}:{}),...extra,onOpenTask:id=>opened.push(id),onOpenRequirement:id=>openedRequirements.push(id),onCreate:()=>opened.push('new')}))};localStorage.clear();localStorage.setItem('ua.taskBoard.all.archiveList','false');localStorage.setItem('ua.taskBoard.r.archiveList','false');mount();
+    window.boardFixture={host,calls,opened,openedRequirements,mount,unmount:()=>root.unmount(),offline:()=>{offline=true;listener()},refresh:()=>{offline=false;listener()},replace:(rows,unread,side)=>{sessions.splice(0,sessions.length,...rows);unreadBySession=unread;sideUnreadBySession=side||{}}};
   `,
   inspect: `(async()=>{
     const f=window.boardFixture,q=s=>f.host.querySelector(s),tick=()=>new Promise(r=>setTimeout(r,30)),wait=async(p)=>{for(let i=0;i<100;i++){if(p())return;await tick()}throw Error('board UI timeout: '+p.toString())};
@@ -51,13 +51,18 @@ const result = await renderEventStream([], 'idle', 'task-board-ui', {
     const scopedArchive={initiallyCollapsed:scopedArchiveInitiallyCollapsed,titleButton:!!q('[data-column=archived] h2 button'),cards:f.host.querySelectorAll('[data-column=archived] .task-board-card').length,query:f.calls.at(-1).requirementId};
     q('[aria-label=进行中下一页]').click();await wait(()=>q('[data-column=active] .task-board-pagination span').textContent==='2 / 3');
     const scopedPage=f.host.querySelectorAll('[data-column=active] .task-board-card').length;
-    const rows=['idle','completed','error','interrupted','cancelled','running','queued','cancelling','awaiting-approval','standby','archived'].flatMap(status=>['main','side'].map(source=>({id:status+'-'+source,title:status+' '+source,status:status==='standby'?'completed':status,archived:status==='archived',...(status==='standby'?{taskState:{phase:'standby'}}:{}),createdAt:1,config:{agentId:source==='side'?'company-agent':'codex',workdir:'/fixture',requirementId:'r'}})));
+    const rows=['idle','completed','error','interrupted','cancelled','running','queued','cancelling','awaiting-approval','standby','verifying','archived'].flatMap(status=>['main','side'].map(source=>({id:status+'-'+source,title:status+' '+source,status:(status==='standby'||status==='verifying')?'completed':status,archived:status==='archived',...(status==='standby'||status==='verifying'?{taskState:{phase:status}}:{}),createdAt:1,config:{agentId:source==='side'?'company-agent':'codex',workdir:'/fixture',requirementId:'r'}})));
     rows.push({id:'unknown-agent',title:'未知 Agent',status:'idle',createdAt:1,config:{agentId:'removed-agent',workdir:'/fixture',requirementId:'r'}});
     rows.push({id:'team',title:'团队任务',status:'idle',createdAt:1,teamBinding:{},config:{agentId:'codex',workdir:'/fixture',requirementId:'r'}});
     rows.push({id:'standby-error',title:'已暂定的异常任务',status:'error',taskState:{phase:'standby'},createdAt:2,config:{agentId:'codex',workdir:'/fixture',requirementId:'r'}});
+    rows.push({id:'verifying-error',title:'待验证的异常任务',status:'error',taskState:{phase:'verifying'},createdAt:2,config:{agentId:'codex',workdir:'/fixture',requirementId:'r'}});
+    rows.push({id:'running-both',title:'运行中待回答且有侧边回复',status:'running',createdAt:2,config:{agentId:'codex',workdir:'/fixture',requirementId:'r'}});
+    rows.push({id:'completed-both',title:'已结束但有侧边回复',status:'completed',createdAt:2,config:{agentId:'codex',workdir:'/fixture',requirementId:'r'}});
+    rows.push({id:'running-side-only',title:'运行中仅有侧边回复',status:'running',createdAt:2,config:{agentId:'codex',workdir:'/fixture',requirementId:'r'}});
     const unread=Object.fromEntries(rows.map(row=>[row.id,row.id.endsWith('side')?'side':'main']));
-    unread['unknown-agent']=true;unread.team='legacy';
-    f.unmount();localStorage.setItem('ua.taskBoard.r.pages','{}');f.replace(rows,unread);f.mount(true);
+    unread['unknown-agent']=true;unread.team='legacy';unread['running-both']='main';delete unread['running-side-only'];
+    const sideUnread={'running-both':true,'completed-both':true,'running-side-only':true};
+    f.unmount();localStorage.setItem('ua.taskBoard.r.pages','{}');f.replace(rows,unread,sideUnread);f.mount(true);
     await wait(()=>q('[data-task-id=running-side]'));
     const dots=Object.fromEntries(rows.map(row=>{const el=q('[data-task-id='+row.id+'] .task-board-unread');return [row.id,el?{label:el.getAttribute('aria-label'),title:el.title,color:getComputedStyle(el).backgroundColor}:null]}));
     const sideWithSpinner=!!q('[data-task-id=running-side] .si-spinner')&&!!q('[data-task-id=running-side] .task-board-unread');
@@ -74,6 +79,27 @@ const result = await renderEventStream([], 'idle', 'task-board-ui', {
     q('[aria-label=展开已归档列]').click();await wait(()=>q('[aria-label=横向收起归档列]'));
     q('[aria-label=横向收起归档列]').click();await wait(()=>q('[aria-label=展开已归档列]'));
     f.unmount();f.mount(true);await wait(()=>q('[data-task-id=paged0]'));const restoredMarker=!!q('[data-task-id=paged0] .task-board-attention');
+    const collapseRows=[
+      ...Array.from({length:12},(_,i)=>({id:'sb-'+i,title:'待推进 '+i,status:'completed',taskState:{phase:'standby'},createdAt:i+1,config:{agentId:'codex',workdir:'/fixture',projectId:'p',requirementId:'r'}})),
+      ...Array.from({length:12},(_,i)=>({id:'vf-'+i,title:'待验证 '+i,status:'completed',taskState:{phase:'verifying'},createdAt:i+1,config:{agentId:'codex',workdir:'/fixture',projectId:'p',requirementId:'r'}}))
+    ];
+    f.unmount();localStorage.clear();f.replace(collapseRows,{});f.mount();
+    await wait(()=>q('[data-column=standby] .task-board-card')&&q('[data-column=verifying] .task-board-card'));
+    q('[data-column=standby] .task-board-column-scroll').scrollTop=120;q('[data-column=standby] .task-board-column-scroll').dispatchEvent(new Event('scroll'));
+    q('[data-column=verifying] .task-board-column-scroll').scrollTop=90;q('[data-column=verifying] .task-board-column-scroll').dispatchEvent(new Event('scroll'));
+    q('[aria-label=横向收起待推进列]').click();await wait(()=>q('[data-column=standby] .archive-rail'));
+    const standbyCollapsed={expanded:q('[aria-label=展开待推进列]')?.getAttribute('aria-expanded'),count:q('[data-column=standby] .archive-rail span')?.textContent,verifyingOpen:!!q('[data-column=verifying] .task-board-card'),overflow:f.host.scrollWidth>f.host.clientWidth};
+    q('[aria-label=横向收起待验证列]').click();await wait(()=>q('[data-column=verifying] .archive-rail'));
+    const bothCollapsed={verifyingExpanded:q('[aria-label=展开待验证列]')?.getAttribute('aria-expanded'),verifyingCount:q('[data-column=verifying] .archive-rail span')?.textContent,overflow:f.host.scrollWidth>f.host.clientWidth};
+    f.unmount();f.mount();await wait(()=>q('[data-column=standby] .archive-rail')&&q('[data-column=verifying] .archive-rail'));
+    const collapsePersisted=!!q('[aria-label=展开待推进列]')&&!!q('[aria-label=展开待验证列]');
+    f.unmount();f.mount(true);await wait(()=>q('[data-column=standby] .task-board-card')&&q('[data-column=verifying] .task-board-card'));
+    const scopedIndependent=!!q('[aria-label=横向收起待推进列]')&&!!q('[aria-label=横向收起待验证列]');
+    q('[aria-label=横向收起待验证列]').click();await wait(()=>q('[data-column=verifying] .archive-rail'));
+    f.unmount();f.mount();await wait(()=>q('[data-column=standby] .archive-rail')&&q('[data-column=verifying] .archive-rail'));
+    q('[aria-label=展开待推进列]').click();await wait(()=>q('[data-column=standby] .task-board-card'));
+    q('[aria-label=展开待验证列]').click();await wait(()=>q('[data-column=verifying] .task-board-card'));
+    const collapseScrollRestored={standby:q('[data-column=standby] .task-board-column-scroll').scrollTop,verifying:q('[data-column=verifying] .task-board-column-scroll').scrollTop};
     f.unmount();localStorage.setItem('ua.taskBoard.all.pages','{}');localStorage.setItem('ua.taskBoard.all.archiveWidth','false');
     f.replace([{id:'label-active',title:'需求进行中',status:'idle',createdAt:3,config:{agentId:'codex',workdir:'/fixture',projectId:'p',requirementId:'r'}},{id:'label-decision',title:'需求待决策',status:'awaiting-approval',createdAt:2,config:{agentId:'codex',workdir:'/fixture',projectId:'p',requirementId:'r'}},{id:'label-space',title:'空间任务',status:'idle',createdAt:1,config:{agentId:'codex',workdir:'/fixture',projectId:'p'}}],{});
     f.mount();await wait(()=>q('[data-task-id=label-active]'));
@@ -84,10 +110,10 @@ const result = await renderEventStream([], 'idle', 'task-board-ui', {
     q('[data-task-id=label-active] .task-board-card-open').click();const labelCardOpen=f.opened.includes('label-active');
     f.unmount();f.mount(false,{requirements:[]});await wait(()=>q('[data-task-id=label-active]'));
     const missing={tag:q('.task-board-group-head.requirement')?.tagName,name:q('.task-board-group-head.requirement span')?.textContent};
-    f.unmount();return {first,globalAgent,globalPosition,scopedAgent,scopedPosition,runningPosition,fallback,team,staticIcons,attention,pagedMarker,restoredMarker,keyboard,opened:f.opened,restored,offline,overflow,collapsed,archive,archiveScrollRestored,archivePage,archiveRestored,global,scoped,scopedArchive,scopedPage,dots,sideWithSpinner,readDots,label,labelClick,labelCardOpen,missing};
+    f.unmount();return {first,globalAgent,globalPosition,scopedAgent,scopedPosition,runningPosition,fallback,team,staticIcons,attention,pagedMarker,restoredMarker,standbyCollapsed,bothCollapsed,collapsePersisted,scopedIndependent,collapseScrollRestored,keyboard,opened:f.opened,restored,offline,overflow,collapsed,archive,archiveScrollRestored,archivePage,archiveRestored,global,scoped,scopedArchive,scopedPage,dots,sideWithSpinner,readDots,label,labelClick,labelCardOpen,missing};
   })()`
 })
-assert.deepEqual(result.first, { columns: 4, cards: 30, archived: false, actions: 0 })
+assert.deepEqual(result.first, { columns: 5, cards: 30, archived: false, actions: 0 })
 assert.equal(result.globalAgent, true, 'global cards show their actual Agent brand using the configured adapter')
 assert.equal(result.scopedAgent, true, 'requirement cards share the same Agent mapping')
 for (const position of [result.globalPosition, result.scopedPosition]) {
@@ -96,7 +122,7 @@ for (const position of [result.globalPosition, result.scopedPosition]) {
   assert.equal(position.brandWidth, 15)
   assert.equal(position.titleClamp, '2', 'long titles keep the existing two-line limit')
 }
-assert.deepEqual(result.runningPosition, {agent:true,spinner:true,unread:true}, 'Agent identity and concurrent running/unread status stay separate')
+assert.deepEqual(result.runningPosition, {agent:true,spinner:true,unread:true}, 'a running card keeps its side reply dot next to the spinner')
 assert.equal(result.fallback, true, 'unknown Agent IDs keep the existing neutral icon')
 assert.equal(result.team, true, 'team cards use the team identity icon')
 assert.equal(result.collapsed, 'false'); assert.deepEqual(result.archive, { cards: 30, requested: true, title: '已归档' }); assert.equal(result.archiveRestored, true)
@@ -113,16 +139,29 @@ assert.deepEqual(result.label, {heads:2,allButtons:true,spaceDiv:true,aria:'打�
 assert.deepEqual(result.labelClick, {openedRequirements:['r','r'],openedDelta:0}, 'label clicks open the requirement consistently across columns without opening cards')
 assert.equal(result.labelCardOpen, true, 'card open behavior stays unchanged')
 assert.deepEqual(result.missing, {tag:'DIV',name:'原需求'}, 'unresolvable requirements keep the non-clickable fallback label')
-assert.equal(result.staticIcons,9,'only actual errors, interruptions, cancellations and approvals add handling markers')
+assert.equal(result.staticIcons,10,'only actual errors, interruptions, cancellations and approvals add handling markers')
 for (const status of ['error','interrupted','cancelled','awaiting-approval']) for (const source of ['main','side']) assert.ok(result.attention[status+'-'+source], status+' remains identifiable alongside unread replies')
-for (const status of ['idle','completed','running','queued','cancelling','standby','archived']) for (const source of ['main','side']) assert.equal(result.attention[status+'-'+source],null,status+' does not fabricate a handling marker')
+for (const status of ['idle','completed','running','queued','cancelling','standby','verifying','archived']) for (const source of ['main','side']) assert.equal(result.attention[status+'-'+source],null,status+' does not fabricate a handling marker')
 assert.match(result.attention['standby-error'].title,/需求文档写入等待超时/,'the deferred failed task retains the actual error detail')
+assert.match(result.attention['verifying-error'].title,/需求文档写入等待超时/,'the verifying failed task retains the actual error detail')
 assert.equal(result.attention['standby-error'].color,'rgb(210, 153, 34)','handling marker uses the sidebar amber color')
 assert.equal(result.pagedMarker,true);assert.equal(result.restoredMarker,true,'pagination, archive collapse and remount preserve the marker')
-for (const status of ['idle','completed','error','interrupted','cancelled','running','queued','cancelling','awaiting-approval','standby']) {
-  assert.deepEqual(result.dots[status+'-side'], {label:'侧边对话有新回复',title:'侧边对话有新回复',color:'rgb(91, 157, 255)'}, status+' side unread uses the same blue dot')
-  assert.deepEqual(result.dots[status+'-main'], {label:'有新回复',title:'有新回复',color:'rgb(91, 157, 255)'}, status+' main unread remains identifiable')
+assert.deepEqual(result.standbyCollapsed, { expanded: 'false', count: '12', verifyingOpen: true, overflow: false })
+assert.deepEqual(result.bothCollapsed, { verifyingExpanded: 'false', verifyingCount: '12', overflow: false })
+assert.equal(result.collapsePersisted, true)
+assert.equal(result.scopedIndependent, true)
+assert.ok(result.collapseScrollRestored.standby >= 110 && result.collapseScrollRestored.verifying >= 80, 'expanding standby and verifying restores column scroll positions')
+const sideReplyDot={label:'侧边对话有新回复',title:'侧边对话有新回复',color:'rgb(91, 157, 255)'},mainReplyDot={label:'有新回复',title:'有新回复',color:'rgb(91, 157, 255)'};
+for (const status of ['idle','completed','error','interrupted','cancelled','running','queued','cancelling','awaiting-approval','standby','verifying']) {
+  assert.deepEqual(result.dots[status+'-side'], sideReplyDot, status+' side unread uses the same blue dot, including while the card spins')
 }
+for (const status of ['running','queued','cancelling']) assert.equal(result.dots[status+'-main'],null,status+' hides the main reply dot while the task is still running')
+for (const status of ['idle','completed','error','interrupted','cancelled','awaiting-approval','standby','verifying']) {
+  assert.deepEqual(result.dots[status+'-main'], mainReplyDot, status+' main unread remains identifiable once the task ends')
+}
+assert.equal(result.dots['running-both']?.label,'侧边对话有新回复','a running card still shows its side reply while the main question is unread')
+assert.equal(result.dots['completed-both']?.label,'有新回复','a finished card keeps the main result marker over the side one')
+assert.equal(result.dots['running-side-only']?.label,'侧边对话有新回复','a running card shows a side reply known only from the attention snapshot')
 assert.equal(result.dots['archived-main'],null);assert.equal(result.dots['archived-side'],null,'archived cards do not restore unread dots')
 assert.equal(result.dots['unknown-agent'],null);assert.equal(result.dots.team,null,'unrecognized unread values do not fabricate reply dots')
 assert.equal(result.sideWithSpinner,true,'execution and unread side replies remain separately visible on the same card')

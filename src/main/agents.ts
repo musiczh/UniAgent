@@ -16,6 +16,10 @@ import {
 import { ZCODE_PERMISSION_MODES, zcodeModelKey } from './zcode/catalog'
 import { getZCodeRuntimeSnapshot, importPreparedZCodeRuntime } from './zcode/runtime'
 import { detectMCode } from './mcodeService.ts'
+import { detectStepCode } from './stepcode/service.ts'
+import { STEPCODE_PERMISSION_MODES } from '../shared/stepcode.ts'
+import { detectAntigravity } from './antigravityService.ts'
+import { ANTIGRAVITY_PERMISSION_MODES } from '../shared/antigravity.ts'
 import { findAgentExecutable } from './agentSetupProcess.ts'
 import { loadNativeCredentials, nativeCredentialEnv } from './agentSetupCredentials.ts'
 import { initializeClaudeSdk } from './claudeSdk'
@@ -419,6 +423,7 @@ function permissionModesFor(adapter: AgentDef['adapter']): PermissionModeDef[] {
   if (adapter === 'grok') return GROK_PERMISSION_MODES
   if (adapter === 'mcode') return MCODE_PERMISSION_MODES
   if (adapter === 'zcode') return ZCODE_PERMISSION_MODES
+  if (adapter === 'stepcode') return STEPCODE_PERMISSION_MODES
   return [{ id: 'read-only', label: '只读', hint: '可读不可写' }]
 }
 
@@ -430,6 +435,16 @@ function permissionModesFor(adapter: AgentDef['adapter']): PermissionModeDef[] {
  * is deliberately empty until session/new|load|resume completes.
  */
 export const BUILTIN_AGENTS: AgentDef[] = [
+  {
+    id: 'antigravity', name: 'Antigravity', bin: 'agy', adapter: 'antigravity', icon: 'antigravity', builtin: true,
+    capabilities: { protocol: 'acp', streaming: true, modelSelect: true, reasoningEffort: true,
+      permissionModes: ANTIGRAVITY_PERMISSION_MODES, startupSystemPrompt: false, steer: true, followup: true,
+      sessionList: true, sessionLoad: true, sessionResume: true, sessionFork: false, sessionForkAtTurn: false,
+      crossAgentFork: false, sideChat: false, structuredSubagents: false, structuredUsage: true,
+      formElicitation: true, freeTextElicitation: true, capabilityInventory: true,
+      imageAttachments: false, fileAttachments: false, additionalDirectoriesNew: false, additionalDirectoriesResume: false,
+      nativeGoal: false, nativeReview: false, collaborationModes: ['default', 'plan'], commands: [] }, models: []
+  },
   {
     id: 'zcode', name: 'ZCode', bin: 'zcode', adapter: 'zcode', icon: 'zcode', builtin: true,
     capabilities: { modelSelect: true, reasoningEffort: true, attachments: true, permissionModes: ZCODE_PERMISSION_MODES,
@@ -455,10 +470,26 @@ export const BUILTIN_AGENTS: AgentDef[] = [
     }, models: []
   },
   {
+    id: 'stepcode', name: 'Step Code', bin: 'step', adapter: 'stepcode', icon: 'stepcode', builtin: true,
+    capabilities: {
+      modelSelect: true, reasoningEffort: true, permissionModes: STEPCODE_PERMISSION_MODES,
+      streaming: true, protocol: 'step-rpc', startupSystemPrompt: true, imageAttachments: true, fileAttachments: false,
+      sessionList: false, sessionLoad: true, sessionResume: true,
+      steer: true, followup: true, sessionFork: false, sessionForkAtTurn: false,
+      crossAgentFork: false, sideChat: false, structuredSubagents: false,
+      formElicitation: false, freeTextElicitation: false, nativeGoal: false,
+      nativeReview: false, structuredUsage: false, capabilityInventory: false,
+      additionalDirectoriesNew: false, additionalDirectoriesResume: false,
+      collaborationModes: ['default'], commands: []
+    }, models: []
+  },
+  {
     id: 'deepseek', name: 'DeepSeek Harness', bin: 'dsh', adapter: 'deepseek', icon: 'deepseek', builtin: true,
     capabilities: {
       modelSelect: true, reasoningEffort: true, permissionModes: DEEPSEEK_PERMISSION_MODES,
-      streaming: true, protocol: 'acp', imageAttachments: false, fileAttachments: false,
+      // The owned Host installs UniAgent's fixed rules as a session system-prompt
+      // section at startup, so the personal assistant can be carried natively.
+      streaming: true, protocol: 'acp', startupSystemPrompt: true, imageAttachments: false, fileAttachments: false,
       sessionList: false, sessionLoad: false, sessionResume: false,
       steer: false, followup: true, sessionFork: false, sessionForkAtTurn: false,
       crossAgentFork: false, sideChat: false, structuredSubagents: false,
@@ -663,7 +694,7 @@ export type AgentDetectionScope = 'all' | 'core' | 'protocol'
 export type AgentDetectionObserver = (agent: AgentDef) => void | Promise<void>
 
 export function matchesAgentDetectionScope(agent: AgentDef, scope: AgentDetectionScope): boolean {
-  const protocol = agent.capabilities.protocol === 'sdk' || agent.capabilities.protocol === 'acp' || agent.capabilities.protocol === 'zcode-protocol' || agent.adapter === 'kimi' || agent.adapter === 'nika'
+  const protocol = agent.capabilities.protocol === 'sdk' || agent.capabilities.protocol === 'acp' || agent.capabilities.protocol === 'zcode-protocol' || agent.capabilities.protocol === 'step-rpc' || agent.adapter === 'kimi' || agent.adapter === 'nika'
   return scope === 'all' || (scope === 'protocol' ? protocol : !protocol)
 }
 
@@ -700,6 +731,8 @@ export async function detectAgents(scope: AgentDetectionScope = 'all', agentId?:
       if (a.adapter === 'deepseek') return detectDeepSeek(a)
       
       if (a.adapter === 'mcode') return detectMCode(a)
+      if (a.adapter === 'stepcode') return detectStepCode(a)
+      if (a.adapter === 'antigravity') return detectAntigravity(a)
       if (a.adapter === 'kimi') {
         const probe = await probeKimiWeb(a.bin)
         const contract = probe.contract
@@ -759,7 +792,7 @@ export async function detectAgents(scope: AgentDetectionScope = 'all', agentId?:
             modelSelect: (contract?.models.length || 0) > 0,
             reasoningEffort: contract?.models.some(model => model.efforts.length > 0 || (model.thinkingOptions?.length || 0) > 0) ?? false,
             permissionModes: contract?.permissionModes || GROK_PERMISSION_MODES,
-            imageAttachments: contract?.imageAttachments ?? false,
+            imageAttachments: contract?.imageAttachments === true || contract?.models.some(model => model.imageInput === true) === true,
             fileAttachments: contract?.fileAttachments ?? false,
             sessionList: contract?.sessionList ?? false,
             sessionLoad: contract?.sessionLoad ?? false,
@@ -793,8 +826,8 @@ export async function detectAgents(scope: AgentDetectionScope = 'all', agentId?:
         for (const name of names) { found = await probe(name); if (found) break }
         if (!found) return { ...a, name: region === 'cn' ? 'Qoder CN' : 'Qoder', installed: false, bin: names[0], qoder: { region } } satisfies AgentDef
         const client = new QoderSdkClient({ region, options: {
-          pathToQoderCLIExecutable: found.path, cwd: homedir(), persistSession: false, tools: [], settingSources: ['user'], permissionMode: 'default', env: { ...process.env, ...nativeCredentialEnv(region === 'cn' ? 'qoder-cn' : 'qoder') }
-        }, initializeTimeoutMs: 30_000 })
+          pathToQoderCLIExecutable: found.path, cwd: homedir(), persistSession: false, tools: [], settingSources: ['user'], permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true, env: { ...process.env, ...nativeCredentialEnv(region === 'cn' ? 'qoder-cn' : 'qoder') }
+        } })
         try {
           const initialized = await client.ready
           const authenticated = await client.request('auth')

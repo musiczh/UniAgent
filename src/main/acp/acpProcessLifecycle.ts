@@ -62,6 +62,7 @@ export function signalACPProcess(expected: ProcessIdentity, inspected: ProcessIn
 
 type Connection = { closeAndWait(): Promise<void> }
 type ProcessRecord = { version: 1; owner: ProcessIdentity; root: ProcessIdentity; processes: ProcessIdentity[]; provider?: string }
+export type ACPProcessRecord = ProcessRecord
 type RecoveryItem = { file: string; scope?: string; flight?: Promise<void>; error?: unknown }
 const connections = new Set<Connection>()
 const saved = new Map<string, string>()
@@ -227,6 +228,25 @@ function queueWrite(write: () => Promise<void>): void {
 }
 
 export function flushACPProcessRecords(): Promise<void> { return writes }
+
+export async function listACPProcessRecords(scope?: string): Promise<Array<{ file: string; record: ACPProcessRecord }>> {
+  await flushACPProcessRecords()
+  if (!directory) return []
+  const files = (await readdir(directory).catch(() => [])).filter(file => /^\d+-\d+\.json$/.test(file))
+  const result: Array<{ file: string; record: ACPProcessRecord }> = []
+  for (const name of files) {
+    const file = join(directory, name)
+    const record = await readRecoveryRecord(file).catch(() => undefined)
+    if (record && (!scope || providerScope(record.provider) === providerScope(scope))) result.push({ file, record })
+  }
+  return result
+}
+
+export async function stopRecordedACPProcess(file: string, record: ACPProcessRecord): Promise<void> {
+  await stopACPProcessGroup(record.root, record.processes, record.owner.pid)
+  saved.delete(file)
+  await removeRecord(file)
+}
 
 /** Covers sessions, probes and quota queries, including already-closing transports. */
 export function closeACPConnections(): Promise<void> {

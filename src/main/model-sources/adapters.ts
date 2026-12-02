@@ -21,6 +21,7 @@ import type { ModelSource, ModelSourceInput, AgentSourceBinding } from '../../sh
 import type { SourceAdapter, SourceConnection } from './service'
 import { ModelSourceApplyError } from './service'
 import { parseMCodeModelValue } from '../../shared/mcode'
+import { mcodeCustomModelValue, readMCodeCustomModelReasoning } from '../mcodeCatalog'
 import { ClaudeFerrySource } from '../claudeFerrySource'
 import type { AgentDef } from '../../shared/types'
 
@@ -184,7 +185,8 @@ export function createMCodeSourceAdapter(execute = execFileP): SourceAdapter { r
         entries = await list(); previous = entries.find((provider: any) => provider.name === name || provider.displayName === name)
       }
       if (!previous?.providerId) throw new Error('MiniMax Code 未返回 Provider 身份，请刷新配置')
-      nativeModels[id] = `m:${encodeURIComponent(previous.providerId)}:${encodeURIComponent(id)}:u`; applied.push(previous)
+      const reasoning = readMCodeCustomModelReasoning(previous.providerId, id)
+      nativeModels[id] = mcodeCustomModelValue(previous.providerId, id, reasoning); applied.push(previous)
     }
     return { nativeModels, managedHash: fingerprint(entries.filter((entry: any) => applied.some(provider => provider.providerId === entry.providerId)).map(view)) }
   }

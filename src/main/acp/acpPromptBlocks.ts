@@ -25,9 +25,9 @@ async function assertTextFile(path: string, label: string): Promise<void> {
 export async function buildTextPromptBlocks(
   prompt: string,
   attachments: Attachment[] | undefined,
-  options: { imageAttachments: boolean; fileAttachments: boolean; provider?: 'grok' | 'kimi' | 'deepseek' | 'mcode'; env?: NodeJS.ProcessEnv }
+  options: { imageAttachments: boolean; fileAttachments: boolean; provider?: 'grok' | 'kimi' | 'deepseek' | 'mcode' | 'antigravity'; env?: NodeJS.ProcessEnv }
 ): Promise<any[]> {
-  const label = options.provider === 'deepseek' ? 'DeepSeek Harness' : options.provider === 'kimi' ? 'Kimi Code' : options.provider === 'mcode' ? 'MiniMax Code' : 'Grok'
+  const label = options.provider === 'antigravity' ? 'Antigravity' : options.provider === 'deepseek' ? 'DeepSeek Harness' : options.provider === 'kimi' ? 'Kimi Code' : options.provider === 'mcode' ? 'MiniMax Code' : 'Grok'
   const blocks: any[] = prompt ? [{ type: 'text', text: prompt }] : []
   const grokImages = options.provider === 'grok' && options.imageAttachments
     ? await grokImageBlocks((attachments || []).filter(item => item.kind === 'image'),options.env) : []
@@ -46,7 +46,7 @@ export async function buildTextPromptBlocks(
     const metadata = await stat(attachment.path)
     if (!metadata.isFile()) throw new Error(`${label} 文件附件不是普通文件`)
     await assertTextFile(attachment.path, label)
-    if (options.provider === 'kimi') {
+    if (options.provider === 'kimi' || options.provider === 'antigravity') {
       blocks.push({
         type: 'resource',
         resource: {

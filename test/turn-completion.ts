@@ -21,7 +21,7 @@ for (const edited of [false, true]) for (const failed of [false, true]) {
     let ended = 0
     let failedTurns = 0
     const finalization = new Promise<void>(resolve => { release = resolve })
-    Object.assign(host, { worktreeTransitions: new Set(), streamers: new Map(), sessions: new Map([['s', session]]),
+    Object.assign(host, { teamTurnDeliveryGates: new Map(), userInterruptedSessions: new Set(), worktreeTransitions: new Set(), streamers: new Map(), sessions: new Map([['s', session]]),
       seqRefs: new Map(), events: new Map(), activeQueueItems: new Map(failed ? [['s', 'queued-input']] : []),
       turnCapture: new Map([['s', { fileChanges: [], ...(edited ? { latestDiff: 'file diff' } : {}) }]]),
       bindAppServerDiagnostics() {}, bindNativeCapabilityInvalidation() {},
@@ -53,7 +53,7 @@ test('stopping protocol initialization does not publish a late failure or submit
   const errors: unknown[] = []
   const initializing = new Promise<void>((_resolve, fail) => { reject = fail })
   const runner = { updateConfig: () => initializing, startTurn: async () => { submitted++ }, interrupt: () => reject(new Error('initialization-cancelled')) }
-  Object.assign(host, { sessions: new Map([['s', session]]), protocolPendingStarts: new Map(), protocolConfigTails: new Map(),
+  Object.assign(host, { teamTurnDeliveryGates: new Map(), userInterruptedSessions: new Set(), sessions: new Map([['s', session]]), protocolPendingStarts: new Map(), protocolConfigTails: new Map(),
     worktreeStarts: new Map(),
     channelSendTurns: new Map(), feishuTeamInputs: new Map(), deferredDispatches: new Map(), editingQueueItems: new Map(),
     zcodeStarts: new Map(), recoveryStartTokens: new Map(), recoveryTurns: new Map(), streamers: new Map(), protocolRunners: new Map([['s', runner]]),

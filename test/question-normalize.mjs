@@ -13,9 +13,41 @@ const source = readFileSync(new URL('../src/shared/questions.ts', import.meta.ur
 const js = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 }
 }).outputText
-const { normalizeQuestions, encodeAnswer } = await import(
+const { normalizeQuestions, encodeAnswer, validateQuestionAnswer } = await import(
   `data:text/javascript;base64,${Buffer.from(js).toString('base64')}`
 )
+const typed = normalizeQuestions('elicitation', { requestedSchema: {
+  type: 'object', properties: { count: { type: 'integer', minimum: 0, maximum: 3 }, enabled: { type: 'boolean' } }, required: ['count', 'enabled']
+} })
+const typedReply = encodeAnswer('elicitation', typed, {
+  count: { choice: [], text: '0', other: '' }, enabled: { choice: [], text: 'false', other: '' }
+})
+assert.deepEqual(typedReply, { action: 'accept', content: { count: 0, enabled: false } })
+validateQuestionAnswer('elicitation', typed, typedReply)
+for (const count of ['2', 1.5, 4, NaN, null]) {
+  assert.throws(() => validateQuestionAnswer('elicitation', typed, { action: 'accept', content: { count, enabled: false } }))
+}
+const constrained = normalizeQuestions('elicitation',{requestedSchema:{type:'object',properties:{
+  ratio:{type:'number',minimum:0,maximum:1},
+  name:{type:'string',minLength:2,maxLength:5,pattern:'^[A-Z]+$'},
+  tags:{type:'array',items:{type:'string',enum:['a','b']},minItems:1,maxItems:2,uniqueItems:true},
+  optional:{type:'string'},
+  date:{type:'string',format:'date'}
+},required:['ratio','name','tags','date']}})
+const validContent = {ratio:0.5,name:'AB',tags:['a'],date:'2026-11-19'}
+validateQuestionAnswer('elicitation',constrained,{content:validContent})
+for (const patch of [{ratio:'0.5'},{ratio:Infinity},{ratio:2},{name:'A'},{name:'ABCDEF'},{name:'ab'},{tags:[]},{tags:['a','a']},{tags:['c']},{date:'2026-02-31'},{unknown:true}]) {
+  assert.throws(() => validateQuestionAnswer('elicitation',constrained,{content:{...validContent,...patch}}))
+}
+for (const content of [null,[],true,'invalid']) assert.throws(() => validateQuestionAnswer('elicitation',typed,{content}))
+const optionalMulti = normalizeQuestions('elicitation',{requestedSchema:{type:'object',properties:{
+  tags:{type:'array',items:{type:'string',enum:['a','b']},minItems:1}
+}}})
+const omittedMulti = encodeAnswer('elicitation',optionalMulti,{tags:{choice:[],text:'',other:''}})
+assert.deepEqual(omittedMulti,{action:'accept',content:{}},'an unfilled optional field is omitted rather than an invalid empty selection')
+validateQuestionAnswer('elicitation',optionalMulti,omittedMulti)
+const dateTime = normalizeQuestions('elicitation',{requestedSchema:{type:'object',properties:{at:{type:'string',format:'date-time'}},required:['at']}})
+assert.throws(() => validateQuestionAnswer('elicitation',dateTime,{content:{at:'2026-02-31T12:00:00Z'}}))
 
 // ---- codex / traex: multiple single-select questions with options + isOther ----
 const codexParams = {

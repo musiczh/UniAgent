@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
-import { DEFAULT_ROUTER_CONFIG,parseRouterDecision,resolveRouterConfig,routerAssignmentCall,routerRequestInSession } from '../src/shared/router'
+import { DEFAULT_ROUTER_CONFIG,ROUTER_SYSTEM_PROMPT,parseRouterDecision,resolveRouterConfig,routerAssignmentCall,routerConfig,routerModels,routerRequestInSession } from '../src/shared/router'
+import { ROUTER_TOOLS } from '../src/main/router/mcp'
+import { codexModelKey } from '../src/shared/codexModelIdentity'
 import type {AgentDef} from '../src/shared/types'
 import {isTaskTitleEligible} from '../src/shared/taskTitle'
 
@@ -8,7 +10,29 @@ assert.equal(DEFAULT_ROUTER_CONFIG.enabled,false)
 const initial = '来源：docs/spec.md；本任务相关约束。'.repeat(100)
 assert.equal(parseRouterDecision({ action: 'create_task_in_space', reason: '归属明确', projectId: 'space', initialRequirementContext: initial }).initialRequirementContext, initial, 'initial context uses a token budget instead of the existing 2000-character field limit')
 assert.throws(() => parseRouterDecision({ action: 'clarify', reason: '缺信息', clarification: '问题', clarificationOptions: [], initialRequirementContext: initial }), /invalid_router_initial_context/)
+assert.match(ROUTER_SYSTEM_PROMPT, /如果是新建任务，可用 initialRequirementContext 传递需求中与任务相关的前置信息/, 'system prompt limits the supplement to newly created tasks')
+assert.doesNotMatch(ROUTER_SYSTEM_PROMPT, /传递已读的目标、约束、决定和真实资料入口/, 'broad read-anything supplement wording is retired')
+const assignTool = ROUTER_TOOLS.find(tool => tool.name === 'router_assign_task') as unknown as { inputSchema: { properties: Record<string, { description?: string }> } }
+assert.match(assignTool.inputSchema.properties.initialRequirementContext.description || '', /仅新建任务时使用/, 'tool field states the same first-round scope')
+assert.match(assignTool.inputSchema.properties.initialRequirementContext.description || '', /不能深入分析或探索任务本身/, 'tool field keeps task exploration with the executor')
 assert.equal(resolveRouterConfig(DEFAULT_ROUTER_CONFIG,[agent]).available,true)
+const ferrySource = { kind: 'third-party', sourceId: 'ferry' } as const
+const traeSource = { kind: 'third-party', sourceId: 'trae' } as const
+const ferryId = codexModelKey('ferry-vision', ferrySource)
+const routeAgent = { ...agent, id: 'codex', adapter: 'codex', models: [
+  { id: 'vision', label: 'Native', imageInput: true, efforts: ['high'] },
+  { id: 'vision', label: 'Trae', modelSource: traeSource, imageInput: true, efforts: ['xhigh'] },
+  { id: ferryId, label: 'Ferry', modelSource: ferrySource, imageInput: true, efforts: ['high'] },
+  { id: 'text-only', label: 'Text', modelSource: traeSource, imageInput: false, efforts: [] }
+] } as AgentDef
+const route = { ...DEFAULT_ROUTER_CONFIG, agentId: 'codex', model: 'vision', effort: 'xhigh' as const, modelSource: traeSource }
+assert.deepEqual(routerConfig(route).modelSource, traeSource)
+assert.deepEqual(routerModels(routeAgent).map(model => model.label), ['Native', 'Trae', 'Ferry'])
+assert.equal(resolveRouterConfig(route, [routeAgent]).available, true)
+assert.equal(resolveRouterConfig({ ...route, modelSource: undefined }, [routeAgent]).available, false, 'legacy native ID must retain its own effort choices')
+assert.equal(resolveRouterConfig({ ...route, model: 'ferry-vision', modelSource: undefined, effort: 'high' }, [routeAgent]).available, true)
+assert.equal(resolveRouterConfig({ ...route, model: ferryId, modelSource: traeSource, effort: 'high' }, [routeAgent]).available, false, 'a stale source must not silently change providers')
+assert.equal(resolveRouterConfig({ ...route, model: 'text-only', effort: undefined }, [routeAgent]).available, false)
 assert.equal(resolveRouterConfig({...DEFAULT_ROUTER_CONFIG,model:'removed'},[agent]).available,false)
 assert.equal(resolveRouterConfig(DEFAULT_ROUTER_CONFIG,[{...agent,authenticationRequired:true}]).available,false)
 assert.equal(resolveRouterConfig(DEFAULT_ROUTER_CONFIG,[{...agent,adapter:'generic',capabilities:{...agent.capabilities,startupSystemPrompt:false}}]).available,false)

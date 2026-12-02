@@ -60,10 +60,25 @@ assert.equal(classifyAnchorHref('http://foo'), null)
 assert.equal(classifyAnchorHref('//example.com/docs'), null)
 assert.equal(classifyAnchorHref('mailto:a@b.com'), null)
 assert.equal(classifyAnchorHref('#section'), null)
-assert.equal(classifyAnchorHref('file:///etc/passwd'), null)
 assert.equal(classifyAnchorHref('file%3A///etc/passwd'), null)
 assert.equal(classifyAnchorHref('javascript:alert(1)'), null)
 assert.equal(classifyAnchorHref('custom:thing/path.ts'), null)
+
+// Local file URLs use the same file-browser boundary as absolute paths.
+assert.deepEqual(classifyAnchorHref('file:///tmp/review.html'), { path: '/tmp/review.html', line: undefined })
+assert.deepEqual(classifyAnchorHref('file://localhost/tmp/review.png'), { path: '/tmp/review.png', line: undefined })
+assert.deepEqual(classifyAnchorHref('FILE:///tmp/review.ts:12:3'), { path: '/tmp/review.ts', line: 12 })
+assert.deepEqual(classifyAnchorHref('file:///Users/me/%E9%A1%B9%E7%9B%AE%20%E8%AE%BE%E8%AE%A1/review.html#L7'), {
+  path: '/Users/me/项目 设计/review.html', line: 7
+})
+for (const href of [
+  'file:relative.html', 'file://example.com/share/review.html',
+  'file:///tmp/review.html?download=1', 'file:///tmp/review.html#section',
+  'file:///tmp/%ZZ.html', 'file:///tmp/%00.html', 'file:///tmp/a%2Fb.html',
+  'file:///tmp/a%5Cb.html', 'file:///tmp/review.ts#L0', 'file:///tmp/review.ts#L1000001'
+]) {
+  assert.equal(classifyAnchorHref(href), null, href)
+}
 
 // Relative local paths → candidate.
 assert.deepEqual(classifyAnchorHref('src/main/index.ts'), {

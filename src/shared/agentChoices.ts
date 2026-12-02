@@ -1,4 +1,9 @@
-import type { AgentDef, AgentPref, ModelDef, PermissionMode, ReasoningEffort, SessionConfig } from './types'
+import type { AgentDef, AgentPref, ModelDef, PermissionMode, PermissionModeDef, ReasoningEffort, SessionConfig } from './types'
+
+export function sameModelSource(left: SessionConfig['modelSource'], right: SessionConfig['modelSource']): boolean {
+  const kind = left?.kind ?? 'native'
+  return kind === (right?.kind ?? 'native') && (kind === 'native' || left?.sourceId === right?.sourceId)
+}
 
 export function supportsModelImages(agent: AgentDef | undefined, modelId?: string): boolean {
   if (!agent) return false
@@ -26,8 +31,17 @@ export function resolveModelThinking(model: ModelDef | undefined, ...choices: (s
 }
 
 export function resolveAgentPermission(agent: AgentDef | undefined, ...choices: (string | undefined)[]): PermissionMode | undefined {
-  return [...choices].find(value => agent?.capabilities.permissionModes.some(mode => mode.id === value)) as PermissionMode | undefined
-    || agent?.capabilities.permissionModes[0]?.id
+  return resolvePermissionMode(agent?.capabilities.permissionModes ?? [], ...choices)
+}
+
+export function resolvePermissionMode(modes: readonly PermissionModeDef[], ...choices: (string | undefined)[]): PermissionMode | undefined {
+  return [...choices, 'unattended', 'full-access', 'approve-for-me', 'auto-edit', 'guarded', 'ask', 'deny-unapproved', 'read-only', 'plan']
+    .find(value => modes.some(mode => mode.id === value)) as PermissionMode | undefined
+    || modes[0]?.id
+}
+
+export function defaultPermissionForAgent(agentId?: string): PermissionMode {
+  return agentId === 'kimi' ? 'unattended' : 'full-access'
 }
 
 /** Missing fixed defaults mean following this agent's last accepted choices. */
@@ -44,7 +58,7 @@ export function withLastAgentChoices(pref?: AgentPref): AgentPref {
 export function withAgentDefaults(agent: AgentDef | undefined, config: SessionConfig, pref?: AgentPref): SessionConfig {
   if (!agent) return config
   pref = withLastAgentChoices(pref)
-  const model = config.model ? agent.models.find(model => model.id === config.model) : resolveAgentModel(agent, pref?.defaultModel)
+  const model = config.model ? agent.models.find(model => model.id === config.model && (!config.modelSource || sameModelSource(model.modelSource, config.modelSource))) : resolveAgentModel(agent, pref?.defaultModel)
   const modelId = config.model || model?.id
   const modelSource = config.model ? config.modelSource : model?.modelSource || config.modelSource
   const nativeThinking = agent.adapter === 'kimi' || agent.adapter === 'zcode'

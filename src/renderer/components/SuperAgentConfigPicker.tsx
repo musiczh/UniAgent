@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { AgentDef, SessionConfig } from '@shared/types'
 import { superAgentModels, superAgentUnavailable } from '@shared/superAgent'
-import { routerModels } from '@shared/router'
+import { resolveRouterModel, routerModels } from '@shared/router'
 import { resolveModelEffort, resolveModelThinking } from '@shared/agentChoices'
 import { AgentIcon } from './AgentIcon'
 import { UiIcon } from './Icons'
@@ -23,7 +23,7 @@ export function SuperAgentConfigPicker({ agents, value, onChange, field, router 
   const [open, setOpen] = useState(false), [tab, setTab] = useState<Field>(field || 'agent')
   const agent = agents.find(item => item.id === value.agentId)
   const models = agent ? router ? routerModels(agent) : superAgentModels(agent) : []
-  const model = models.find(item => modelKey({ model: item.id, modelSource: item.modelSource }) === modelKey(value))
+  const model = router ? resolveRouterModel(agent, value) : models.find(item => modelKey({ model: item.id, modelSource: item.modelSource }) === modelKey(value))
   const thinking = agent?.adapter === 'kimi'
   const efforts = thinking ? model?.thinkingOptions || [] : model?.efforts || []
   const effort = thinking ? value.kimiThinking ?? model?.defaultThinking : value.effort ?? (!router ? model?.efforts.includes('low') ? 'low' : model?.efforts.includes('off') ? 'off' : model?.defaultEffort : undefined)

@@ -8,8 +8,8 @@ import { AgentIcon } from './AgentIcon'
 
 const effortLabels: Record<ReasoningEffort, string> = { off: '关闭', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大', ultra: 'Ultra' }
 
-export function AssistantNewConversation({ agents, pending, error, onClose, onCreate }: {
-  agents: AgentDef[]; pending: boolean; error: string
+export function AssistantNewConversation({ agents, pending, error, mode = 'replace', onClose, onCreate }: {
+  agents: AgentDef[]; pending: boolean; error: string; mode?: 'replace' | 'tab'
   onClose(): void; onCreate(selection?: AssistantConversationSelection): Promise<void>
 }): JSX.Element {
   const [data, setData] = useState<{ detail: AssistantDetail; prefs: PrefsData }>()
@@ -43,7 +43,7 @@ export function AssistantNewConversation({ agents, pending, error, onClose, onCr
     if (!disabled && !configError && !loadError) void onCreate(selection ? { agentId, ...(config?.model ? { model: config.model } : {}),
       ...(efforts.length && effort ? native ? { thinking: effort } : { effort: effort as ReasoningEffort } : {}) } : undefined)
   }}>
-    <div className="assistant-new-head"><strong>新对话</strong><button type="button" className="assistant-new-close" aria-label="关闭新对话面板" onClick={onClose}><UiIcon name="close" size={16}/></button></div>
+    <div className="assistant-new-head"><strong>{mode === 'tab' ? '新建 App 对话' : '新对话'}</strong><button type="button" className="assistant-new-close" aria-label="关闭新对话面板" onClick={onClose}><UiIcon name="close" size={16}/></button></div>
     <div className="assistant-new-defaults"><span><i/>{selection ? '仅本次生效' : '跟随助手默认'}</span>{selection && <button type="button" aria-label="恢复助手默认参数" disabled={disabled} onClick={() => setSelection(undefined)}>恢复默认</button>}</div>
     {loadError ? <p className="assistant-new-error" role="alert">{loadError}<button type="button" onClick={() => setRetry(value => value + 1)}>重试</button></p> : !data ? <p role="status" className="assistant-new-loading">正在读取助手默认参数…</p> : null}
     <div className="assistant-new-field" ref={first}><label>Agent</label><SetSelect value={agentId} ariaLabel="新对话 Agent" disabled={disabled} leading={agent && <AgentIcon agentId={agent.id} adapter={agent.adapter} size={17}/>} onChange={agentId => setSelection({ agentId })}>
@@ -59,7 +59,7 @@ export function AssistantNewConversation({ agents, pending, error, onClose, onCr
       {efforts.map(value => <option value={value} key={value}>{agent?.adapter === 'kimi' ? value : effortLabels[value as ReasoningEffort] || value}</option>)}
     </SetSelect></div>
     {(error || configError) && <p className="assistant-new-error" role="alert">{error || configError}</p>}
-    <p className="assistant-new-note">仅用于新对话，助手默认设置保持不变。</p>
+    <p className="assistant-new-note">{mode === 'tab' ? '仅用于本次新建的 App 对话，不影响已有标签页与助手默认设置。' : '仅用于新对话，助手默认设置保持不变。'}</p>
     <div className="assistant-new-footer"><button type="button" className="scope-button" aria-label="取消新对话" onClick={onClose}>取消</button><button type="submit" className="scope-button primary" disabled={disabled || !!configError || !!loadError}>{pending ? '正在创建…' : '创建对话'}</button></div>
   </form>
 }

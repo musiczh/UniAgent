@@ -44,7 +44,7 @@ export function AssistantSettings({ agents, navigationGuard }: { agents: AgentDe
   const changeDefault = (defaultAgentId: string, defaultModel?: string) => {
     const agent = agents.find(a => a.id === defaultAgentId)
     const model = resolveAgentModel(agent, defaultModel, withLastAgentChoices(prefs?.lastByAgent[defaultAgentId]).defaultModel)
-    const defaultPermissionMode = resolveAgentPermission(agent, config.defaultPermissionMode, 'ask')
+    const defaultPermissionMode = resolveAgentPermission(agent, config.defaultPermissionMode)
     patch({ defaultAgentId, defaultModel: model?.id, defaultPermissionMode })
   }
   const save = async () => {
@@ -54,7 +54,7 @@ export function AssistantSettings({ agents, navigationGuard }: { agents: AgentDe
       const reviewAgent = agents.find(a => a.id === config.reviewRuntime?.agentId)
       const resolved = { ...config,
         defaultModel: resolveAgentModel(agent, config.defaultModel, withLastAgentChoices(prefs?.lastByAgent[config.defaultAgentId]).defaultModel)?.id,
-        defaultPermissionMode: resolveAgentPermission(agent, config.defaultPermissionMode, 'ask'),
+        defaultPermissionMode: resolveAgentPermission(agent, config.defaultPermissionMode),
         ...(config.reviewRuntime ? { reviewRuntime: { ...config.reviewRuntime, model: resolveAgentModel(reviewAgent, config.reviewRuntime.model)?.id } } : {}) }
       load(await window.uniagent.savePersonalAssistant(resolved, detail.documents.filter(d => d.content !== drafts[d.type]).map(d => ({ type: d.type, content: drafts[d.type], expectedRevision: d.revision }))))
     }
@@ -71,7 +71,7 @@ export function AssistantSettings({ agents, navigationGuard }: { agents: AgentDe
       {pool.map(a => <option key={a.id} value={a.id} disabled={review && !['codex','claude'].includes(a.adapter)}>{a.name}{review && !['codex','claude'].includes(a.adapter) ? ' · 暂不支持工具限制' : ''}</option>)}
     </SetSelect><SetSelect value={selectedModel?.id || ''} ariaLabel={review ? '复盘模型' : '默认模型'} disabled={busy || !prefs || !agent?.capabilities.modelSelect || !agent.models.length} onChange={value => onChange(agentId, value)}>
       {agent?.models.map(m => <option key={m.id} value={m.id}>{m.label || m.id}</option>)}
-    </SetSelect>{!review && <SetSelect value={resolveAgentPermission(agent, config.defaultPermissionMode, 'ask') || ''} ariaLabel="默认权限" disabled={busy || !permissionModes.length} onChange={value => patch({ defaultPermissionMode: value as PermissionMode })}>
+    </SetSelect>{!review && <SetSelect value={resolveAgentPermission(agent, config.defaultPermissionMode) || ''} ariaLabel="默认权限" disabled={busy || !permissionModes.length} onChange={value => patch({ defaultPermissionMode: value as PermissionMode })}>
       {permissionModes.map(mode => <option key={mode.id} value={mode.id} title={mode.hint}>{mode.label}</option>)}
     </SetSelect>}</div>
   }

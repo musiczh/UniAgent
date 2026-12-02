@@ -8,6 +8,8 @@ const clockKey = 'ua.startup-started-at'
 const motionPreference = matchMedia('(prefers-reduced-motion: reduce)')
 const reducedMotion = (): boolean => motionPreference.matches
 let failed = false
+let suspended = false
+let mainStartupFailed = false
 let stageText = stage.textContent
 let stageRevision = 0
 let stageAnimation: Animation | undefined
@@ -28,6 +30,7 @@ function cancelStageAnimation(): void {
 }
 
 export function updateStartup(stageName: string, error = false): void {
+  if (suspended) return
   if (!error && (screen.hidden || failed)) return
   if (error) {
     failed = true
@@ -64,7 +67,7 @@ export function updateStartup(stageName: string, error = false): void {
 }
 
 export function enterStartup(onComplete: () => void): () => void {
-  if (screen.hidden) { onComplete(); return () => {} }
+  if (suspended || screen.hidden) { onComplete(); return () => {} }
   if (failed) return () => {}
   cancelStageAnimation()
   screen.setAttribute('aria-busy', 'false')
@@ -75,6 +78,29 @@ export function enterStartup(onComplete: () => void): () => void {
   })
 }
 
+/**
+ * While the root error boundary owns the window (see AppErrorBoundary), keep
+ * the boot overlay hidden so it cannot cover the recovery controls. Retrying
+ * the React tree hands startup error reporting back to the remounted App.
+ */
+function handleDismissStartup(): void {
+  if (suspended) return
+  suspended = true
+  cancelStageAnimation()
+  animation.dispose()
+  screen.hidden = true
+  screen.setAttribute('aria-busy', 'false')
+  screen.setAttribute('aria-modal', 'false')
+}
+function handleRestoreStartup(): void {
+  if (!suspended) return
+  suspended = false
+  failed = false
+  if (mainStartupFailed) updateStartup('', true)
+}
+window.addEventListener('uniagent-dismiss-startup', handleDismissStartup)
+window.addEventListener('uniagent-restore-startup', handleRestoreStartup)
+
 restart.addEventListener('click', () => {
   restart.disabled = true
   restart.textContent = '正在重新启动…'
@@ -83,5 +109,14 @@ restart.addEventListener('click', () => {
     restart.textContent = '重新启动'
   })
 })
-const offFailure = window.uniagent.onStartupFailed(() => updateStartup('', true))
-window.addEventListener('pagehide', () => { cancelStageAnimation(); animation.dispose(); offFailure() }, { once: true })
+const offFailure = window.uniagent.onStartupFailed(() => {
+  mainStartupFailed = true
+  updateStartup('', true)
+})
+window.addEventListener('pagehide', () => {
+  cancelStageAnimation()
+  animation.dispose()
+  offFailure()
+  window.removeEventListener('uniagent-dismiss-startup', handleDismissStartup)
+  window.removeEventListener('uniagent-restore-startup', handleRestoreStartup)
+}, { once: true })

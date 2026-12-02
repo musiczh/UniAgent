@@ -23,6 +23,8 @@ export function SessionHeader({
   onOpenSide,
   onOpenComments,
   commentsOpen,
+  onOpenTeamMetrics,
+  teamMetricsOpen,
   onOpenFiles,
   onForkLatest,
   forkLatestDisabled,
@@ -48,6 +50,8 @@ export function SessionHeader({
   onOpenSide?: () => void
   onOpenComments?: () => void
   commentsOpen?: boolean
+  onOpenTeamMetrics?: () => void
+  teamMetricsOpen?: boolean
   onOpenFiles?: () => void
   onForkLatest?: () => void
   forkLatestDisabled?: boolean
@@ -147,6 +151,9 @@ export function SessionHeader({
       {onOpenComments && <button className="summary-toggle session-comments-toggle toolbar-action toolbar-icon-action" onClick={onOpenComments}
         title="打开侧边评论" aria-label="打开侧边评论" aria-expanded={!!commentsOpen}>
         <span className="summary-toggle-glyph" aria-hidden><UiIcon name="annotation" size={14} /></span>
+      </button>}
+      {onOpenTeamMetrics && <button type="button" className={`summary-toggle toolbar-action${teamMetricsOpen ? ' active' : ''}`} onClick={onOpenTeamMetrics} title="打开团队观测看板" aria-label="打开团队观测看板" aria-pressed={!!teamMetricsOpen}>
+        <UiIcon name="gauge" size={14}/><span className="toolbar-action-label">观测看板</span>
       </button>}
     </div>
   )

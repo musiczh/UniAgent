@@ -19,6 +19,7 @@ export {
   loadGrokSessionEvents,
   loadKimiSessionEvents,
   loadMCodeSessionEvents,
+  loadAntigravityACPEvents,
   loadDeepSeekSessionEvents,
   listDeepSeekSessions,
   forkDeepSeekSession,

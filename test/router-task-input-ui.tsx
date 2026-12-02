@@ -18,10 +18,10 @@ const result = await renderEventStream([], 'idle', 'router-task-input-ui', {
     let session={id:'router-session',title:'RouterAgent',createdAt:1,status:'running',config:{agentId:'deepseek',model:'deepseek-model',workdir:'/fixture',managedPurpose:'router'}};
     let snapshot={config:{enabled:true,agentId:'deepseek',model:'deepseek-model',version:1},available:true,sessionId:session.id,activeRequestId:'previous-input',requests:[]};
     const now=Date.now(),events=[{sessionId:session.id,seq:0,ts:now-21000,type:'user_message',payload:{text:'正在分配的任务'}},{sessionId:session.id,seq:1,ts:now-1000,type:'system_notice',payload:{id:'router-speed',kind:'token_speed',speed:{outputTokens:731,durationMs:10000,metric:'request',source:'router'}}}];
-    const errors=[],submitted=[],cancelled=[],forbidden=[],listeners=new Set();let picked=[],interrupts=0,cancelFails=false,statusChange=()=>{},eventListener=()=>{};
+    const errors=[],submitted=[],cancelled=[],forbidden=[],listeners=new Set();let picked=[],interrupts=0,cancelFails=false,statusChange=()=>{},eventListener=()=>{},defaultWorktree=true,settingsListener=()=>{};
     const changed=()=>listeners.forEach(callback=>callback());
     window.addEventListener('error',event=>errors.push(event.message));window.addEventListener('unhandledrejection',event=>errors.push(String(event.reason)));
-    window.uniagent=new Proxy({homeDir:'/fixture',getPrefs:async()=>prefs,setPrefs:async()=>prefs,getAppSettings:async()=>({defaultTaskWorktree:false}),listProjects:async()=>projects,listRequirements:async()=>requirements,listPresets:async()=>[],
+    window.uniagent=new Proxy({homeDir:'/fixture',getPrefs:async()=>prefs,setPrefs:async()=>prefs,getAppSettings:async()=>({defaultTaskWorktree:defaultWorktree}),onUniAgentManagementChanged:callback=>{settingsListener=callback;return()=>{}},listProjects:async()=>projects,listRequirements:async()=>requirements,listPresets:async()=>[],
       getPersonalAssistant:async()=>({assistant:{enabled:true}}),getRouterSnapshot:async()=>snapshot,openRouter:async()=>session,getEvents:async()=>events,
       onRouterChanged:callback=>{listeners.add(callback);return()=>listeners.delete(callback)},onStatusChange:callback=>{statusChange=callback;return()=>{}},onEvent:callback=>{eventListener=callback;return()=>{}},
       getProjectGitInfo:async()=>({canCreateWorktree:false,branches:[],inspectionFailed:true,unavailableReason:'Git 或主目录检测失败，请检查后重试'}),getNativeCapabilities:async input=>({...emptyNativeCapabilitySnapshot(input.agentId,input.workdir),actions:{goal:true,plan:null,review:true}}),pickFiles:async()=>picked,
@@ -34,6 +34,7 @@ const result = await renderEventStream([], 'idle', 'router-task-input-ui', {
     root.render(React.createElement(RouterPanel,props));
     window.taskInputFixture={host,errors,submitted,cancelled,forbidden,pick:file=>picked=[file],cancelFailure:value=>cancelFails=value,interrupts:()=>interrupts,renderAgents:agents=>root.render(React.createElement(RouterPanel,{...props,agents})),
       availability:value=>{snapshot={...snapshot,available:value,reason:value?undefined:'路由连接暂不可用'};changed()},
+      defaultWorktree:value=>{defaultWorktree=value;settingsListener('settings')},
       finishRequests:()=>{snapshot={...snapshot,activeRequestId:undefined,requests:snapshot.requests.map(row=>({...row,state:'bound',routerSessionId:session.id,delivery:'accepted',version:row.version+1}))};changed()},
       requestState:(id,state,activeRequestId,queuedAt)=>{snapshot={...snapshot,activeRequestId,requests:snapshot.requests.map(row=>row.requestId===id?{...row,state,version:row.version+1,...(['routing','bound'].includes(state)?{routerSessionId:session.id}:{}),...(queuedAt===undefined?{}:{queuedAt})}:row)};changed()},
       running:()=>{session={...session,status:'running'};statusChange({sessionId:session.id,status:'running'})},
@@ -45,13 +46,14 @@ const result = await renderEventStream([], 'idle', 'router-task-input-ui', {
     const wait=async predicate=>{for(let i=0;i<180;i++){if(predicate())return;await tick()}throw Error('Router task input timeout: '+f.errors+' / '+f.host.textContent)};
     await wait(()=>f.host.querySelector('.session-header'));for(let i=0;i<8;i++)await tick();
     const checks={newTaskComposer:!!f.host.querySelector('.new-task-send-btn')};if(!checks.newTaskComposer)return {checks,errors:f.errors};
-    const send=()=>f.host.querySelector('.new-task-send-btn'),scope=()=>f.host.querySelector('.project-picker-trigger');
+    const send=()=>f.host.querySelector('.new-task-send-btn');
     const fill=async text=>{window.__markdownInput.fill(f.host,text);await tick()};
     const settle=()=>send().getAttribute('aria-label')==='新建任务';
     const add=async(name,kind='file')=>{f.pick({kind,path:'/fixture/'+name,name});f.host.querySelector('.sb-add summary').click();await tick();[...f.host.querySelectorAll('button')].find(row=>row.textContent.includes('添加附件')).click();await wait(()=>f.host.querySelector('[aria-label="移除 '+name+'"]'))};
     const shortcut=()=>window.__markdownInput.input(f.host).dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',metaKey:true,bubbles:true,cancelable:true}));
-    const chooseScope=async label=>{if(!f.host.querySelector('.project-picker').open)scope().click();await wait(()=>f.host.querySelector('.project-picker-pop[data-positioned]'));[...f.host.querySelectorAll('.project-picker-list [role=option]')].find(row=>row.textContent.includes(label)).click();await tick()};
-    await wait(()=>scope()?.textContent.includes('自动归属')&&f.host.querySelector('.router-task-composer .sb-agent')?.dataset.agentId==='codex');
+    await wait(()=>f.host.querySelector('.router-task-composer .sb-agent')?.dataset.agentId==='codex');
+    // RouterAgent 不再提供项目/需求选择器，归属固定交给路由器。
+    checks.noProjectPicker=!f.host.querySelector('.project-picker')&&!f.host.querySelector('.project-picker-trigger');
     checks.taskButtonText=send().textContent.trim()==='新建任务';
     checks.emptyInputBlocked=send().disabled;
     checks.noHomeHero=!f.host.querySelector('.hero');
@@ -73,19 +75,14 @@ const result = await renderEventStream([], 'idle', 'router-task-input-ui', {
     await fill('第一项新任务');await add('context.txt');await add('screenshot.png','image');
     if(send().disabled)throw Error('Git 检测失败不应阻止 RouterAgent 发送文字和图片');
     checks.noPrematureCreationError=!f.host.querySelector('[role=alert]');
-    scope().click();await wait(()=>f.host.querySelector('.project-worktree-choice'));
-    const worktree=f.host.querySelector('.project-worktree-choice');
-    checks.automaticWorktreeAvailable=!worktree.disabled&&worktree.getAttribute('aria-checked')==='false';
-    worktree.click();await tick();
-    checks.automaticWorktreeSelected=worktree.getAttribute('aria-checked')==='true'&&!send().disabled&&!f.host.querySelector('[aria-label="新工作树的基准分支"]')&&f.host.querySelector('.project-worktree-hint').textContent.includes('分配后创建');
-    worktree.click();await tick();checks.automaticWorktreeCanCancel=worktree.getAttribute('aria-checked')==='false';
-    worktree.click();await tick();
-    f.host.querySelector('.project-picker').removeAttribute('open');send().click();send().click();await wait(()=>f.submitted.length===1);
+    send().click();send().click();await wait(()=>f.submitted.length===1);
     checks.busySubmission=f.host.querySelector('.session-header')&&f.submitted[0].input.scope.kind==='global';
     checks.executionPreserved=f.submitted[0].input.execution.agentId==='codex'&&f.submitted[0].input.execution.model==='codex-model'&&f.submitted[0].input.execution.effort==='high'&&f.submitted[0].input.execution.permissionMode==='bypassPermissions';
     checks.attachmentPreserved=f.submitted[0].input.attachments[0].name==='context.txt';
     checks.imagePreserved=f.submitted[0].input.attachments[1].kind==='image'&&f.submitted[0].input.attachments[1].name==='screenshot.png';
-    checks.automaticWorktreeSubmitted=f.submitted[0].input.execution.workspaceSelection.mode==='worktree'&&f.submitted[0].input.execution.workspaceSelection.baseRef==='HEAD'&&!!f.submitted[0].input.execution.workspaceSelection.requestId;
+    // 归属与仓库都由路由器决定：执行配置不再携带首页的项目/需求绑定。
+    checks.executionHasNoHomeScope=f.submitted[0].input.execution.projectId===undefined&&f.submitted[0].input.execution.taskScope===undefined&&f.submitted[0].input.execution.requirementId===undefined;
+    checks.worktreeFollowsDefaultSetting=f.submitted[0].input.execution.workspaceSelection.mode==='worktree'&&f.submitted[0].input.execution.workspaceSelection.baseRef==='HEAD'&&!!f.submitted[0].input.execution.workspaceSelection.requestId;
     checks.submissionLocked=send().disabled&&f.host.querySelector('.router-task-composer .sb-agent summary').getAttribute('aria-disabled')==='true';
     f.submitted[0].reject(Error('提交连接失败'));await wait(()=>settle()&&f.host.textContent.includes('提交连接失败'));
     checks.failureKeepsDraft=window.__markdownInput.text(f.host)==='第一项新任务'&&!!f.host.querySelector('[aria-label="移除 context.txt"]')&&!!f.host.querySelector('[aria-label="移除 screenshot.png"]');
@@ -104,21 +101,21 @@ const result = await renderEventStream([], 'idle', 'router-task-input-ui', {
     const queue=f.host.querySelector('.router-input-queue').getBoundingClientRect(),queuedTimer=timer().getBoundingClientRect(),queuedStop=stop().getBoundingClientRect(),queuedInput=box().getBoundingClientRect();
     checks.queueAboveTimerAndStop=queue.bottom<=Math.min(queuedTimer.top,queuedStop.top);
     checks.queuedTimerAndStopShareInputGap=Math.abs(queuedTimer.bottom-queuedStop.bottom)<1&&queuedInput.top-queuedTimer.bottom>0;
-    await chooseScope('输入框需求');
-    scope().click();await wait(()=>f.host.querySelector('.project-worktree-choice'));
-    checks.manualNonGitStillBlocked=f.host.querySelector('.project-worktree-choice').disabled&&f.host.querySelector('.project-worktree-choice').getAttribute('aria-checked')==='false';
-    f.host.querySelector('.project-picker').removeAttribute('open');
-    await fill('需求中的新任务');send().click();await wait(()=>f.submitted.length===4);
-    checks.requirementStillRoutes=f.submitted[3].input.scope.kind==='requirement'&&f.submitted[3].input.scope.requirementId==='req'&&f.submitted[3].input.execution.projectId==='app';
-    f.submitted[3].resolve();await wait(()=>settle());await chooseScope('应用空间');
+    // 关闭全局工作树设置后，同一输入框改为本地工作区，且不再产生工作树请求。
+    f.defaultWorktree(false);await tick();await tick();
+    await fill('本地工作区任务');send().click();await wait(()=>f.submitted.length===4);
+    checks.localFollowsDefaultSetting=f.submitted[3].input.scope.kind==='global'&&f.submitted[3].input.execution.workspaceSelection.mode==='local';
+    checks.noRequirementBinding=f.submitted[3].input.execution.requirementId===undefined&&f.submitted[3].input.execution.projectId===undefined;
+    f.submitted[3].resolve();await wait(()=>settle());
+    f.defaultWorktree(true);await tick();await tick();
     const executor=f.host.querySelector('.router-task-composer .sb-agent');executor.querySelector('summary').click();await tick();
-    checks.noTeamEntry=!executor.textContent.includes('专家团');
+    checks.noLegacyTeamEntry=!executor.textContent.includes('专家团');
     [...executor.querySelectorAll('.sb-sub-entry')].find(row=>row.querySelector('.sb-entry-body')?.firstChild?.textContent.trim()==='Agent').click();await wait(()=>executor.querySelector('[role=option]'));
-    checks.noAssistantEntry=!executor.textContent.includes('个人助手');checks.enabledAgentsHonored=!executor.textContent.includes('Grok');
+    checks.teamEntryOffered=executor.textContent.includes('agent团队');checks.noAssistantEntry=!executor.textContent.includes('个人助手');checks.enabledAgentsHonored=!executor.textContent.includes('Grok');
     [...executor.querySelectorAll('[role=option]')].find(row=>row.textContent.includes('Claude Code')).click();await wait(()=>executor.dataset.agentId==='claude'&&executor.dataset.model==='claude-model');executor.removeAttribute('open');
-    await fill('空间中的新任务');send().click();await wait(()=>f.submitted.length===5);
-    checks.spaceStillRoutes=f.submitted[4].input.scope.kind==='space'&&f.submitted[4].input.scope.projectId==='app';
-    checks.executorIndependent=f.submitted[4].input.execution.agentId==='claude'&&f.submitted[4].input.execution.permissionMode==='ask'&&f.submitted[4].input.execution.workdir==='/fixture/app'&&f.submitted[4].input.execution.additionalDirectories[0]==='/fixture/docs';
+    await fill('切换执行方后的新任务');send().click();await wait(()=>f.submitted.length===5);
+    checks.executorSubmissionKeepsGlobalScope=f.submitted[4].input.scope.kind==='global';
+    checks.executorIndependent=f.submitted[4].input.execution.agentId==='claude'&&f.submitted[4].input.execution.permissionMode==='ask'&&f.submitted[4].input.execution.workdir==='/fixture'&&f.submitted[4].input.execution.additionalDirectories.length===0;
     f.submitted[4].resolve();await wait(()=>settle());
     f.cancelFailure(true);f.host.querySelector('[aria-label="取消待分配任务"]').click();await wait(()=>f.host.textContent.includes('取消失败，输入仍在队列'));
     checks.cancelFailureKeepsQueue=f.host.querySelectorAll('.queue-card').length===4;
@@ -129,7 +126,7 @@ const result = await renderEventStream([], 'idle', 'router-task-input-ui', {
     checks.unavailableKeepsDraft=window.__markdownInput.text(f.host)==='暂存任务';
     shortcut();await tick();checks.unavailableShortcutBlocked=f.submitted.length===5;
     f.availability(true);await wait(()=>!send().disabled);f.idle();await tick();
-    send().click();await wait(()=>f.submitted.length===6);checks.idleStillRoutes=f.submitted[5].input.scope.kind==='space';f.submitted[5].resolve();await wait(()=>settle());
+    send().click();await wait(()=>f.submitted.length===6);checks.idleStillRoutes=f.submitted[5].input.scope.kind==='global';f.submitted[5].resolve();await wait(()=>settle());
     await add('image.png','image');await wait(()=>!send().disabled);shortcut();await wait(()=>f.submitted.length===7);
     checks.imageOnlyShortcutRoutes=f.submitted[6].input.prompt===''&&f.submitted[6].input.attachments[0].kind==='image';f.submitted[6].resolve();await wait(()=>settle()&&send().disabled);
     await fill('重复内容');send().click();await wait(()=>f.submitted.length===8);f.submitted[7].resolve();await wait(()=>settle()&&send().disabled);
@@ -161,8 +158,6 @@ const result = await renderEventStream([], 'idle', 'router-task-input-ui', {
     checks.activeIdentityExcludesStaleQueuedInput=!f.host.querySelector('.router-input-queue');
     f.requestState(direct,'queued','another-active-input',1000);await wait(()=>queueText().length===2);
     checks.clarificationQueueUsesNewPosition=queueText().join('|')==='第三项分配|空闲直接分配';
-    scope().click();await wait(()=>f.host.querySelector('.scope-picker-auto'));f.host.querySelector('.scope-picker-auto').click();await tick();
-    checks.automaticChoiceSurvivesManualScope=scope().textContent.includes('自动归属')&&scope().textContent.includes('工作树');
     await fill('执行方离线时保留草稿');f.renderAgents([]);await wait(()=>send().disabled&&f.host.textContent.includes('暂无可用的执行 Agent'));
     checks.executorUnavailableKeepsComposer=!!f.host.querySelector('.router-task-composer')&&window.__markdownInput.text(f.host)==='执行方离线时保留草稿';
     shortcut();await tick();checks.executorUnavailableCannotSubmit=f.submitted.length===12;
@@ -176,4 +171,4 @@ const result = await renderEventStream([], 'idle', 'router-task-input-ui', {
 
 assert.deepEqual(result.errors, [])
 assert.deepEqual(Object.entries(result.checks).filter(([, passed]) => !passed).map(([name]) => name), [], JSON.stringify(result.layouts))
-console.log('PASS Router task input: shared new-task composer, execution choices, scoped FIFO inputs, retry identity, draft retention, cancellation and routing-only behavior')
+console.log('PASS Router task input: shared new-task composer without a scope picker, global routing, settings-driven worktree, FIFO inputs, retry identity, draft retention, cancellation and routing-only behavior')

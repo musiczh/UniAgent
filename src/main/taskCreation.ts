@@ -76,7 +76,11 @@ export class TaskCreation {
   private async execute<T>(requestId: string, kind: TaskCreationRecord['kind'], payload: unknown, inputText: string, fingerprint: string,
     hooks: { execute: (record: TaskCreationRecord, beforeDispatch: () => Promise<void>) => Promise<T>; existing: (record: TaskCreationRecord) => Promise<T> }): Promise<T> {
     let record = await this.get(requestId)
-    if (record && record.fingerprint !== fingerprint) throw new Error('相同输入 ID 对应不同内容，请重新提交')
+    if (record && record.fingerprint !== fingerprint) {
+      if (record.state !== 'registered') throw new Error('相同输入 ID 对应不同内容，请重新提交')
+      record = { ...record, kind, fingerprint, payload: structuredClone(payload), inputText }
+      await this.save(record)
+    }
     if (!record) {
       record = { version: 1, requestId, inputId: requestId, kind, fingerprint, sessionId: 's_' + randomUUID(), teamProjectId: 'tp_' + randomUUID(),
         state: 'registered', payload: structuredClone(payload), inputText, events: [{ state: 'registered', ts: Date.now() }] }

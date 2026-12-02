@@ -17,10 +17,45 @@ try {
   const badArgs = { requestId: id, mode: 'catalog' }
   const first = await f.call('router_query', badArgs)
   assert.equal(first.error, 'invalid_router_arguments')
+  assert.deepEqual(first.errorDetails.inputSchema?.required, ['requestId', 'mode'], 'invalid arguments return the actual callable schema even when the client lost its field declarations')
+  assert.match(first.errorDetails.message, /mode/)
   const firstVersion = first.errorDetails.current.version
   assert.equal(first.errorDetails.current.state, 'routing')
   const second = await f.call('router_query', badArgs)
   assert.equal(second.errorDetails.current.version, firstVersion + 1, 'repeated protocol errors return the incremented request version')
+
+  const guessed = await f.call('router_query', { requestId: id, version: 2, kind: 'catalog', catalogKind: 'space' })
+  assert.equal(guessed.error, 'invalid_router_arguments', 'the screenshot argument shape remains invalid instead of being silently rewritten')
+  assert.deepEqual(guessed.errorDetails.inputSchema.properties.mode.enum, ['catalog', 'object_detail', 'task_briefs', 'task_detail'])
+  assert.equal(guessed.errorDetails.inputSchema.properties.version, undefined)
+  const corrected = await f.call('router_query', { requestId: id, mode: 'catalog', kind: 'space' })
+  assert.equal(corrected.ok, true)
+  assert.deepEqual(corrected.value.items.map((row: any) => row.id), ['space'])
+  assert.equal(f.journal.length, 0, 'reading and argument recovery never dispatch business input')
+
+  for (const [args, error] of [
+    [{ mode: 'object_detail' }, 'invalid_router_arguments'],
+    [{ mode: 'task_detail' }, 'invalid_router_arguments'],
+    [{ mode: 'task_briefs' }, 'invalid_router_scope'],
+    [{ mode: 'task_briefs', selectedScope: { kind: 'global' } }, 'invalid_router_scope'],
+    [{ mode: 'task_briefs', selectedScope: { kind: 'requirement', requirementId: 'requirement', projectId: 'space' } }, 'invalid_router_scope'],
+    [{ mode: 'catalog', kind: 'space', sourceRef: 'input' }, 'invalid_router_arguments']
+  ] as const) {
+    assert.equal((await f.call('router_query', { requestId: id, ...args })).error, error,
+      'conditional query fields and exclusive scopes remain enforced by the host')
+  }
+  for (const [action, fields, error] of [
+    ['reuse_task', {}, 'router_target_required'],
+    ['create_task_in_requirement', {}, 'router_target_required'],
+    ['create_task_in_space', {}, 'router_target_required'],
+    ['create_requirement_and_task', { projectId: 'space' }, 'router_target_required'],
+    ['clarify', { clarification: '请选择目标' }, 'invalid_clarification_options']
+  ] as const) {
+    const failed = await f.call('router_assign_task', { requestId: id, version: f.db.request(id)!.version, action, reason: '检查条件必填', ...fields })
+    assert.equal(failed.error, error, 'flattening the published schema cannot permit an incomplete assignment')
+    assert.deepEqual(failed.errorDetails.inputSchema.required, ['requestId', 'version', 'action', 'reason'])
+  }
+  assert.equal(f.journal.length, 0, 'invalid assignments never deliver an input')
 
   const missingSource = await f.call('router_query', { requestId: id, mode: 'task_detail', taskId: 'task', sourceRef: 'missing:source' })
   assert.equal(missingSource.error, 'context_unavailable')

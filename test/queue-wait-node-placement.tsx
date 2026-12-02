@@ -80,6 +80,23 @@ try {
   assert.ok(goalContinuation.lastIndexOf('process-queue') > goalContinuation.indexOf('服务端链路已整理完成。'),
     '最终回复之后的原生续轮排队必须显示在回复下方')
 
+  const goalContinuationStarted = render([
+    event(1, 1_000, 'goal_message', { text: '梳理服务端链路' }),
+    queueEvent(2, 2_000, 'queue-native-1', { state: 'waiting', startedAt: 2_000, waitedMs: 0, turnId: 'native-1' }),
+    queueEvent(3, 3_000, 'queue-native-1', { state: 'ready', waitedMs: 1_000, acquired: true, turnId: 'native-1' }),
+    event(4, 4_000, 'agent_message', { id: 'final-answer', phase: 'final_answer', text: '服务端链路已整理完成。' }),
+    queueEvent(5, 5_000, 'queue-native-2', { state: 'waiting', startedAt: 5_000, waitedMs: 0, position: 215, turnId: 'native-2' }),
+    queueEvent(6, 6_000, 'queue-native-2', { state: 'ready', waitedMs: 1_000, acquired: true, turnId: 'native-2' }),
+    event(7, 7_000, 'system_notice', { id: 'notice-next', kind: 'warning', text: '新一轮告警' }, 'failed'),
+  ])
+  assert.deepEqual(metas(goalContinuationStarted), ['1 秒 · 已结束', '1 秒 · 已结束'],
+    'Goal 续轮拿到算力后保留两段已结束排队时长')
+  const replyIdx = goalContinuationStarted.indexOf('服务端链路已整理完成。')
+  const queueIdx = goalContinuationStarted.lastIndexOf('process-queue')
+  const noticeIdx = goalContinuationStarted.indexOf('新一轮告警')
+  assert.ok(replyIdx >= 0 && queueIdx > replyIdx && noticeIdx > queueIdx,
+    'Goal 续轮拿到算力并产生后续事件后，必须按「上一轮最终回复 → 续轮排队 → 后续事件」顺序渲染')
+
   // 场景3 — 单段排队（无追加消息）节点仍留在原位并展示已结束时长。
   const singleEpisode = render([
     event(1, 1_000, 'user_message', { text: '开工' }),

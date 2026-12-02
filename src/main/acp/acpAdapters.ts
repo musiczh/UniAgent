@@ -6,7 +6,7 @@ import type { ACPProvider } from './acpProvider.ts'
  * Every place that used to hard-code `['kimi','grok','deepseek']` now routes
  * through this helper, so adding a provider cannot silently skip a guard.
  */
-export const ACP_ADAPTERS = ['kimi', 'grok', 'deepseek', 'mcode'] as const
+export const ACP_ADAPTERS = ['kimi', 'grok', 'deepseek', 'mcode', 'antigravity'] as const
 
 export type ACPAdapterId = (typeof ACP_ADAPTERS)[number]
 
@@ -19,6 +19,7 @@ export function acpProviderFor(adapter: string | undefined): ACPProvider | undef
   if (adapter === 'deepseek') return 'deepseek'
   if (adapter === 'kimi') return 'kimi'
   if (adapter === 'mcode') return 'mcode'
+  if (adapter === 'antigravity') return 'antigravity'
   if (adapter === 'grok') return 'grok'
   return undefined
 }

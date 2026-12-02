@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import type { ComponentProps } from 'react'
 import { EventStream } from '../src/renderer/components/EventStream.tsx'
-import { handoffTaskAction } from '../src/shared/handoffEvents.ts'
+import { handoffTaskAction, handoffToolName } from '../src/shared/handoffEvents.ts'
 import type { UAEvent } from '../src/shared/types.ts'
 import { renderEventStream } from './regression/render-event-stream.mjs'
 
@@ -117,6 +117,8 @@ const presentation = await renderEventStream([
   };`,
   inspect: `(async()=>{
     const root=document.querySelector('#root');root.style.width='640px';
+    const probe=document.createElement('div');probe.style.backgroundColor='var(--bg-elev1)';root.append(probe);
+    const elev1Bg=getComputedStyle(probe).backgroundColor;probe.remove();
     const cards=[...root.querySelectorAll('.hx')];
     const rows=cards.map(card=>{
       const head=card.querySelector('.hx-head'),action=card.querySelector('.hx-action');
@@ -127,14 +129,14 @@ const presentation = await renderEventStream([
     const keys=['Enter',' '].map(key=>!cards[0].dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true})));
     root.style.width='320px';await new Promise(resolve=>setTimeout(resolve,50));
     const fits=cards.every(card=>card.scrollWidth<=card.clientWidth+1 && card.getBoundingClientRect().right<=root.getBoundingClientRect().right+1);
-    return {rows,jumps:window.__jumps,keys,fits,text:cards.map(card=>card.textContent).join(' '),unresolved:cards.at(-1).hasAttribute('role')};
+    return {rows,elev1Bg,jumps:window.__jumps,keys,fits,text:cards.map(card=>card.textContent).join(' '),unresolved:cards.at(-1).hasAttribute('role')};
   })()`,
 })
 assert.deepEqual(presentation.rows.map((row: any) => row.action), ['派发任务', '追加消息', '强制追加', '任务异常', '任务中止', '任务结束', '派发任务'])
 assert.deepEqual(presentation.rows.map((row: any) => row.color), ['rgb(91, 157, 255)', 'rgb(91, 157, 255)', 'rgb(210, 153, 34)', 'rgb(248, 81, 73)', 'rgb(210, 153, 34)', 'rgb(63, 185, 80)', 'rgb(91, 157, 255)'])
 assert.ok(presentation.rows.every((row: any) => row.last && row.label === '跨agent调用'), '动作是首行最后一个元素，标签保持独立')
-assert.ok(presentation.rows.every((row: any) => row.background === 'rgba(0, 0, 0, 0)' && row.border === '1px' && row.icons === 0), '卡片保留轮廓，不填背景、不重复放图标')
-assert.ok(presentation.rows.every((row: any) => row.nodeBorder === '0px' && row.nodeColor === 'rgb(91, 157, 255)' && row.nodeWidth === 13), '调度图标独立显示在时间轴上，不套圆点')
+assert.ok(presentation.rows.every((row: any) => row.background === presentation.elev1Bg && row.border === '1px' && row.icons === 0), '卡片保留轮廓与 --bg-elev1 底色、不重复放图标')
+assert.ok(presentation.rows.every((row: any) => row.nodeBorder === '1px' && row.nodeColor === 'rgb(91, 157, 255)' && row.nodeWidth === 11), '调度图标位于时间轴圆点内并保留强调色')
 assert.deepEqual(presentation.rows.slice(0, 3).map((row: any) => row.name), ['审查员（Codex）', '审查员（Codex）', '审查员（Codex）'], '追加任务的新 ID 继承角色与 Agent 名称')
 assert.equal(presentation.rows.at(-1).name, 'Codex', '没有角色时只展示一次 Agent 名称')
 assert.deepEqual(presentation.rows.map((row: any) => row.summary), ['派发任务的简要', '追加内容的简要', '立即补充的简要', '异常原因的简要', '由 MCP 中止：中止原因的简要', '完成结果的简要', '不指定角色的任务'])
@@ -182,4 +184,113 @@ assert.equal(syncFollowup.sameCard, true, '结果返回时沿用等待期间的�
 assert.deepEqual(syncFollowup.history, syncFollowup.completed, '历史时间轴继续保留同样的追加与结束卡片')
 assert.deepEqual(syncFollowup.jumps, ['target'], '返回新 taskId 前也能跳转到原目标会话')
 assert.deepEqual(syncFollowup.summaries, ['同步追加的需求', '同步追加执行完成'])
+
+// ---- ACP clients (Antigravity / Grok / Kimi / MiniMax Code) ------------------
+// They project an MCP call as a free-form title ("Run mcp_uniagent_uniagent_task"),
+// publish no provider/server, and Antigravity completes a successful call with
+// `content: null` — so the task id never reaches the renderer. The main process
+// owns the milestone notices; these cases lock that contract in.
+const acpTaskId = 'c3f4b2d4-eb9a-4bf1-b7de-f6c55dd7cb1e'
+const acpToolCall = (seq: number, input: object, state: UAEvent['state'] = 'success'): UAEvent => ({
+  sessionId: 'caller', seq, ts: 3000 + seq, type: 'tool_call', state,
+  payload: {
+    id: `acp-call-${seq}`, name: 'Run mcp_uniagent_uniagent_task',
+    rawName: 'mcp_uniagent_uniagent_task', input, output: '',
+  },
+})
+const acpNotice = (seq: number, kind: 'handoff_start' | 'handoff_end', payload: Record<string, unknown>): UAEvent => ({
+  sessionId: 'caller', seq, ts: 3000 + seq, type: 'system_notice', state: 'success',
+  payload: { id: `${kind}:${String(payload.taskId)}`, kind, ...payload },
+})
+
+const acpDispatch = await renderEventStream([
+  event(0, 'user_message', { text: '派发任务' }),
+  acpToolCall(1, { action: 'create', prompt: 'ACP 派发的任务' }),
+  acpNotice(2, 'handoff_start', {
+    taskId: acpTaskId, targetSessionId: 'acp-target', agentId: 'antigravity',
+    agentName: 'Antigravity', delivery: 'started', prompt: 'ACP 派发的任务',
+  }),
+], 'running', 'caller', {
+  setup: `window.__jumps=[];window.__eventStreamProps={onJumpToSession:id=>window.__jumps.push(id)};`,
+  inspect: `(()=>{
+    const cards=[...document.querySelectorAll('.hx')];const card=cards[0];card?.click();
+    return {count:cards.length,action:card?.querySelector('.hx-action')?.textContent,
+      name:card?.querySelector('.hx-name')?.textContent,summary:card?.querySelector('.hx-summary')?.textContent,
+      jumps:window.__jumps};
+  })()`,
+})
+assert.equal(acpDispatch.count, 1, 'ACP 派发只渲染一张跨 Agent 卡片，通知不与工具行重复')
+assert.equal(acpDispatch.action, '派发任务')
+assert.equal(acpDispatch.name, 'Antigravity')
+assert.equal(acpDispatch.summary, 'ACP 派发的任务')
+assert.deepEqual(acpDispatch.jumps, ['acp-target'], '通知携带的目标会话可直接跳转')
+
+const acpFinished = await renderEventStream([
+  event(0, 'user_message', { text: '派发任务' }),
+  acpToolCall(1, { action: 'create', prompt: 'ACP 派发的任务' }),
+  acpNotice(2, 'handoff_start', {
+    taskId: acpTaskId, targetSessionId: 'acp-target', agentId: 'antigravity',
+    agentName: 'Antigravity', delivery: 'started', prompt: 'ACP 派发的任务',
+  }),
+  acpNotice(3, 'handoff_end', {
+    taskId: acpTaskId, targetSessionId: 'acp-target', agentName: 'Antigravity',
+    status: 'completed', reply: 'ACP 任务完成',
+  }),
+], 'completed', 'caller', {
+  inspect: `(()=>{const cards=[...document.querySelectorAll('.hx')];
+    return {actions:cards.map(card=>card.querySelector('.hx-action')?.textContent),
+      summaries:cards.map(card=>card.querySelector('.hx-summary')?.textContent)};})()`,
+})
+assert.deepEqual(acpFinished.actions, ['派发任务', '任务结束'], '结束通知补一张终态卡片')
+assert.deepEqual(acpFinished.summaries, ['ACP 派发的任务', 'ACP 任务完成'])
+
+// A poll-driven wait only exists in the session state published by the main
+// process; the running get(wait=true) row must not be mistaken for the card.
+const acpWaiting = await renderEventStream([
+  event(0, 'user_message', { text: '等待任务' }),
+  acpToolCall(1, { action: 'get', taskId: acpTaskId, wait: true, timeout: 1800 }, 'running'),
+], 'running', 'caller', {
+  setup: `window.__eventStreamProps={waitingForHandoff:${JSON.stringify({
+    handoffId: acpTaskId, awaitedSessionId: 'acp-target', agentId: 'antigravity',
+    agentName: 'Antigravity', label: 'ACP 派发的任务',
+  })},onJumpToSession:()=>{}};`,
+  inspect: `(()=>{const line=document.querySelector('.handoff-wait-line');
+    return line?{text:line.textContent,clickable:line.getAttribute('role')==='button'}:null})()`,
+})
+assert.ok(acpWaiting, '轮询等待期间必须显示等待行')
+assert.match(acpWaiting.text, /等待 Antigravity 的 ACP 派发的任务/)
+assert.equal(acpWaiting.clickable, true, '等待行可跳转到目标任务会话')
+
+// A structured MCP payload that only carries `output` (no `result`) must still
+// resolve its task id — ACP/Grok style names are normalised to the bare tool.
+const outputOnly = await renderEventStream([
+  event(0, 'user_message', { text: '派发任务' }),
+  event(1, 'tool_call', {
+    id: 'output-only', provider: 'mcp', server: 'uniagent',
+    name: 'uniagent__uniagent_task', input: { action: 'create', prompt: '仅回传 output 的任务' },
+    output: `taskId=${acpTaskId}\n\n[uniagent:event=started]`,
+  }),
+], 'running', 'caller', {
+  inspect: `(()=>{const cards=[...document.querySelectorAll('.hx')];
+    return {count:cards.length,action:cards[0]?.querySelector('.hx-action')?.textContent,
+      summary:cards[0]?.querySelector('.hx-summary')?.textContent};})()`,
+})
+assert.equal(outputOnly.count, 1, '仅有 output 的结果也要解析出 taskId 并出卡片')
+assert.equal(outputOnly.action, '派发任务')
+assert.equal(outputOnly.summary, '仅回传 output 的任务')
+
+// Provider-neutral tool-name normalisation (the actual root cause of the bug).
+assert.equal(handoffTaskAction({ payload: { name: 'Run mcp_uniagent_uniagent_task', input: { action: 'create' } } }), 'create')
+assert.equal(handoffTaskAction({ payload: { name: 'mcp_uniagent_uniagent_task', input: { action: 'get' } } }), 'get')
+assert.equal(handoffTaskAction({ payload: { name: 'Run mcp_uniagent_uniagent_task', input: { action: 'followup' } } }), 'followup')
+assert.equal(handoffTaskAction({ payload: { name: 'mcp__uniagent__uniagent_task', input: { action: 'stop' } } }), 'stop')
+assert.equal(handoffTaskAction({ payload: { name: 'uniagent__create_uniagent_task', input: {} } }), 'create')
+assert.equal(handoffTaskAction({ payload: { rawName: 'mcp_uniagent_get_uniagent_task', name: 'Run 查询', input: {} } }), 'get')
+assert.equal(handoffTaskAction({ payload: { name: 'Run mcp_uniagent_uniagent_query', input: { action: 'get' } } }), undefined)
+assert.equal(handoffTaskAction({ payload: { name: 'uniagent_task', input: {} } }), undefined)
+assert.equal(handoffToolName('Run mcp_uniagent_uniagent_task'), 'uniagent_task')
+assert.equal(handoffToolName('mcp__uniagent__uniagent_task'), 'uniagent_task')
+assert.equal(handoffToolName('uniagent__project_memory'), 'project_memory')
+assert.equal(handoffToolName('read_file'), 'read_file')
+
 console.log('uniagent-mcp-rendering: ok')

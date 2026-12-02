@@ -20,7 +20,7 @@ try {
     let generated = 0, send = false, settle!: () => void
     const titles = new TaskTitleService(new TaskMetadataStore(join(root, mode)), {
       session: id => id === mode ? session : undefined, agents: () => [agent], config: () => ({ enabled: true, agentId: 'claude', model: 'small' }),
-      generate: async () => { generated++; return '{"title":"修复图片漏显","description":"任务描述夹具","needsClarification":false}' }
+      generate: async () => { generated++; return '{"title":"修复图片漏显","description":"任务描述夹具"}' }
     }, { debounceMs: 8 })
     const bridge = new TaskTitleIntegration(titles, id => id === mode ? session : undefined)
     const runner = new TurnRunner(mode, { n: 1 }), sdk = new EventEmitter() as any

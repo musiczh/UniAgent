@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { renderEventStream } from './regression/render-event-stream.mjs'
+
 const result = await renderEventStream([], 'idle', 'model-source-feedback', {
   setup: `
     import {ModelSourceSettings} from './src/renderer/components/ModelSourceSettings';
@@ -12,41 +13,57 @@ const result = await renderEventStream([], 'idle', 'model-source-feedback', {
   inspect: `(async()=>{
     const wait=async(fn)=>{for(let i=0;i<150;i++){if(fn())return;await new Promise(r=>setTimeout(r,20))}throw new Error('UI wait timed out: '+document.body.textContent.slice(-1200))};
     const button=text=>[...document.querySelectorAll('button')].find(button=>button.textContent.trim()===text);
-    await wait(()=>document.querySelector('.rowlink'));const officialListIcon=document.querySelectorAll('.rowlink')[1].querySelector('img')?.src.startsWith('data:image/svg+xml;base64,');document.querySelector('.rowlink').click();await wait(()=>button('显示'));
+    const tab=prefix=>[...document.querySelectorAll('[role=tab]')].find(t=>t.textContent.includes(prefix));
+    const enter=(input,value)=>{Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,value);input.dispatchEvent(new Event('input',{bubbles:true}))};
+
+    await wait(()=>document.querySelector('.rowlink'));
+    const officialListIcon=document.querySelectorAll('.rowlink')[1].querySelector('img')?.src.startsWith('data:image/svg+xml;base64,');
+    document.querySelector('.rowlink').click();await wait(()=>button('显示'));
+
+    tab('生效 Agent').click();await wait(()=>document.querySelectorAll('.model-source-agent').length===2);
     const result={officialListIcon,agents:[...document.querySelectorAll('.model-source-agent .r-label')].map(row=>row.textContent)};
+    tab('模型').click();await wait(()=>document.querySelector('.ms-ctx-pill'));
+
     button('显示').click();await wait(()=>button('隐藏')&&document.querySelector('.model-source-key input').value==='revealed-fixture-key');
-    result.revealCalls=window.reveals;result.revealed=document.querySelector('.model-source-key input').value;button('隐藏').click();
-    await wait(()=>document.querySelector('.model-source-key input').value==='');result.hiddenValue=document.querySelector('.model-source-key input').value;
+    result.revealCalls=window.reveals;result.revealed=document.querySelector('.model-source-key input').value;
+    button('隐藏').click();await wait(()=>document.querySelector('.model-source-key input').value==='');
+    result.hiddenValue=document.querySelector('.model-source-key input').value;
+
     button('验证 API Key').click();await wait(()=>window.resolveTest&&button('验证中…'));
-    result.testingButton=button('验证中…')!==undefined;result.testingVisible=!!document.querySelector('.model-source-key-heading .model-source-key-result[role=status]');
+    result.testingButton=button('验证中…')!==undefined;
+    result.testingVisible=document.querySelector('.model-source-connection-state[role=status]')?.textContent==='验证中';
     window.resolveTest({state:'connected',modelId:'deepseek-flash',endpointId:'anthropic-messages',checkedAt:Date.now(),elapsedMs:123,message:'连接成功'});
     await wait(()=>!document.querySelector('.model-source-form').disabled);
-    result.resultNearButton=document.querySelector('.model-source-key-heading')?.textContent.includes('API Key 验证通过')===true;
     result.connected=document.querySelector('.model-source-connection-state')?.textContent==='已连接';
-    result.noKeyHelper=!document.querySelector('.model-source-key .set-detail-sub');
     result.keyStatusBesideButton=document.querySelector('.model-source-key-result').parentElement===button('验证 API Key').parentElement;
-    result.contextMax=document.querySelector('.model-source-context input').max;
-    result.limitVisible=document.querySelector('.model-source-context').textContent.includes('1,048,576');
-    const enter=(input,value)=>{Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,value);input.dispatchEvent(new Event('input',{bubbles:true}))};
-    enter(document.querySelector('.model-source-context input'),'1048577');await new Promise(r=>setTimeout(r,30));
+
+    // Click-to-edit context window & official cap validation
+    const ctxPill=document.querySelector('button[aria-label="编辑 deepseek-flash 上下文窗口"]');
+    result.pillText=ctxPill.textContent.trim();
+    result.limitTooltip=ctxPill.title.includes('1,048,576');
+    ctxPill.click();await wait(()=>document.querySelector('input[aria-label="deepseek-flash 上下文窗口"]'));
+    result.contextMax=document.querySelector('input[aria-label="deepseek-flash 上下文窗口"]').max;
+    enter(document.querySelector('input[aria-label="deepseek-flash 上下文窗口"]'),'1048577');await new Promise(r=>setTimeout(r,30));
     button('保存并应用').click();await wait(()=>document.querySelector('[role=alert]')||window.saves.length);
-    if(window.saves.length)throw new Error('limit input did not reach draft: '+JSON.stringify({input:document.querySelector('.model-source-context input').value,models:window.saves[0].source.models}));
     result.rejectedOverLimit=window.saves.length===0&&document.querySelector('[role=alert]').textContent.includes('官方上限');
-    enter(document.querySelector('.model-source-context input'),'1048576');await new Promise(r=>setTimeout(r,30));
-    button('保存并应用').click();await wait(()=>window.saves.length&&document.querySelector('.dirty')?.textContent==='已保存'&&document.querySelector('.model-source-feedback')?.textContent.includes('来源已保存')&&!document.querySelector('.model-source-form').disabled);result.savedKey=window.saves[0].source.apiKey;
+    if(!document.querySelector('input[aria-label="deepseek-flash 上下文窗口"]'))document.querySelector('button[aria-label="编辑 deepseek-flash 上下文窗口"]').click();
+    await wait(()=>document.querySelector('input[aria-label="deepseek-flash 上下文窗口"]'));
+    enter(document.querySelector('input[aria-label="deepseek-flash 上下文窗口"]'),'1048576');await new Promise(r=>setTimeout(r,30));
+    button('保存并应用').click();await wait(()=>window.saves.length&&document.querySelector('.dirty')?.textContent==='已保存'&&document.querySelector('.model-source-feedback')?.textContent.includes('来源已保存')&&!document.querySelector('.model-source-form').disabled);
+    result.savedKey=window.saves[0].source.apiKey;
+
+    // Search filter & inline add model
+    enter(document.querySelector('input[aria-label="筛选模型"]'),'v4-pro');await wait(()=>document.querySelectorAll('.model-source-model').length===1);
+    result.filteredCount=document.querySelectorAll('.model-source-model').length;
+    enter(document.querySelector('input[aria-label="筛选模型"]'),'');await wait(()=>document.querySelectorAll('.model-source-model').length===2);
+
     button('验证 API Key').click();await wait(()=>button('验证中…'));
     window.resolveTest({state:'failed',modelId:'deepseek-flash',endpointId:'anthropic-messages',checkedAt:Date.now(),elapsedMs:123,message:'连接失败（HTTP 401）'});
     await wait(()=>!document.querySelector('.model-source-form').disabled);
-    result.failureVisible=document.querySelector('.model-source-key-heading .model-source-key-result.failed').textContent.includes('HTTP 401');
+    result.failureVisible=document.querySelector('.ms-inline-error')?.textContent.includes('HTTP 401');
     result.failedState=document.querySelector('.model-source-connection-state').textContent==='连接失败';
-    const codex=document.querySelector('input[aria-label="在 Codex 生效"]');codex.click();await wait(()=>codex.checked);
-    const choices=document.querySelector('.model-source-model-choices');choices.querySelector('summary').click();
-    const row=codex.closest('.row'),center=el=>{const r=el.getBoundingClientRect();return (r.top+r.bottom)/2};
-    result.agentRowAligned=Math.abs(center(codex)-center(row.querySelector('.r-main')))<1&&Math.abs(center(codex)-center(row.querySelector('.r-control')))<1;
-    result.choicesBelowRow=choices.getBoundingClientRect().top>=row.getBoundingClientRect().bottom-1;
-    const controls=document.querySelector('.model-source-context-control');
-    result.modelControlsAligned=Math.abs(center(controls.querySelector('input'))-center(controls.querySelector('button')))<1;
-    result.contextWidth=controls.querySelector('input').getBoundingClientRect().width;
+
+    // Query models spinning & partial/failed/retry states
     const resolveQuery=async(mode)=>{
       window.queries=[];button('查询模型').click();await wait(()=>window.queries.length===3&&button('查询中…'));
       result.querySpinning=!!button('查询中…').querySelector('.is-spinning');
@@ -56,8 +73,13 @@ const result = await renderEventStream([], 'idle', 'model-source-feedback', {
       await wait(()=>button('查询模型')&&!document.querySelector('.model-source-form').disabled);
       return {state:document.querySelector('.model-source-query-result').className,text:document.querySelector('.model-source-query-result').textContent,count:document.querySelectorAll('.model-source-model').length};
     };
-    result.querySuccess=await resolveQuery('success');result.queryPartial=await resolveQuery('partial');result.queryFailure=await resolveQuery('failed');result.queryRetry=await resolveQuery('success');
-    button('返回数据源').click();await wait(()=>button('＋ 添加数据源'));button('＋ 添加数据源').click();await wait(()=>document.querySelector('.model-source-presets'));
+    result.querySuccess=await resolveQuery('success');
+    result.queryPartial=await resolveQuery('partial');
+    result.queryFailure=await resolveQuery('failed');
+    result.queryRetry=await resolveQuery('success');
+
+    button('返回数据源').click();await wait(()=>button('添加数据源'));
+    button('添加数据源').click();await wait(()=>document.querySelector('.model-source-presets'));
     result.officialPresetIcon=[...document.querySelectorAll('.model-source-preset')].find(el=>el.textContent.includes('火山方舟')).querySelector('img')?.src.startsWith('data:image/svg+xml;base64,');
     return result;
   })()`
@@ -72,28 +94,24 @@ assert.equal(result.hiddenValue, '')
 assert.equal(result.savedKey, undefined, 'revealing a key must not replace protocol-specific saved credentials')
 assert.equal(result.testingButton, true)
 assert.equal(result.testingVisible, true)
-assert.equal(result.resultNearButton, true)
 assert.equal(result.connected, true)
+assert.equal(result.keyStatusBesideButton, true)
+assert.equal(result.pillText, '1.05M')
+assert.equal(result.limitTooltip, true)
 assert.equal(result.contextMax, '1048576')
-assert.equal(result.limitVisible, true)
 assert.equal(result.rejectedOverLimit, true)
+assert.equal(result.filteredCount, 1)
 assert.equal(result.failureVisible, true)
 assert.equal(result.failedState, true)
-assert.equal(result.agentRowAligned, true)
-assert.equal(result.choicesBelowRow, true)
-assert.equal(result.modelControlsAligned, true)
-assert.equal(result.noKeyHelper, true)
-assert.equal(result.keyStatusBesideButton, true)
-assert.equal(result.contextWidth, 128)
 assert.equal(result.querySpinning, true)
 assert.equal(result.queryAnimation, true)
 assert.equal(result.queryNearButton, true)
-assert.match(result.querySuccess.text, /查询成功/)
+assert.match(result.querySuccess.text, /已同步/)
 assert.match(result.queryPartial.state, /partial/)
 assert.match(result.queryPartial.text, /已保留原配置/)
 assert.match(result.queryFailure.text, /fixture network unavailable/)
 assert.equal(result.queryFailure.count, result.querySuccess.count, 'failed queries preserve the existing models')
-assert.match(result.queryRetry.text, /查询成功/)
+assert.match(result.queryRetry.text, /已同步/)
 assert.equal(result.officialListIcon, true)
 assert.equal(result.officialPresetIcon, true)
-console.log('✓ model source feedback: saved credential reveal, test pending/result placement, connection state, limits and supported Agents')
+console.log('✓ model source feedback: credential reveal, click-to-edit context limit, search filter, status feedback and query retries')

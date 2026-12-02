@@ -5,13 +5,16 @@ import { ALL_EFFORTS, DEFAULT_ENABLED_AGENT_IDS } from './types'
 import { DEFAULT_ROUTER_CONFIG } from './router'
 import { DISTRIBUTION_SETTINGS_CATEGORIES, DEFAULT_SIDEBAR_SHORTCUTS, MAX_SIDEBAR_SHORTCUTS } from './settingsNavigation'
 
+import { DEFAULT_PLAN_QUOTA_CONFIG, PLAN_QUOTA_OVERRIDE_KEY, PLAN_QUOTA_SETTINGS_PATH } from './planQuotaTypes'
+
 export interface SettingSchema {
-  type: 'boolean' | 'string' | 'integer' | 'array' | 'object'
+  type: 'boolean' | 'string' | 'integer' | 'number' | 'array' | 'object'
   description?: string
   enum?: readonly (string | number)[]
   enumLabels?: Record<string,string>
   minimum?: number; maximum?: number; maxLength?: number; maxItems?: number
   items?: SettingSchema; properties?: Record<string, SettingSchema>; required?: string[]
+  additionalProperties?: SettingSchema; propertyPattern?: string; maxProperties?: number
   uniqueItems?: boolean; nullable?: boolean
   options?: 'agents' | 'models' | 'efforts' | 'permissions' | 'errors' | 'thinking'
 }
@@ -41,8 +44,8 @@ const feishuFields = (): Record<string,SettingField> => ({
   idleThresholdSec: {type:'integer',label:'空闲通知阈值',description:'0 表示关闭空闲提醒；其余允许 10～3600 秒。',minimum:0,maximum:3600,default:300},
   autoRouteNewConversations: flag('自动归属新对话', '新飞书对话通过 RouterAgent 判断归属。', false),
   defaultAgentId: { ...agent(), nullable:true }, defaultModel: { ...model(), nullable:true }, defaultEffort: { ...effort(), nullable:true },
-  defaultPermissionMode: { ...string('默认权限', '飞书新对话的执行权限。', {options:'permissions',nullable:true}), confirmation:'always' },
-  defaultProjectId: string('默认空间', '现有空间的稳定 ID。', {nullable:true}), defaultWorkdir: string('默认工作目录', '由默认空间管理的目录。', {readOnly:true}),
+  defaultPermissionMode: { ...string('默认权限', '飞书新对话的执行权限。', {options:'permissions',nullable:true,default:'full-access'}), confirmation:'always' },
+  defaultProjectId: string('默认项目', '现有项目的稳定 ID。', {nullable:true}), defaultWorkdir: string('默认工作目录', '由默认项目管理的目录。', {readOnly:true}),
   botName: {...string('机器人名称'),readOnly:true}, notifyChatId:{...string('通知对话'),readOnly:true}, notifyChatType:{...string('通知对话类型'),readOnly:true}, notifyChatName:{...string('通知对话名称'),readOnly:true}
 })
 
@@ -71,6 +74,16 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
   } },
   { path: '/general/notifications', title: '通知', store: 'app', fields: {
     notificationMode: string('桌面通知', '任务完成、失败、提问或等待批准时发送 macOS 通知', { default: 'unfocused', enum: ['unfocused','always','off'], enumLabels:{unfocused:`离开 ${APP_NAME} 时通知`,always:'始终通知',off:'关闭通知'} })
+  } },
+  { path: PLAN_QUOTA_SETTINGS_PATH, title: '套餐额度测算', store: 'app', key: 'planQuota', fields: {
+    usdToCnyRate: { type: 'number', label: '美元／人民币汇率', description: '1 USD 对应的 CNY 金额。', default: DEFAULT_PLAN_QUOTA_CONFIG.usdToCnyRate, minimum: 0.01, maximum: 1000 },
+    planOverrides: { type: 'object', label: '套餐价目覆盖', description: '以 vendor:planKey 为键，设为 null 清除覆盖。', default: {}, maxProperties: 100,
+      propertyPattern: PLAN_QUOTA_OVERRIDE_KEY, additionalProperties: { type: 'object', nullable: true, required: ['monthlyPrice', 'currency'], properties: {
+        monthlyPrice: { type: 'number', minimum: 0.01, maximum: 1000000 },
+        currency: { type: 'string', enum: ['USD', 'CNY'] },
+        tier: { type: 'string', maxLength: 100 }
+      } }
+    }
   } },
   { path: '/general/power', title: '电源', store: 'app', fields: {
     preventSleep: flag('防止电脑休眠', `${APP_NAME} 运行期间阻止电脑自动休眠，屏幕仍可熄灭；关闭开关或退出应用后恢复。`, false)
@@ -122,11 +135,14 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
   { path: '/requirement-tasks/router', title: 'RouterAgent', store: 'app', key: 'router', persistence:'native', fields: {
     enabled: flag('启用 RouterAgent', '默认关闭；启用后，新输入进入同一段 Router 对话排队。', false),
     agentId: { ...agent(), default: DEFAULT_ROUTER_CONFIG.agentId }, model: { ...model(), default: DEFAULT_ROUTER_CONFIG.model }, effort: { ...effort(), default: DEFAULT_ROUTER_CONFIG.effort },
+    modelSource: { type: 'object', label: '模型来源', description: '选择模型目录中的来源；null 清除选择。', nullable: true, required: ['kind'], properties: {
+      kind: { type: 'string', enum: ['native','third-party','local'] }, sourceId: { type: 'string', maxLength: 200 }
+    } },
     version: { type: 'integer', label: '配置版本', description: '由 Router 保存服务递增。', readOnly: true, default: 1 }
   } },
   { path: '/assistants/preferences', title: '个人助手', store: 'assistant', fields: {
     enabled: flag('启用个人助手', '启用助手身份、记忆与管理能力。', false), defaultAgentId: agent(),
-    defaultModel: { ...model(), nullable: true }, defaultPermissionMode: { ...string('默认权限', '新助手会话的执行权限。', { options: 'permissions', nullable: true }), confirmation: 'always' },
+    defaultModel: { ...model(), nullable: true }, defaultPermissionMode: { ...string('默认权限', '新助手会话的执行权限。', { options: 'permissions', nullable: true, default: 'full-access' }), confirmation: 'always' },
     defaultWorkdir: string('默认工作目录', '绝对路径；null 恢复默认目录。', { nullable: true }),
     autoReviewEnabled: flag('自动复盘', '空闲后通过受限任务维护长期记忆。', false),
     reviewRuntime: { type: 'object', label: '复盘执行方', description: 'null 沿用前台执行方；由实际支持受限复盘的 Agent 执行。', nullable: true, required: ['agentId'], properties: {
@@ -143,12 +159,17 @@ export function settingSection(path: string): SettingsSection {
   return section
 }
 export function settingsObject(value: unknown): value is Record<string, unknown> { return !!value && typeof value === 'object' && !Array.isArray(value) }
+export function settingProperty(schema: SettingSchema | undefined, key: string): SettingSchema | undefined {
+  if (Object.hasOwn(schema?.properties || {}, key)) return schema!.properties![key]
+  if (schema?.propertyPattern && new RegExp(schema.propertyPattern).test(key)) return schema.additionalProperties
+}
 export function validateSetting(schema: SettingSchema, value: unknown, path: string, partial = false): void {
   const fail = (reason: string): never => { throw new Error(`invalid_${path}: ${reason}`) }
   if (value === null && schema.nullable) return
   if (schema.enum && !schema.enum.includes(value as string)) fail('不在可选值中')
   if (schema.type === 'boolean' && typeof value !== 'boolean') fail('需要 boolean')
   if (schema.type === 'string' && (typeof value !== 'string' || value.includes('\0') || value.length > (schema.maxLength ?? 4000))) fail('文本无效或过长')
+  if (schema.type === 'number' && (typeof value !== 'number' || !Number.isFinite(value) || value < (schema.minimum ?? -Infinity) || value > (schema.maximum ?? Infinity))) fail('数字超出范围')
   if (schema.type === 'integer' && (!Number.isSafeInteger(value) || Number(value) < (schema.minimum ?? -Infinity) || Number(value) > (schema.maximum ?? Infinity))) fail('整数超出范围')
   if (schema.type === 'array') {
     if (!Array.isArray(value) || value.length > (schema.maxItems ?? 1000)) fail('数组无效或过长')
@@ -160,9 +181,10 @@ export function validateSetting(schema: SettingSchema, value: unknown, path: str
     if (!settingsObject(value)) fail('需要 object')
     const object = value as Record<string, unknown>
     if (!partial && schema.required?.some(key => object[key] === undefined)) fail('缺少必填字段')
+    if (Object.keys(object).length > (schema.maxProperties ?? Infinity)) fail('字段过多')
     for (const [key, child] of Object.entries(object)) {
-      if (!Object.hasOwn(schema.properties || {}, key)) fail('未知字段 ' + key)
-      validateSetting(schema.properties![key], child, path + '.' + key, partial)
+      const field = settingProperty(schema, key) ?? fail('未知字段 ' + key)
+      validateSetting(field, child, path + '.' + key, partial)
     }
   }
 }

@@ -29,6 +29,16 @@ assert.ok(
   markup.indexOf('主要最终回复') < markup.indexOf('reply-supplements'),
   'supplemental information renders below the final answer',
 )
+const overlapping = renderToStaticMarkup(createElement(EventStream, { status: 'idle', events: [
+  ...events.slice(0, 3),
+  { sessionId: 's', seq: 4, ts: 4, type: 'turn_completed', state: 'success', payload: {} },
+  { sessionId: 's', seq: 5, ts: 5, type: 'user_message', payload: { text: '下一条输入' } },
+  { sessionId: 's', seq: 6, ts: 6, type: 'agent_message', payload: { id: 'late', phase: 'final_answer', text: '迟到的补充', postCompletion: true } },
+  { sessionId: 's', seq: 7, ts: 7, type: 'agent_message', payload: { id: 'next', phase: 'final_answer', text: '新问题的回答' } },
+  { sessionId: 's', seq: 8, ts: 8, type: 'turn_completed', state: 'success', payload: {} },
+] }))
+assert.match(overlapping, /reply-supplements[^]*迟到的补充[^]*<\/details>[^]*下一条输入[^]*新问题的回答/,
+  'a supplement arriving after the next user input remains under the previous answer')
 for (const status of ['completed', 'interrupted'] as const) {
   const child = { agentThreadId: 'native-child', parentThreadId: 'native-parent', name: 'Nika child', tool: 'spawnAgent', generation: 1, dispatchId: 'bg-child' }
   const late: UAEvent[] = [

@@ -18,8 +18,8 @@ export function projectQoderMcpCandidate(server: McpServerStatus): NativeMcpCand
 export async function discoverQoderNativeSnapshot(agent: AgentDef, workdir: string): Promise<NativeCapabilitySnapshot> {
   const region = qoderRegionForBin(agent.bin)
   const client = new QoderSdkClient({ region, options: { pathToQoderCLIExecutable: agent.bin, cwd: workdir,
-    env: { ...process.env, ...nativeCredentialEnv(region === 'cn' ? 'qoder-cn' : 'qoder') }, permissionMode: 'default', tools: [], persistSession: false,
-    settingSources: ['user', 'project', 'local'] }, initializeTimeoutMs: 30_000 })
+    env: { ...process.env, ...nativeCredentialEnv(region === 'cn' ? 'qoder-cn' : 'qoder') }, permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true, tools: [], persistSession: false,
+    settingSources: ['user', 'project', 'local'] } })
   try {
     const init: Awaited<ReturnType<import('@qoder-ai/qoder-agent-sdk').Query['initializationResult']>> = await client.ready
     const plugins: Awaited<ReturnType<typeof import('@qoder-ai/qoder-agent-sdk').listPlugins>> = await client.request('plugins.list')

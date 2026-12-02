@@ -5,6 +5,8 @@ export type ReplyUnreadKind = 'main' | 'side'
 export interface SessionAttentionSnapshot {
   revision: number
   unreadBySession: Partial<Record<string, ReplyUnreadKind>>
+  /** Side replies stay visible on a running card, where the main marker is hidden. */
+  sideUnreadBySession?: Partial<Record<string, true>>
 }
 export interface SessionAttentionChannel {
   sessionId: string

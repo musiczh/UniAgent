@@ -1,5 +1,6 @@
 import { prepareAssistantMessage, prepareAssistantInitializationForSession, reconcileAssistantInput, stripAssistantContext, type AssistantMessage } from '../assistant/context'
 import { sessionInstructions } from '../sessionInstructions'
+import { tagNotSubmitted } from '../teamRuntime'
 import { splitFeishuContext } from '../../shared/feishuContext'
 import { splitWeixinContext } from '../../shared/weixin'
 import { EventEmitter } from 'node:events'
@@ -18,6 +19,7 @@ import { readZCodeCapabilities } from './capabilities'
 import type { GoalState, NativeCapabilitySnapshot, NativeGoalUpdate } from '../../shared/nativeCapabilities'
 import { ZCodeCacheStore, sanitizeZCodeSelection, zcodePayloadHash } from './store'
 import { sessionStoreWriteCommitted } from '../sessionStore'
+import { computeCost } from '../pricing'
 
 interface RunnerOptions {
   session: Session; runtime: ZCodeRuntime; pool: ZCodeRuntimePool; clientId: string; nextSeq(): number; persist(): void
@@ -47,6 +49,7 @@ export class ZCodeRunner extends EventEmitter {
   private disposePromise?: Promise<void>
   private active?: ZCodeDeliveryRecord
   private completedCommands = new Set<string>()
+  private autoApprovals = new Set<string>()
   private eventHashes = new Map<string, string>()
   private cacheTimer?: ReturnType<typeof setTimeout>
   private turnTimer?: ReturnType<typeof setTimeout>
@@ -157,8 +160,9 @@ export class ZCodeRunner extends EventEmitter {
     this.options.persist()
   }
   private mode(config: SessionConfig): 'build' | 'edit' | 'guarded' | 'yolo' {
-    if (!config.permissionMode || !Object.hasOwn(ZCODE_PERMISSION_VALUES, config.permissionMode)) throw new Error('ZCode 不支持所选权限模式')
-    return ZCODE_PERMISSION_VALUES[config.permissionMode as keyof typeof ZCODE_PERMISSION_VALUES]
+    const mode = config.permissionMode || 'full-access'
+    if (!Object.hasOwn(ZCODE_PERMISSION_VALUES, mode)) throw new Error('ZCode 不支持所选权限模式')
+    return ZCODE_PERMISSION_VALUES[mode as keyof typeof ZCODE_PERMISSION_VALUES]
   }
   private nativeSelection(): ZCodeModelSelection | undefined {
     const config = this.state?.config
@@ -302,6 +306,17 @@ export class ZCodeRunner extends EventEmitter {
     this.emitProjection(reset)
     this.scheduleCache()
     this.emit('state', { phase: state.control.phase, pendingInteractions: state.pendingInteractions.length, canStop: state.control.canStop })
+    if ((this.session.config.permissionMode || 'full-access') === 'full-access') {
+      for (const interaction of state.pendingInteractions) {
+        if (interaction.kind !== 'permission' || interaction.payload?.sensitive || this.autoApprovals.has(interaction.interactionId)) continue
+        const options = interaction.payload?.options
+        const allow = options?.find((option: any) => option.kind === 'allowAlways') || options?.find((option: any) => option.kind === 'allowOnce')
+        if (!allow) continue
+        this.autoApprovals.add(interaction.interactionId)
+        void this.respondResult(interaction.interactionId, { optionId: allow.optionId }).catch(error =>
+          this.emit('event', { sessionId: this.session.id, seq: this.options.nextSeq(), ts: Date.now(), type: 'error', state: 'failed', payload: { message: String(error) } }))
+      }
+    }
     const goal = state.goal
     const worktreePrefix = worktreeInstructions(this.session.config)
     const cumulative = state.usage?.cumulative
@@ -393,14 +408,15 @@ export class ZCodeRunner extends EventEmitter {
   }
   async submit(record: ZCodeDeliveryRecord): Promise<ZCodeCommandAck> {
     if (this.disposed || this.disposePromise || !this.state || this.flight || this.active || record.phase !== 'prepared' || record.nativeSessionId !== this.session.nativeSessionId
-      || this.session.zcodeState?.deliveries.find(item => item.commandId === record.commandId) !== record || zcodePayloadHash(record.submission) !== record.payloadHash) throw new Error('ZCode 输入记录无效或状态尚未确认')
+      || this.session.zcodeState?.deliveries.find(item => item.commandId === record.commandId) !== record || zcodePayloadHash(record.submission) !== record.payloadHash) throw tagNotSubmitted(new Error('ZCode 输入记录无效或状态尚未确认'))
     this.active = record
     this.usageStart = { ...this.state.usage?.cumulative }
     record.phase = 'sent'
     try { this.options.persist() } catch (error) {
-      if (!sessionStoreWriteCommitted(error)) record.phase = 'prepared'
+      const committed = sessionStoreWriteCommitted(error)
+      if (!committed) record.phase = 'prepared'
       this.active = undefined
-      throw error
+      throw committed ? error : tagNotSubmitted(error)
     }
     this.session.zcodeState!.suspendedAfterStop = false
     this.emit('delivery', record)
@@ -434,7 +450,22 @@ export class ZCodeRunner extends EventEmitter {
         this.complete({ commandId: record.commandId, interrupted: false, failed: true, delivery: ack.status === 'failed' ? 'failed' : 'not-submitted' })
       }
       return ack
-    } catch (error) { delivery?.failed(!submitted); this.failActive('ZCode 输入回执未确认，已暂停自动发送'); throw error }
+    } catch (error) {
+      delivery?.failed(!submitted)
+      if (!submitted) {
+        // A local pre-submit failure proves nothing reached the engine: clean
+        // the flight without poisoning the ledger as `uncertain`.
+        if (this.turnTimer) clearTimeout(this.turnTimer)
+        this.turnTimer = undefined
+        if (this.active === record) this.active = undefined
+        record.phase = 'failed'
+        try { this.options.persist() } catch { /* persistence already reported */ }
+        this.emit('delivery', record)
+        throw tagNotSubmitted(error)
+      }
+      this.failActive('ZCode 输入回执未确认，已暂停自动发送')
+      throw error
+    }
   }
   private observeActive(): void {
     const record = this.active
@@ -470,11 +501,16 @@ export class ZCodeRunner extends EventEmitter {
     if (start && isRecord(cumulative) && result.delivery === 'observed') {
       const count = (key: string) => Math.max(0, Number(cumulative[key]) || 0)
       const delta = (key: string) => Math.max(0, count(key) - (Number(start[key]) || 0))
+      const inputTokens = delta('inputTokens'), outputTokens = delta('outputTokens'), cachedInputTokens = delta('cacheReadTokens')
+      const sessionInputTokens = count('inputTokens'), sessionOutputTokens = count('outputTokens'), sessionCachedInputTokens = count('cacheReadTokens')
+      const pricedAt = Date.now()
+      const cost = computeCost({ inputTokens, outputTokens, cachedInputTokens }, this.selection.modelId, undefined, { at: pricedAt })
+      const sessionCost = computeCost({ inputTokens: sessionInputTokens, outputTokens: sessionOutputTokens, cachedInputTokens: sessionCachedInputTokens }, this.selection.modelId, undefined, { at: pricedAt })
       this.emit('event', { sessionId: this.session.id, seq: this.options.nextSeq(), ts: Date.now(), type: 'system_notice',
         payload: { id: `zcode:usage:${result.commandId}`, kind: 'usage', turnId: result.turnId, zcodeProjection: false,
-          usage: { inputTokens: delta('inputTokens'), outputTokens: delta('outputTokens'), cachedInputTokens: delta('cacheReadTokens'),
-            cacheCreationInputTokens: delta('cacheWriteTokens'), modelId: this.selection.modelId,
-            sessionInputTokens: count('inputTokens'), sessionOutputTokens: count('outputTokens'), sessionCachedInputTokens: count('cacheReadTokens'),
+          usage: { inputTokens, outputTokens, cachedInputTokens,
+            cacheCreationInputTokens: delta('cacheWriteTokens'), modelId: this.selection.modelId, cost, sessionCost,
+            sessionInputTokens, sessionOutputTokens, sessionCachedInputTokens,
             contextTokens: this.state?.usage?.contextWindow?.usedTokens, contextWindow: this.state?.usage?.contextWindow?.maxTokens } } } as UAEvent)
     }
     this.usageStart = undefined

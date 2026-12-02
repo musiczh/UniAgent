@@ -187,17 +187,36 @@ export class ModelSourceService extends EventEmitter {
       })
       if (sources.length !== previous.sources.length || new Set(sources.map(source => source.id)).size !== sources.length || previous.sources.some(source => !sources.some(next => next.id === source.id))) throw new Error('来源删除请使用模型配置专用流程；可通过 enabled 停用')
       const sourceChanged = (id: string) => sources.find(source => source.id === id)?.revision !== previous.sources.find(source => source.id === id)?.revision
-      const bindings: AgentSourceBinding[] = changes.bindings === undefined ? previous.bindings.map(binding => ({ ...binding, appliedRevision: sourceChanged(binding.sourceId) ? undefined : binding.appliedRevision })) : (changes.bindings as AgentSourceBinding[]).map(value => {
-        this.validateBinding(value, sources.find(source => source.id === value.sourceId))
+      const carriedForward: Array<{ key: string; fromRevision: number; toRevision: number }> = []
+      const bindings: AgentSourceBinding[] = changes.bindings === undefined ? previous.bindings.map(binding => {
+        const previousSource = previous.sources.find(source => source.id === binding.sourceId)
+        const nextSource = sources.find(source => source.id === binding.sourceId)!
+        if (this.bindingUnchanged(previousSource, nextSource, binding, binding)) {
+          if (previousSource!.revision !== nextSource.revision) carriedForward.push({ key: `${nextSource.id}/${binding.agentId}`, fromRevision: previousSource!.revision, toRevision: nextSource.revision })
+          return { ...binding, appliedRevision: nextSource.revision }
+        }
+        return { ...binding, appliedRevision: sourceChanged(binding.sourceId) ? undefined : binding.appliedRevision }
+      }) : (changes.bindings as AgentSourceBinding[]).map(value => {
+        const nextSource = sources.find(source => source.id === value.sourceId)
+        this.validateBinding(value, nextSource)
+        const previousSource = previous.sources.find(source => source.id === value.sourceId)
         const stored = previous.bindings.find(binding => binding.sourceId === value.sourceId && binding.agentId === value.agentId)
-        const unchanged = stored && !sourceChanged(value.sourceId) && stored.enabled === value.enabled && stored.endpointId === value.endpointId && JSON.stringify(stored.modelIds) === JSON.stringify(value.modelIds)
-        return { ...stored, sourceId: value.sourceId, agentId: value.agentId, endpointId: value.endpointId, modelIds: [...value.modelIds], enabled: value.enabled, appliedRevision: unchanged ? stored.appliedRevision : undefined }
+        const next: AgentSourceBinding = { ...stored, sourceId: value.sourceId, agentId: value.agentId, endpointId: value.endpointId, modelIds: [...value.modelIds], enabled: value.enabled }
+        if (this.bindingUnchanged(previousSource, nextSource!, stored, next)) {
+          if (previousSource!.revision !== nextSource!.revision) carriedForward.push({ key: `${nextSource!.id}/${next.agentId}`, fromRevision: previousSource!.revision, toRevision: nextSource!.revision })
+          next.appliedRevision = nextSource!.revision
+        } else {
+          const sameSelection = stored && !sourceChanged(value.sourceId) && stored.enabled === value.enabled && stored.endpointId === value.endpointId && JSON.stringify(stored.modelIds) === JSON.stringify(value.modelIds)
+          next.appliedRevision = sameSelection ? stored.appliedRevision : undefined
+        }
+        return next
       })
       if (new Set(bindings.map(binding => binding.sourceId + '/' + binding.agentId)).size !== bindings.length) throw new Error('Agent 绑定重复')
       for (const old of previous.bindings) if (!bindings.some(binding => binding.sourceId === old.sourceId && binding.agentId === old.agentId)) bindings.push({ ...old, enabled: false, modelIds: [] })
       this.state = { ...previous, sources, bindings, revision: randomUUID() }
       try { await this.persist() } catch (error) { this.state = previous; throw error }
-      if (sources.some(source => sourceChanged(source.id)) || JSON.stringify(bindings) !== JSON.stringify(previous.bindings)) { this.emit('connectionChanged', { sourceIds: sources.map(source => source.id) }); await this.applySaved() }
+      this.advanceAppliedModels(carriedForward)
+      if (sources.some(source => sourceChanged(source.id)) || JSON.stringify(bindings) !== JSON.stringify(previous.bindings)) { this.emit('connectionChanged', { sourceIds: sources.map(source => source.id) }); await this.applySaved(undefined, { skipApplied: true }) }
       else this.emit('quotaChanged', this.snapshot())
       return this.snapshot()
     })
@@ -233,18 +252,25 @@ export class ModelSourceService extends EventEmitter {
         if (signature && (this.connectionTests.get(signature) === result || previous?.verification?.signature === signature)) { source.verification = { signature, result }; break }
       }
       if (!Array.isArray(input.bindings) || input.bindings.length > 30 || new Set(input.bindings.map(binding => binding.agentId)).size !== input.bindings.length) throw new Error('Agent 生效范围无效')
+      const carriedForward: Array<{ key: string; fromRevision: number; toRevision: number }> = []
       const bindings: AgentSourceBinding[] = input.bindings.map(binding => {
         const old = this.state.bindings.find(old => old.sourceId === id && old.agentId === binding.agentId)
-        const next = { sourceId: id, agentId: binding.agentId, enabled: binding.enabled, endpointId: binding.endpointId, modelIds: [...binding.modelIds], appliedRevision: old?.appliedRevision, appliedRuntimeRevision: old?.appliedRuntimeRevision, ...(old?.nativeModels ? { nativeModels: old.nativeModels, retiredNativeModels: old.retiredNativeModels, managedHash: old.managedHash } : {}) }
-        this.validateBinding(next, source); return next
+        const next: AgentSourceBinding = { sourceId: id, agentId: binding.agentId, enabled: binding.enabled, endpointId: binding.endpointId, modelIds: [...binding.modelIds], appliedRevision: old?.appliedRevision, appliedRuntimeRevision: old?.appliedRuntimeRevision, ...(old?.nativeModels ? { nativeModels: old.nativeModels, retiredNativeModels: old.retiredNativeModels, managedHash: old.managedHash } : {}) }
+        this.validateBinding(next, source)
+        if (this.bindingUnchanged(previous, source, old, next)) {
+          next.appliedRevision = source.revision
+          carriedForward.push({ key: `${id}/${next.agentId}`, fromRevision: previous!.revision, toRevision: source.revision })
+        }
+        return next
       })
       for (const old of this.state.bindings.filter(binding => binding.sourceId === id && !bindings.some(next => next.agentId === binding.agentId))) bindings.push({ ...old, enabled: false, modelIds: [] })
       const before = this.state
       this.state = { ...before, revision: randomUUID(), sources: [...before.sources.filter(item => item.id !== id), source], bindings: [...before.bindings.filter(binding => binding.sourceId !== id), ...bindings], receipts: [...before.receipts, input.operationId].slice(-50) }
       try { await this.persist() } catch (error) { this.state = before; throw error }
+      this.advanceAppliedModels(carriedForward)
       this.emit('connectionChanged', { sourceIds: [id], revision: source.revision })
       this.publish()
-      await this.applySaved(id)
+      await this.applySaved(id, { skipApplied: true })
       return this.snapshot()
     })
   }
@@ -282,10 +308,53 @@ export class ModelSourceService extends EventEmitter {
     const endpoint = source.endpoints.find(endpoint => endpoint.id === binding.endpointId)
     if (!endpoint || !MODEL_AGENT_PROTOCOLS[binding.agentId].includes(endpoint.protocol) || binding.modelIds.some(id => !source.models.some(model => model.id === id && model.routes.some(route => route.endpointId === endpoint.id))) || binding.enabled && !binding.modelIds.length) throw new Error('Agent、协议或模型范围不兼容')
   }
+  private bindingSignature(source: StoredSource, binding: AgentSourceBinding): string {
+    const endpoint = source.endpoints.find(item => item.id === binding.endpointId)
+    const models = binding.modelIds.map(id => {
+      const model = source.models.find(item => item.id === id)
+      if (!model) return { id, missing: true }
+      return {
+        id: model.id,
+        label: model.label,
+        maxContextWindow: model.maxContextWindow,
+        capabilities: model.capabilities,
+        routes: model.routes.filter(route => route.endpointId === binding.endpointId)
+      }
+    })
+    return JSON.stringify({
+      sourceEnabled: source.enabled,
+      name: source.name,
+      preset: source.preset,
+      plan: source.plan ?? '',
+      runtimeRevision: source.runtimeRevision,
+      token: source.token,
+      encryptedKey: source.encryptedKey,
+      endpointKey: source.endpointKeys?.[binding.endpointId] ?? '',
+      enabled: binding.enabled,
+      endpointId: binding.endpointId,
+      endpoint,
+      models
+    })
+  }
+  private bindingUnchanged(previousSource: StoredSource | undefined, nextSource: StoredSource, previousBinding: AgentSourceBinding | undefined, nextBinding: AgentSourceBinding): boolean {
+    return !!previousSource && !!previousBinding &&
+      previousSource.enabled && nextSource.enabled && previousBinding.enabled && nextBinding.enabled &&
+      modelSourceSupportsAgent(nextSource, nextBinding.agentId) &&
+      previousBinding.appliedRevision === previousSource.revision &&
+      previousBinding.appliedRuntimeRevision === previousSource.runtimeRevision &&
+      this.statuses.some(status => status.sourceId === nextBinding.sourceId && status.agentId === nextBinding.agentId && status.state === 'applied') &&
+      this.bindingSignature(previousSource, previousBinding) === this.bindingSignature(nextSource, nextBinding)
+  }
+  private advanceAppliedModels(items: Array<{ key: string; fromRevision: number; toRevision: number }>): void {
+    for (const item of items) {
+      const cached = this.appliedModels.get(item.key)
+      if (cached && cached.revision === item.fromRevision) cached.revision = item.toRevision
+    }
+  }
   apply(sourceId?: string): Promise<ModelSourcesSnapshot> { return this.enqueue(async () => { await this.start(); if (this.error) throw new Error(this.error); await this.applySaved(sourceId); return this.snapshot() }) }
   async applyPending(): Promise<void> {
     const pending = this.statuses.filter(status => status.state === 'pending' && !this.deps.busy?.(status.agentId, status.sourceId) && this.deps.agents().some(agent => agent.id === status.agentId && agent.installed) && status.message !== '已停用')
-    if (pending.length) await this.enqueue(async () => { for (const id of new Set(pending.map(status => status.sourceId))) await this.applySaved(id) })
+    if (pending.length) await this.enqueue(async () => { for (const id of new Set(pending.map(status => status.sourceId))) await this.applySaved(id, { skipApplied: true }) })
   }
   private async syncGateway(): Promise<void> {
     const routes: GatewayState['routes'] = []
@@ -309,16 +378,27 @@ export class ModelSourceService extends EventEmitter {
     try { this.state.port = await this.gateway.update({ routes }, this.state.port); this.phase = 'running' }
     catch { this.phase = 'error'; throw new Error('模型网关不可用，请重试应用') }
   }
-  private async applySaved(sourceId?: string): Promise<void> {
+  private async applySaved(sourceId?: string, options: { skipApplied?: boolean } = {}): Promise<void> {
+    const previousPort = this.state.port
     try { await this.syncGateway() } catch (error) {
       for (const binding of this.state.bindings.filter(binding => !sourceId || binding.sourceId === sourceId)) this.setStatus(binding, 'failed', (error as Error).message)
       await this.persist(); this.publish(); return
     }
+    const portChanged = this.state.port !== previousPort
     for (const binding of this.state.bindings.filter(binding => !sourceId || binding.sourceId === sourceId)) {
       const source = this.state.sources.find(source => source.id === binding.sourceId)!, agent = this.deps.agents().find(agent => agent.id === binding.agentId)
       const adapter = this.deps.adapters[binding.agentId]
       if (!modelSourceSupportsAgent(source, binding.agentId)) { binding.appliedRevision = undefined; this.setStatus(binding, 'unsupported', '此来源接入尚未验证，已移出支持范围'); continue }
-      if (this.deps.busy?.(binding.agentId, source.id)) { this.setStatus(binding, 'pending', '该来源正在执行任务，空闲后自动应用'); continue }
+      if (
+        options.skipApplied &&
+        !portChanged &&
+        source.enabled &&
+        binding.enabled &&
+        binding.appliedRevision === source.revision &&
+        binding.appliedRuntimeRevision === source.runtimeRevision &&
+        this.statuses.some(status => status.sourceId === binding.sourceId && status.agentId === binding.agentId && status.state === 'applied')
+      ) continue
+      if (this.deps.busy?.(binding.agentId, source.id)) { if (portChanged) binding.appliedRevision = undefined; this.setStatus(binding, 'pending', '该来源正在执行任务，空闲后自动应用'); continue }
       if (!agent?.installed) { this.setStatus(binding, 'pending', '请先在 Agent 设置中安装对应程序'); continue }
       if (!adapter) { this.setStatus(binding, 'unsupported', '该 Agent 暂未提供来源适配'); continue }
       this.setStatus(binding, 'applying')

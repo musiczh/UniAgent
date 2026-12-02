@@ -35,7 +35,7 @@ assert.deepEqual(permissionModesForNewTask(grok).map((mode) => mode.id), [
   'read-only', 'ask', 'approve-for-me', 'full-access'
 ])
 assert.equal(resolveNewTaskPermission(grok, 'ask'), 'ask')
-assert.equal(resolveNewTaskPermission(grok, 'auto-edit'), 'read-only')
+assert.equal(resolveNewTaskPermission(grok, 'auto-edit'), 'full-access')
 
 function renderComposer(agent: AgentDef, queue: QueueItem[] = []): string {
   return renderToStaticMarkup(createElement(Composer, {
@@ -115,7 +115,7 @@ assert.deepEqual(rows.map((row) => ({ name: row.name, status: row.status, syncSe
 
 const emptyCapabilities = renderToStaticMarkup(createElement(AgentCapabilitiesPanel, { onOpenSync: () => undefined }))
 assert.match(emptyCapabilities, /aria-label="选择 Agent" aria-haspopup="listbox"/)
-assert.equal((emptyCapabilities.match(/role="option"/g) || []).length, INTERNAL_DISTRIBUTION ? 10 : 8, 'all distribution providers remain selectable before the inventory request finishes')
+assert.equal((emptyCapabilities.match(/role="option"/g) || []).length, INTERNAL_DISTRIBUTION ? 11 : 9, 'all distribution providers including Antigravity remain selectable before the inventory request finishes')
 for (const id of ['codex', 'claude', 'grok', 'kimi', 'deepseek', 'mcode', 'zcode', 'qoder']) {
   assert.ok(emptyCapabilities.includes(`data-agent-id="${id}"`), id + ' is available in the selector')
 }
@@ -150,7 +150,7 @@ assert.match(newTaskSource, new RegExp('grok:\\s*\\{\\s*install:'))
 assert.match(appSource, /<AgentIcon agentId=\{a\.id\} adapter=\{a\.adapter\}/)
 assert.match(readFileSync('src/renderer/components/AgentIcon.tsx', 'utf8'), /key === 'grok'/)
 assert.match(capabilitySource, new RegExp('grok:\\s*[\"\']Grok[\"\']'))
-assert.match(capabilitySource, /\['codex', 'traex', 'qoder'\]\.includes\(leftAgent\)/)
+assert.match(capabilitySource, /\['codex', 'traex', 'qoder', 'antigravity'\]\.includes\(leftAgent\)/)
 assert.equal(capabilitySource.includes('任一侧为 <b>Claude Code</b>'), false)
 
 const resumeSource = readFileSync('src/renderer/components/ResumePanel.tsx', 'utf8')

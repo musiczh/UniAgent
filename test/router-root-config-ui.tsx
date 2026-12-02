@@ -5,7 +5,9 @@ const result = await renderEventStream([], 'idle', 'router-root-config-ui', {
   setup: `
     import {RouterPanel} from './src/renderer/components/RouterPanel';
     const agents=['codex','claude'].map(id=>({id,name:id==='codex'?'Codex':'Claude Code',adapter:id,installed:true,
-      models:[{id:'first',label:'当前模型',imageInput:true,efforts:['high','xhigh']},{id:'second',label:'另一模型',imageInput:true,efforts:['high','xhigh']}],
+      models:[{id:'first',label:'当前模型',imageInput:true,efforts:['high','xhigh']},{id:'second',label:'另一模型',imageInput:true,efforts:['high','xhigh']},
+        {id:'trae-model',label:'Trae 模型',imageInput:true,efforts:['high'],modelSource:{kind:'third-party',sourceId:'trae'}},
+        {id:'ferry-model',label:'Ferry 模型',imageInput:true,efforts:['high'],modelSource:{kind:'third-party',sourceId:'ferry'}}],
       capabilities:{startupSystemPrompt:true,streaming:true,imageAttachments:true,permissionModes:[]},lifecycle:{availability:'available'}}));
     let snapshot={config:{enabled:true,agentId:'codex',model:'first',effort:'high',version:3},available:true,sessionId:'root-session',requests:[]};
     const calls=[],errors=[],listeners=new Set();let resolveSave,rejectSave;
@@ -45,8 +47,15 @@ const result = await renderEventStream([], 'idle', 'router-root-config-ui', {
     checks.failureKeepsDraft=picker.textContent.includes('另一模型')&&!save().disabled;
     save().click();await wait(()=>f.calls.length===2);f.finish();await wait(()=>summary.textContent.includes('另一模型')&&summary.textContent.includes('极高'));
     checks.successRefreshesSummary=summary.title.includes('Codex')&&save().disabled;
+    for(const [name,source,index] of [['Trae 模型','trae',3],['Ferry 模型','ferry',4]]){
+      if(!picker.open){summary.click();await tick()}
+      entry('模型').click();await wait(()=>option(name));option(name).click();await wait(()=>option('高'));option('高').click();await tick();
+      save().click();await wait(()=>f.calls.length===index);
+      checks[source+'SourceSaved']=f.calls[index-1].config.modelSource?.sourceId===source;
+      f.finish();await wait(()=>summary.textContent.includes(name));
+    }
     picker.removeAttribute('open');await tick();summary.click();await wait(()=>option('Claude Code'));option('Claude Code').click();await tick();
-    save().click();await wait(()=>f.calls.length===3);checks.agentSelectable=f.calls[2].config.agentId==='claude'&&f.calls[2].version===4;f.finish();
+    save().click();await wait(()=>f.calls.length===5);checks.agentSelectable=f.calls[4].config.agentId==='claude'&&f.calls[4].version===6;f.finish();
     await wait(()=>summary.querySelector('.agent-icon-claude'));
     checks.agentIconChanges=!summary.textContent.includes('Claude Code')&&summary.title.includes('Claude Code');
     return {checks,errors:f.errors};

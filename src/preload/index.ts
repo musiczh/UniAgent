@@ -2,7 +2,7 @@ import { QODER_IPC } from '../shared/qoder'
 import { CLAUDE_SOURCE_IPC, MODEL_CREDENTIAL_IPC, type ModelSourceClient, type ReusableCredential, type CredentialSelection } from '../shared/claudeSources'
 import { FORK_IPC, type ForkRequest, type ForkPreflight, type ForkJob } from '../shared/sessionFork'
 import { ASSISTANT_IPC, type AssistantDetail, type AssistantInput, type DocumentEdit, type AssistantDocumentType, type DocumentRevision, type AssistantDocument } from '../shared/assistant'
-import type { AssistantConversationSelection } from '../shared/assistantConversation'
+import type { AssistantAppStartInput, AssistantConversationSelection } from '../shared/assistantConversation'
 import { REQUIREMENT_IPC, type Requirement, type RequirementInput, type RequirementPatch } from '../shared/requirementTypes'
 import { contextBridge, ipcRenderer } from 'electron'
 import { COMMENT_IPC, type CommentSelection, type CommentModel, type CommentThread } from '../shared/comments'
@@ -13,9 +13,12 @@ import { createFrameProbe } from './frameHealth'
 import { ZCODE_IPC, type ZCodeInstallationSnapshot, type ZCodeConfigurationInput, type ZCodeConfigurationSnapshot, type ZCodeEventsSnapshot, type ZCodeQuotaSnapshot, type ZCodeRuntimeConfig, type ZCodeRuntimeSnapshot } from '../shared/zcode'
 import { CODEX_SOURCE_IPC, type CodexSourceInput, type CodexSourceModelQueryInput, type CodexSourcesSnapshot } from '../shared/codexSources'
 import { MODEL_SOURCE_IPC, type ModelSourceSave, type ModelSourceInput, type ModelSourcesSnapshot } from '../shared/modelSources'
-import type { AgentQuotaSnapshot } from '../shared/agentQuota'
+import { PLAN_QUOTA_IPC, type PlanQuotaResult } from '../shared/planQuotaTypes'
+import type { AgentQuotaSnapshot, AgentQuotaUpdate } from '../shared/agentQuota'
 import { LOCAL_MODEL_IPC, type LocalModelsSnapshot } from '../shared/localModels'
 import { TEAM_IPC, type TeamCatalog, type TeamCreateProjectInput, type TeamDefinition, type TeamDefinitionInput, type TeamProject, type TeamArtifact } from '../shared/teamTypes'
+import type { TeamMetricsOverview, TeamMetricsOverviewRange, TeamProjectMetrics } from '../shared/teamMetrics'
+import type { TeamBoardDetailPayload, TeamBoardIndexEntry, TeamBoardView } from '../shared/teamBoard'
 import { TASK_IPC, type TaskDecision, type TaskDecisionAnswer } from '../shared/taskDecisions'
 import { WORKTREE_ARCHIVE_IPC, type WorktreeArchiveAction, type WorktreeArchiveReview } from '../shared/worktreeArchive'
 import type { TaskDecisionInput, TaskLifecycleSnapshot } from '../shared/taskLifecycle'
@@ -25,6 +28,7 @@ import { ROUTER_IPC, type RouterConfig, type RouterInput, type RouterRequest, ty
 import { PROJECT_MEMORY_IPC, PROJECT_MEMORY_CHANGED, type ProjectMemoryRequest, type ProjectMemoryPage } from '../shared/projectMemory'
 import { ROUTER_REVIEW_IPC, type RouterFeedbackInput, type RouterReviewDetail, type RouterReviewQuery, type RouterReviewPage, type RouterReviewTarget, type RouterReviewDeletionItem, type RouterReviewDeletionPlan, type RouterReviewDeleteResult } from '../shared/routerReview'
 import type { TaskTitleGenerationConfig } from '../shared/types'
+import type { ProviderSwitchPreflight } from '../shared/providerSwitch'
 import { SESSION_WORKTREE_STATUS_IPC, type SessionWorktreeStatus } from '../shared/sessionWorktreeStatus'
 import { TASK_GENERATION_IPC, type TaskGenerationConversation } from '../shared/taskGeneration'
 import {
@@ -172,6 +176,20 @@ const api = {
   teamMemberSession: (id: string, memberId: string): Promise<string> => invoke(TEAM_IPC.session, id, memberId),
   respondTeamInteraction: (id: string, interactionId: string, revision: number, answer: unknown): Promise<void> => invoke(TEAM_IPC.respond, id, interactionId, revision, answer),
   teamArtifact: (id: string, artifactId: string): Promise<TeamArtifact> => invoke(TEAM_IPC.artifact, id, artifactId),
+  teamMetrics: (id: string, options?: { forceRefresh?: boolean }): Promise<TeamProjectMetrics> => invoke(TEAM_IPC.metrics, id, options),
+  teamMetricsOverview: (options?: { range?: TeamMetricsOverviewRange; teamId?: string; forceRefresh?: boolean }): Promise<TeamMetricsOverview> => invoke(TEAM_IPC.metricsOverview, options),
+  teamBoard: (id: string): Promise<TeamBoardView> => invoke(TEAM_IPC.board, id),
+  teamBoardDetail: (id: string, entryId: string, offset?: number): Promise<TeamBoardDetailPayload> => invoke(TEAM_IPC.boardDetail, id, entryId, offset),
+  onTeamBoardChanged: (callback: (payload: { projectId: string; entry?: TeamBoardIndexEntry; runtimeChanged?: boolean }) => void): (() => void) => {
+    const listener = (_event: unknown, payload: Parameters<typeof callback>[0]) => callback(payload)
+    ipcRenderer.on(TEAM_IPC.boardChanged, listener)
+    return () => { ipcRenderer.removeListener(TEAM_IPC.boardChanged, listener) }
+  },
+  onTeamMetricsChanged: (callback: (payload: { projectId: string; summary: TeamProject['metricsSummary'] }) => void): (() => void) => {
+    const listener = (_event: unknown, payload: Parameters<typeof callback>[0]) => callback(payload)
+    ipcRenderer.on(TEAM_IPC.metricsChanged, listener)
+    return () => { ipcRenderer.removeListener(TEAM_IPC.metricsChanged, listener) }
+  },
   onTeamChanged: (callback: () => void): (() => void) => {
     const listener = () => callback()
     ipcRenderer.on(TEAM_IPC.changed, listener)
@@ -222,6 +240,12 @@ const api = {
   signInMCode: (region: 'cn' | 'global'): Promise<import('../shared/mcode').MCodeConnectionSnapshot> => invoke('mcode:sign-in', region),
   cancelMCodeOperation: (): Promise<void> => invoke('mcode:cancel'),
   reopenMCodeSignIn: (): Promise<void> => invoke('mcode:reopen'),
+  getStepCodeConnection: (): Promise<import('../shared/stepcode').StepCodeConnectionSnapshot> => invoke('stepcode:get'),
+  checkStepCodeConnection: (input: import('../shared/stepcode').StepCodeConnectionInput): Promise<import('../shared/stepcode').StepCodeConnectionSnapshot> => invoke('stepcode:check', input),
+  installStepCode: (): Promise<import('../shared/stepcode').StepCodeConnectionSnapshot> => invoke('stepcode:install'),
+  signInStepCode: (region: import('../shared/stepcode').StepCodeRegion): Promise<import('../shared/stepcode').StepCodeConnectionSnapshot> => invoke('stepcode:sign-in', region),
+  cancelStepCodeOperation: (): Promise<void> => invoke('stepcode:cancel'),
+  reopenStepCodeSignIn: (): Promise<void> => invoke('stepcode:reopen'),
   listAgents: (): Promise<AgentDef[]> => invoke(IPC.listAgents),
   detectAgents: (): Promise<AgentDef[]> => invoke(IPC.detectAgents),
   detectAgent: (agentId: string): Promise<AgentDef> => invoke(IPC.detectAgent, agentId),
@@ -238,6 +262,11 @@ const api = {
   },
   getAssistantWorkspace: (): Promise<Project> => invoke(ASSISTANT_IPC.workspace),
   openAssistantAppConversation: (): Promise<Session> => invoke(ASSISTANT_IPC.openAppConversation),
+  createAssistantAppTab: (selection?: AssistantConversationSelection, requestId?: string): Promise<Session> =>
+    invoke(ASSISTANT_IPC.createAppTab, selection, requestId),
+  startAssistantAppTab: (input: AssistantAppStartInput): Promise<Session> => invoke(ASSISTANT_IPC.startAppTab, input),
+  closeAssistantAppTab: (sessionId: string, options?: { createReplacement?: boolean }): Promise<{ closed: Session; replacement?: Session }> =>
+    invoke(ASSISTANT_IPC.closeAppTab, sessionId, options),
   getAssistantFeishu: (): Promise<import('../shared/assistant').AssistantFeishuState> => invoke(ASSISTANT_IPC.feishu),
   getAssistantWeixin: (): Promise<AssistantWeixinState> => invoke(WEIXIN_IPC.state),
   loginAssistantWeixin: (): Promise<AssistantWeixinState> => invoke(WEIXIN_IPC.login),
@@ -360,8 +389,8 @@ const api = {
     ipcRenderer.on(WORKTREE_ARCHIVE_IPC.changed, listener)
     return () => ipcRenderer.removeListener(WORKTREE_ARCHIVE_IPC.changed, listener)
   },
-  archiveSession: (sessionId: string): Promise<Session | undefined> =>
-    invoke(IPC.archiveSession, sessionId),
+  archiveSession: (sessionId: string, requestId?: string): Promise<Session | undefined> =>
+    invoke(IPC.archiveSession, sessionId, requestId),
   unarchiveSession: (sessionId: string): Promise<Session | undefined> =>
     invoke(IPC.unarchiveSession, sessionId),
   previewSessionDeletion: (sessionId: string, requestId?: string): Promise<SessionDeletionPreview> => invoke(IPC.previewSessionDeletion, sessionId, requestId),
@@ -383,13 +412,19 @@ const api = {
     patch: Partial<SessionConfig>
   ): Promise<Session | undefined> =>
     invoke(IPC.updateSessionConfig, sessionId, patch),
+  providerSwitchPreflight: (sessionId: string, patch: Partial<SessionConfig>): Promise<ProviderSwitchPreflight> =>
+    invoke(IPC.providerSwitchPreflight, sessionId, patch),
+  providerSwitchWithSummary: (sessionId: string, patch: Partial<SessionConfig>): Promise<Session> =>
+    invoke(IPC.providerSwitchExecute, sessionId, patch),
   respondRequest: (sessionId: string, requestId: string, answer: unknown): Promise<void> =>
     invoke(IPC.respondRequest, sessionId, requestId, answer),
   getTaskDecisions: (sessionId: string): Promise<TaskDecision[]> => invoke(TASK_IPC.decisions, sessionId),
   resolveTaskDecision: (sessionId: string, input: TaskDecisionAnswer): Promise<void> => invoke(TASK_IPC.resolve, sessionId, input),
-  getTaskState: (sessionId: string): Promise<TaskLifecycleSnapshot> => invoke(TASK_IPC.state, sessionId),
-  decideTask: (sessionId: string, input: TaskDecisionInput): Promise<TaskLifecycleSnapshot> => invoke(TASK_IPC.decide, sessionId, input),
+  getTaskState: (sessionId: string, requestId?: string): Promise<TaskLifecycleSnapshot> => invoke(TASK_IPC.state, sessionId, requestId),
+  decideTask: (sessionId: string, input: TaskDecisionInput, requestId?: string): Promise<TaskLifecycleSnapshot> => invoke(TASK_IPC.decide, sessionId, input, requestId),
+  cancelTaskAction: (requestId: string): Promise<void> => invoke(TASK_IPC.cancelAction, requestId),
   getTaskBoard: (query?: TaskBoardQuery): Promise<TaskBoardSnapshot> => invoke(TASK_IPC.board, query),
+  getTaskBoardQuestion: (): Promise<boolean> => invoke(TASK_IPC.boardQuestion),
   onTaskBoardChanged: (cb: () => void): (() => void) => {
     ipcRenderer.on(TASK_IPC.changed, cb)
     return () => ipcRenderer.removeListener(TASK_IPC.changed, cb)
@@ -506,7 +541,7 @@ const api = {
   capabilityInventoryDetail: (id: string, loadMcpTools = false): Promise<CapabilityInventoryDetail> => invoke(IPC.capabilityInventoryDetail, { id, ...(loadMcpTools ? { loadMcpTools: true } : {}) }),
   capabilityInventoryManage: (request: CapabilityInventoryManageRequest): Promise<CapabilityInventoryManageResult> => invoke(IPC.capabilityInventoryManage, request),
   capabilityInventoryPrepareSync: (request: CapabilityInventorySyncRequest): Promise<CapabilityInventorySyncPreparation> => invoke(IPC.capabilityInventoryPrepareSync, request),
-  capabilityMutationPlanRemove: (target: 'codex' | 'traex' | 'qoder', selections: string[]): Promise<CapabilitySyncPlan> => invoke(IPC.capabilityMutationPlanRemove, { target, selections }),
+  capabilityMutationPlanRemove: (target: 'codex' | 'traex' | 'qoder' | 'antigravity', selections: string[]): Promise<CapabilitySyncPlan> => invoke(IPC.capabilityMutationPlanRemove, { target, selections }),
   capabilityPluginAction: (request: CapabilityPluginActionRequest): Promise<CapabilityPluginActionResult> => invoke(IPC.capabilityPluginAction, request),
   capabilitySkillLinkRemove: (id: string, agentId: CapabilityAgentId, expectedFingerprint?: string): Promise<{ agentId?: CapabilityAgentId; name: string; affectedAgents?: CapabilityAgentId[] }> => invoke(IPC.capabilitySkillLinkRemove, { id, agentId, ...(expectedFingerprint ? { expectedFingerprint } : {}) }),
   onCapabilityInventoryChanged: (cb: () => void): (() => void) => { const h = (): void => cb(); ipcRenderer.on(IPC.capabilityInventoryChanged, h); return () => ipcRenderer.removeListener(IPC.capabilityInventoryChanged, h) },
@@ -518,7 +553,7 @@ const api = {
   deletePreset: (id: string): Promise<HandoffPreset[]> =>
     invoke(IPC.deletePreset, id),
   // MCP-callable Agent roles (stored independently from task presets).
-  listRoles: (): Promise<AgentRoleCatalogEntry[]> => invoke(IPC.listRoles),
+  listRoles: (teamScope?: boolean): Promise<AgentRoleCatalogEntry[]> => invoke(IPC.listRoles, teamScope),
   saveRole: (role: AgentRole): Promise<AgentRoleCatalogEntry[]> =>
     invoke(IPC.saveRole, role),
   deleteRole: (id: string): Promise<AgentRoleCatalogEntry[]> =>
@@ -552,6 +587,12 @@ const api = {
   createProject: (input: ProjectInput): Promise<Project> => invoke(IPC.createProject, input),
   updateProject: (id: string, input: ProjectInput): Promise<Project> => invoke(IPC.updateProject, id, input),
   deleteProject: (id: string): Promise<Project[]> => invoke(IPC.deleteProject, id),
+  setProjectArchived: (id: string, archived: boolean): Promise<Project> => invoke(IPC.setProjectArchived, id, archived),
+  onProjectsChanged: (cb: () => void): (() => void) => {
+    const handler = (): void => cb()
+    ipcRenderer.on(IPC.projectsChanged, handler)
+    return () => ipcRenderer.removeListener(IPC.projectsChanged, handler)
+  },
   // Doc11: self-test the injected handoff MCP server (verification harness).
   handoffSelfTest: (): Promise<{
     serverPath: string
@@ -756,6 +797,13 @@ const api = {
   getTokenUsage: (query: KabooUsageQuery): Promise<KabooProfileResult> =>
     invoke(IPC.getTokenUsage, query),
   refreshTokenUsage: (query?: KabooUsageQuery): Promise<void> => invoke(IPC.refreshTokenUsage, query),
+  getPlanQuota: (): Promise<PlanQuotaResult | null> => invoke(PLAN_QUOTA_IPC.get),
+  refreshPlanQuota: (): Promise<PlanQuotaResult | null> => invoke(PLAN_QUOTA_IPC.refresh),
+  onPlanQuotaUpdated: (cb: (result: PlanQuotaResult) => void): (() => void) => {
+    const h = (_e: unknown, result: PlanQuotaResult): void => cb(result)
+    ipcRenderer.on(PLAN_QUOTA_IPC.updated, h)
+    return () => { ipcRenderer.removeListener(PLAN_QUOTA_IPC.updated, h) }
+  },
   getNativeTokenUsage: (query: KabooUsageQuery): Promise<KabooProfileResult> =>
     invoke(IPC.getNativeTokenUsage, query),
   refreshNativeTokenUsage: (): Promise<void> => invoke(IPC.refreshNativeTokenUsage),
@@ -775,6 +823,12 @@ const api = {
   },
   getGrokQuota: (force = false): Promise<GrokQuota | null> => invoke(IPC.getGrokQuota, force),
   getAgentQuota: (agentId: string, force = false, providerId?: string): Promise<AgentQuotaSnapshot | null> => invoke(IPC.getAgentQuota, agentId, force, providerId),
+  getCachedAgentQuotas: (providerId?: string): Promise<AgentQuotaSnapshot[]> => invoke(IPC.getCachedAgentQuotas, providerId),
+  onAgentQuotaChanged: (cb: (update: AgentQuotaUpdate) => void): (() => void) => {
+    const h = (_e: unknown, update: AgentQuotaUpdate): void => cb(update)
+    ipcRenderer.on(IPC.agentQuotaChanged, h)
+    return () => ipcRenderer.removeListener(IPC.agentQuotaChanged, h)
+  },
   getZCodeQuota: (force = false, providerId?: string): Promise<ZCodeQuotaSnapshot | null> => invoke(ZCODE_IPC.quota, force, providerId),
   getLifecycleMetrics: (): Promise<LifecycleMetrics> => invoke(IPC.getLifecycleMetrics),
 
@@ -927,7 +981,8 @@ const api = {
     ipcRenderer.on(IPC.appNotificationOpenSession, h)
     return () => ipcRenderer.removeListener(IPC.appNotificationOpenSession, h)
   },
-  setBadgeVisibleSession: (sessionId: string | null): Promise<void> => invoke(IPC.sessionBadgeVisible, sessionId),
+  setBadgeVisibleSession: (sessionId: string | null, transcriptSessionId: string | null = sessionId): Promise<void> =>
+    invoke(IPC.sessionBadgeVisible, sessionId, transcriptSessionId),
   getSessionAttention: (legacy: import('../shared/sessionAttention').LegacySessionAttention): Promise<import('../shared/sessionAttention').SessionAttentionSnapshot> => invoke(IPC.sessionAttentionGet, legacy),
   onSessionAttentionChanged: (cb: (snapshot: import('../shared/sessionAttention').SessionAttentionSnapshot) => void): (() => void) => {
     const h = (_e: unknown, snapshot: import('../shared/sessionAttention').SessionAttentionSnapshot): void => cb(snapshot)

@@ -1,10 +1,11 @@
-import { TeamSessionContext, TeamDecisionMaterials, TeamArtifacts } from './TeamSessionExtras'
+import { TeamSessionContext, TeamArtifacts } from './TeamSessionExtras'
 import { teamDeliveryContent } from '../teamDelivery'
 import { teamWaitingAssignments } from '../teamTimeline'
 import { TeamAssignmentDisplayContext, teamAssignmentCardForText } from './TeamAssignmentCard'
 import { TeamEventCard } from './TeamEventCard'
 import { parseTeamEventPrompt } from '@shared/teamEventPrompt'
 import { coalesceUsageSnapshots, withCompactionTiming } from '@shared/eventSnapshots'
+import { dedupeTrailingReplies, joinReplyTexts, turnExecutionEventKey } from '@shared/turnReplies'
 import { isTaskTurnInput, tokenSpeedForTurn } from '@shared/tokenSpeed'
 import { TASK_GENERATION_LABELS, type TaskGenerationKind } from '@shared/taskGeneration'
 import { createContext, Fragment, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
@@ -18,7 +19,26 @@ import { ASYNC_QUESTION_PREFIX, asInteractionRequest, asyncQuestionReply, intera
 import type { HistoryForkPoint } from '@shared/types'
 import type { Attachment, PlanStep, QueueStatus, ResolvedNativeTurnContext, TurnArtifactSummary, UASubAgent, UAEvent } from '@shared/types'
 import { isSessionBusy, sessionActivityStatus, type SessionActivityStatus } from '@shared/sessionStatus'
-import { handoffResultText, handoffTaskAction, handoffTaskIdFromResult, isHandoffEndEvent } from '@shared/handoffEvents'
+import {
+  ERROR_INTERRUPTION_REASON,
+  UNEXPECTED_INTERRUPTION_REASON,
+  USER_WITHOUT_REPLY_REASON,
+  USER_PARTIAL_INTERRUPTION_REASON,
+  UNEXPECTED_PARTIAL_INTERRUPTION_REASON,
+  sanitizeTurnInterruption,
+  stopReasonExceptionReason,
+  turnInterruptionLabel,
+  type TurnInterruption,
+  type TurnInterruptionKind
+} from '@shared/turnInterruption'
+import {
+  handoffPayloadResult,
+  handoffResultText,
+  handoffTaskAction,
+  handoffTaskIdFromResult,
+  isHandoffEndEvent,
+  isHandoffStartEvent,
+} from '@shared/handoffEvents'
 import { Markdown } from './Markdown'
 import { formatClaudeNativeReport } from '@shared/claudeNativeReports'
 import { HtmlPreviewSessionContext } from './HtmlPreview'
@@ -146,6 +166,7 @@ function MessageActions({
   readable = false,
   hooks,
   usage,
+  readerEvent,
 }: {
   event: UAEvent
   kind: 'agent' | 'user'
@@ -155,6 +176,8 @@ function MessageActions({
   readable?: boolean
   hooks?: UAEvent[]
   usage?: ReactNode
+  /** 沉浸阅读打开的事件；多条末尾回复时指向正文最长的主报告。 */
+  readerEvent?: UAEvent
 }): JSX.Element {
   const historyFork = useContext(HistoryForkContext)
   const onOpenReader = useContext(ImmersiveReaderContext)
@@ -197,7 +220,7 @@ function MessageActions({
         </button>}
         {prompt.trim() && <MessagePromptAction prompt={prompt} />}
         {kind === 'agent' && readable && onOpenReader && (
-          <button className="message-action" title="沉浸阅读" aria-label="沉浸阅读" onClick={() => onOpenReader(event)}>
+          <button className="message-action" title="沉浸阅读" aria-label="沉浸阅读" onClick={() => onOpenReader(readerEvent ?? event)}>
             <UiIcon name="book-open" size={16} />
           </button>
         )}
@@ -319,7 +342,7 @@ type Segment =
       ts: number
     }
 
-type Turn = {
+export type Turn = {
   id: string
   user: UAEvent | null
   events: UAEvent[]
@@ -348,8 +371,12 @@ type Turn = {
   queueViews: QueueWaitView[]
   /** Event boundary captured at the first real completion notification. */
   completionSeq: number | null
+  /** Number of segments already recorded when `completionSeq` was captured. */
+  completionSegmentCount: number | null
   /** First provider-marked final answer; later replies are supplements. */
   finalReplySeq: number | null
+  /** Whether update_team_project(action="complete") succeeded in this visual turn. */
+  teamCompleted: boolean
 }
 
 type SubmittedApproval = {
@@ -377,6 +404,278 @@ export function toolCallDetail(
 
 function isGeneratedImageEvent(event: UAEvent): boolean {
   return event.type === 'tool_call' && event.payload?.name === 'image_generation'
+}
+
+const POST_FINAL_PROCESS_KINDS = new Set<Segment['kind']>([
+  'chain', 'handoff', 'team_wait', 'team_dispatch', 'team_delivery', 'team_event',
+  'queue_wait', 'runtime', 'notice', 'hint', 'model_switch', 'subagent',
+])
+
+/** 中断回合在正文里展示的结构化说明（类别 + 原因 + 可选技术详情）。 */
+export type ResolvedTurnInterruption = {
+  kind: TurnInterruptionKind
+  label: string
+  reason: string
+  detail?: string
+  /** 中断前已输出部分正文：正文保留，原因下方提示“回复可能不完整”。 */
+  partial: boolean
+  /** 需要保留原有富交互（登录链接 / 上下文上限技术详情）的终态 error。 */
+  errorEvent?: UAEvent
+}
+
+/** 这些分段代表真实执行工作，而不是旁白或被动通知。 */
+function segmentHasExecutionWork(segment: Segment): boolean {
+  if (segment.kind === 'chain') return segment.events.some(event => !isPassiveChainEvent(event))
+  return segment.kind === 'subagent' || segment.kind === 'team_dispatch' ||
+    segment.kind === 'team_delivery' || segment.kind === 'team_event' || segment.kind === 'handoff'
+}
+
+function turnHasExecutionWork(segments: readonly Segment[]): boolean {
+  return segments.some(segmentHasExecutionWork)
+}
+
+/** 只有图片卡的回合是正常产物，不能因为缺少文字回复就当成中断。 */
+function isOnlyGeneratedImageWork(segments: readonly Segment[]): boolean {
+  const work = segments.flatMap(segment =>
+    segment.kind === 'chain' ? segment.events.filter(event => !isPassiveChainEvent(event)) : [])
+  return work.length > 0 && work.every(isGeneratedImageEvent)
+}
+
+/** 交接任务终态 / 团队完成通知本身就是正常产物，不是执行过程。 */
+function isTerminalCardEvent(event: UAEvent): boolean {
+  if (event.type === 'tool_call') {
+    return handoffTaskAction(event) !== undefined || isTeamProjectCompleteToolCall(event)
+  }
+  return isHandoffStartEvent(event) || isHandoffEndEvent(event)
+}
+
+/**
+ * 回合的实质内容只有交接/团队终态卡片时（例如只派发了一个任务），缺少文字
+ * 回复属于正常终态输出，不能被当成中断折叠。
+ */
+function isOnlyTerminalCardWork(segments: readonly Segment[]): boolean {
+  const substantive = segments.filter(segmentHasExecutionWork)
+  if (!substantive.length) return false
+  return substantive.every(segment => {
+    if (segment.kind === 'handoff') return true
+    if (segment.kind !== 'chain') return false
+    return segment.events.filter(event => !isPassiveChainEvent(event)).every(isTerminalCardEvent)
+  })
+}
+
+/** 该事件是否已被正文的中断说明接管（同一登录授权/上下文上限交互的所有快照）。 */
+function isPromotedInterruptionError(
+  event: UAEvent,
+  interruption: ResolvedTurnInterruption | null | undefined
+): boolean {
+  const promoted = interruption?.errorEvent
+  if (!promoted || event.type !== 'error') return false
+  if (event === promoted) return true
+  const promotedId = promoted.payload?.id
+  if (typeof promotedId === 'string' && event.payload?.id === promotedId) return true
+  // 同一富交互错误的多次实时快照（登录 starting→awaiting→success）都提升到正文，
+  // 折叠区不能重复渲染同一段登录授权。
+  if (event.payload?.authLogin && promoted.payload?.authLogin) return true
+  return !!providerContextLimit(event.payload?.message) && !!providerContextLimit(promoted.payload?.message)
+}
+
+/**
+ * 该 reply 之后又恢复了真实执行（工具调用 / 命令 / 文件变更 / 子 Agent / 团队流转）
+ * → 它只是过程旁白，不是最终回复。仅多出一段思考不改变最终回复的判定。
+ * 传入 firstExecutionSegment 时，同一执行体的晚到终态更新（如后台工具 running → success）
+ * 不算恢复执行，避免把已输出的主回复再次折成过程步骤。
+ */
+function segmentResumesExecution(
+  segment: Segment,
+  segmentIndex?: number,
+  firstExecutionSegment?: Map<string, number>,
+): boolean {
+  if (segment.kind === 'chain') {
+    return segment.events.some(event => {
+      if (event.type !== 'tool_call' && event.type !== 'command_exec' && event.type !== 'file_change') return false
+      if (event.type === 'tool_call' && event.payload?.name === 'image_generation') return false
+      if (segmentIndex === undefined || !firstExecutionSegment) return true
+      const key = turnExecutionEventKey(event)
+      return !key || firstExecutionSegment.get(key) === segmentIndex
+    })
+  }
+  return segment.kind === 'subagent' || segment.kind === 'team_dispatch' ||
+    segment.kind === 'team_wait' || segment.kind === 'team_delivery' || segment.kind === 'team_event'
+}
+
+/** 每个执行体第一次出现的 segment 下标；用于识别后台工具的晚到终态更新。 */
+function buildFirstExecutionSegmentMap(segments: readonly Segment[]): Map<string, number> {
+  const first = new Map<string, number>()
+  segments.forEach((segment, index) => {
+    if (segment.kind !== 'chain') return
+    for (const event of segment.events) {
+      const key = turnExecutionEventKey(event)
+      if (key && !first.has(key)) first.set(key, index)
+    }
+  })
+  return first
+}
+
+function hasExecutionWorkAfter(
+  segments: readonly Segment[],
+  index: number,
+  firstExecutionSegment?: Map<string, number>,
+  endIndex = segments.length,
+): boolean {
+  if (index < 0) return false
+  const limit = Math.min(endIndex, segments.length)
+  for (let i = index + 1; i < limit; i++) {
+    const segment = segments[i]
+    // 用户追加消息也是正文之后的新阶段：不能把它当成可被回复吞掉的尾部。
+    if (segment.kind === 'user_append' || segmentResumesExecution(segment, i, firstExecutionSegment)) return true
+  }
+  return false
+}
+
+/**
+ * 末尾连续正文的分段边界：真实执行工作、用户追加 / 审批 / 交接 / 模型切换 /
+ * 运行时卡片都会把回复切成不同阶段。纯 thinking 与被动通知不算边界，因此
+ * 「主报告 → 思考 → 补充确认」仍属于同一组最终回复；后台工具的晚到终态更新同样不是边界。
+ */
+function segmentBreaksFinalReplyTail(
+  segment: Segment,
+  segmentIndex?: number,
+  firstExecutionSegment?: Map<string, number>,
+): boolean {
+  return segmentResumesExecution(segment, segmentIndex, firstExecutionSegment) ||
+    segment.kind === 'user_append' || segment.kind === 'approval' ||
+    segment.kind === 'handoff' || segment.kind === 'model_switch' || segment.kind === 'runtime'
+}
+
+/** 本轮最后一个终态 error：其后没有产出新的成功正文。 */
+function lastInterruptionError(events: readonly UAEvent[]): UAEvent | undefined {
+  let lastReply = -1
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]
+    if (event.type !== 'agent_message') continue
+    if (!String(event.payload?.text || '').trim() || event.payload?.phase === 'commentary') continue
+    lastReply = i
+    break
+  }
+  for (let i = events.length - 1; i > lastReply; i--) {
+    const event = events[i]
+    if (event.type === 'error' && !event.payload?.recoveryIntermediate) return event
+  }
+  return undefined
+}
+
+/**
+ * Why a settled turn ended without a normal final answer, or null when it is an
+ * ordinary turn. Priority: user stop → abnormal stop reason → terminal error →
+ * unattributed cancel → a settled turn that only did work and never replied.
+ */
+export function resolveTurnInterruption(
+  turn: Pick<Turn, 'events' | 'segments' | 'user' | 'planMessage'>,
+  options: { isSettled: boolean; hasFinalReply: boolean }
+): ResolvedTurnInterruption | null {
+  if (!options.isSettled) return null
+  const partial = options.hasFinalReply
+  const completion = turn.events.findLast(event => event.type === 'turn_completed' && !event.payload?.recoveryIntermediate)
+  const explicit = sanitizeTurnInterruption(completion?.payload?.interruption)
+  const stopReason = typeof completion?.payload?.stopReason === 'string' && completion.payload.stopReason
+    ? completion.payload.stopReason
+    : turn.events.findLast(event => event.type === 'system_notice' && typeof event.payload?.stopReason === 'string')?.payload?.stopReason
+  const completionReason = typeof completion?.payload?.reason === 'string' ? completion.payload.reason.trim() : ''
+  const interruptedNotice = turn.events.findLast(event => event.type === 'system_notice' && event.payload?.kind === 'interrupted')
+  const terminalError = completion?.state === 'success' ? undefined : lastInterruptionError(turn.events)
+  // 主进程落盘的原因优先；与类别同义的占位原因改用默认完整文案。
+  const explicitReason = explicit?.reason && explicit.reason.trim() !== turnInterruptionLabel(explicit.kind)
+    ? explicit.reason.trim()
+    : undefined
+  const userReason = explicitReason || (partial ? USER_PARTIAL_INTERRUPTION_REASON : USER_WITHOUT_REPLY_REASON)
+  const unexpectedReason = explicitReason || (
+    completionReason && !/^(cancelled|canceled|interrupted|aborted|end_turn)$/i.test(completionReason)
+      ? `本轮在完成前意外中断：${completionReason}`
+      : interruptedNotice && typeof interruptedNotice.payload?.text === 'string' &&
+        interruptedNotice.payload.text.trim() && interruptedNotice.payload.text.trim() !== '本轮已中断。'
+        ? interruptedNotice.payload.text.trim()
+        : partial ? UNEXPECTED_PARTIAL_INTERRUPTION_REASON : UNEXPECTED_INTERRUPTION_REASON
+  )
+  const errorResult = (reason?: unknown, detail?: unknown, errorEvent?: UAEvent): ResolvedTurnInterruption => {
+    const message = typeof reason === 'string' && reason.trim() ? reason.trim() : ERROR_INTERRUPTION_REASON
+    const extra = typeof detail === 'string' && detail.trim() ? detail.trim() : ''
+    return {
+      kind: 'error', label: turnInterruptionLabel('error'), reason: message, partial,
+      ...(extra ? { detail: extra } : {}),
+      ...(errorEvent ? { errorEvent } : {}),
+    }
+  }
+
+  if (explicit?.kind === 'user' || (!explicit && interruptedNotice?.payload?.reason === 'interrupted')) {
+    return { kind: 'user', label: turnInterruptionLabel('user'), reason: userReason, partial,
+      ...(explicit?.detail ? { detail: explicit.detail } : {}) }
+  }
+  const exception = stopReasonExceptionReason(stopReason)
+  if (explicit?.kind === 'exception' || exception) {
+    return { kind: 'exception', label: turnInterruptionLabel('exception'),
+      reason: explicit?.kind === 'exception' ? explicitReason || exception || ERROR_INTERRUPTION_REASON : exception!, partial,
+      ...(explicit?.detail ? { detail: explicit.detail } : {}) }
+  }
+  if (explicit?.kind === 'error') {
+    // 主进程只写入了分类与原因时，仍要把终态 error 事件透传出去，登录失效/上下文上限
+    // 这类富交互（登录链接、授权状态、技术详情）不能因为有了 interruption 而丢失。
+    return errorResult(
+      explicitReason ?? terminalError?.payload?.message,
+      explicit.detail ?? terminalError?.payload?.detail,
+      terminalError
+    )
+  }
+  if (terminalError) return errorResult(terminalError.payload?.message, terminalError.payload?.detail, terminalError)
+  // 显式分类先于「failed 完成状态」推导：恢复链路给意外中断补的合成完成事件是 failed，
+  // 不能让通用失败文案覆盖掉已保存的分类与原因。
+  if (explicit?.kind === 'unexpected') {
+    return { kind: 'unexpected', label: turnInterruptionLabel('unexpected'), reason: unexpectedReason, partial,
+      ...(explicit.detail ? { detail: explicit.detail } : {}) }
+  }
+  if (completion?.state === 'failed') return errorResult(explicitReason)
+  if (completion?.state === 'cancelled' || interruptedNotice) {
+    return { kind: 'unexpected', label: turnInterruptionLabel('unexpected'), reason: unexpectedReason, partial }
+  }
+  // 没有完成事件、或完成事件只是历史投影按边界推断出来的（payload.inferred），
+  // 却又确实执行过工作而没有最终回复：重启/进程异常退出的历史回合。
+  // 只有图片卡、交接/团队终态卡片的回合属于正常产物，计划文档与无用户消息的系统回合也不在此列。
+  if (!partial && (!completion || completion.payload?.inferred === true) && !turn.planMessage && turn.user &&
+    turnHasExecutionWork(turn.segments) &&
+    !isOnlyGeneratedImageWork(turn.segments) && !isOnlyTerminalCardWork(turn.segments)) {
+    return { kind: 'unexpected', label: turnInterruptionLabel('unexpected'), reason: unexpectedReason, partial }
+  }
+  return null
+}
+
+function teamToolCallInput(event: UAEvent): Record<string, unknown> | undefined {
+  const rawInput = event.payload?.input ?? event.payload?.arguments ?? event.payload?.raw?.rawInput
+  let input: unknown = rawInput
+  if (typeof rawInput === 'string') {
+    try { input = JSON.parse(rawInput) } catch { return undefined }
+  }
+  return input && typeof input === 'object' && !Array.isArray(input) ? input as Record<string, unknown> : undefined
+}
+
+/** Legacy per-action team tools and the unified `uniagent_team` share one renderer path. */
+function isTeamToolAction(event: UAEvent, legacyTool: string, action?: string): boolean {
+  if (event.type !== 'tool_call') return false
+  const names = [event.payload?.rawName, event.payload?.name].filter(
+    (value): value is string => typeof value === 'string',
+  )
+  if (!names.some((name) => new RegExp('(?:^|__|_|:|\\s)' + legacyTool + '$', 'i').test(name.trim()))) return false
+  if (!action) return true
+  const value = teamToolCallInput(event)?.action
+  return typeof value === 'string' && value.trim().replace(/^"|"$/g, '') === action
+}
+
+function isTeamProjectCompleteToolCall(event: UAEvent): boolean {
+  if (event.type !== 'tool_call') return false
+  if (event.state !== undefined && event.state !== 'success') return false
+  return isTeamToolAction(event, 'update_team_project', 'complete') || isTeamToolAction(event, 'uniagent_team', 'complete')
+}
+
+function isTeamDispatchToolCall(event: UAEvent): boolean {
+  return isTeamToolAction(event, 'dispatch_team_task') || isTeamToolAction(event, 'uniagent_team', 'dispatch')
 }
 
 /** A request id may be reused; seq identifies this concrete timeline event. */
@@ -488,7 +787,9 @@ function groupTurns(events: UAEvent[], activeWaitingHandoffId = '', teamProject?
       queueView: null,
       queueViews: [],
       completionSeq: null,
+      completionSegmentCount: null,
       finalReplySeq: null,
+      teamCompleted: false,
     }
     turns.push(cur)
     return cur
@@ -496,6 +797,7 @@ function groupTurns(events: UAEvent[], activeWaitingHandoffId = '', teamProject?
   const ensure = (ev: UAEvent): Turn => cur || startCur(ev)
   const pushChain = (t: Turn, ev: UAEvent): void => {
     const last = t.segments[t.segments.length - 1]
+    const lastIsPreCompletion = t.completionSegmentCount !== null && t.segments.length <= t.completionSegmentCount
     if (last?.kind === 'team_wait' && ev.type !== 'queue_status' && isPassiveChainEvent(ev)) {
       const previous = t.segments.findLast((segment) => segment.kind === 'chain')
       if (previous?.kind === 'chain') previous.events.push(ev)
@@ -504,7 +806,7 @@ function groupTurns(events: UAEvent[], activeWaitingHandoffId = '', teamProject?
       })
       return
     }
-    if (last && last.kind === 'chain') last.events.push(ev)
+    if (last && last.kind === 'chain' && !lastIsPreCompletion) last.events.push(ev)
     // Key a chain off its first event's *stable* identity (payload.id survives
     // streaming re-emits; seq does not) so the block isn't remounted per delta.
     else
@@ -524,9 +826,11 @@ function groupTurns(events: UAEvent[], activeWaitingHandoffId = '', teamProject?
     ev: UAEvent,
   ): void => {
     const last = t.segments[t.segments.length - 1]
+    const lastIsPreCompletion = t.completionSegmentCount !== null && t.segments.length <= t.completionSegmentCount
     if (
       last &&
       last.kind === 'subagent' &&
+      !lastIsPreCompletion &&
       last.phase === phase &&
       ev.ts - last.ts < 1000 &&
       !last.agents.some((a) => a.threadId === agent.threadId)
@@ -559,7 +863,9 @@ function groupTurns(events: UAEvent[], activeWaitingHandoffId = '', teamProject?
         const t = ensure(ev)
         t.done = false
         t.completionSeq = null
+        t.completionSegmentCount = null
         t.finalReplySeq = null
+        t.teamCompleted = false
         t.plan = null
         t.planMessage = null
         t.planModeRequest = null
@@ -579,6 +885,7 @@ function groupTurns(events: UAEvent[], activeWaitingHandoffId = '', teamProject?
       if (requestId) routerInputs.add(requestId)
       t.done = false
       t.completionSeq = null
+      t.completionSegmentCount = null
       t.finalReplySeq = null
       t.events.push(ev)
       continue
@@ -587,7 +894,7 @@ function groupTurns(events: UAEvent[], activeWaitingHandoffId = '', teamProject?
       const continued = !!teamProject && !!cur && (teamRunId === undefined || teamRunId === ev.payload.teamRunId)
       const t = continued ? ensure(ev) : startCur(ev)
       teamRunId = ev.payload.teamRunId
-      if (continued) { t.done = false; t.completionSeq = null; t.finalReplySeq = null }
+      if (continued) { t.done = false; t.completionSeq = null; t.completionSegmentCount = null; t.finalReplySeq = null; t.teamCompleted = false }
       t.events.push(ev)
       if (ev.payload.teamEventPrompt) t.segments.push({ kind: 'team_event', id: `team-event-${ev.payload.id ?? ev.seq}`, event: ev })
       if (teamProject) continue
@@ -608,7 +915,7 @@ function groupTurns(events: UAEvent[], activeWaitingHandoffId = '', teamProject?
     if (ev.type === 'system_notice' && ['team_wait', 'team_dispatch', 'team_delivery_notice'].includes(ev.payload?.kind)) {
       const t = ensure(ev)
       teamRunId = ev.payload.teamRunId
-      t.done = false; t.completionSeq = null; t.finalReplySeq = null; t.endTs = Math.max(t.endTs, ev.ts)
+      t.done = false; t.completionSeq = null; t.completionSegmentCount = null; t.finalReplySeq = null; t.teamCompleted = false; t.endTs = Math.max(t.endTs, ev.ts)
       t.events.push(ev)
       if (ev.payload.kind === 'team_delivery_notice') t.segments.push({ kind: 'team_delivery', id: ev.payload.id, event: ev, assignmentId: ev.payload.assignmentId, attempt: ev.payload.attempt, summary: ev.payload.summary || '', deliveryKind: 'result' })
       else t.segments.push({ kind: ev.payload.kind, id: ev.payload.id, event: ev })
@@ -620,11 +927,65 @@ function groupTurns(events: UAEvent[], activeWaitingHandoffId = '', teamProject?
     // final reply and would otherwise hide every segment that follows it.  A
     // synthetic, user-less turn keeps the stable compaction row visible while
     // App merges running -> terminal updates by payload id.  模型切换卡片同理。
+    const supplementTurn = ev.payload?.postCompletion === true ? turns.findLast(turn => turn.completionSeq !== null) : undefined
+    const turnEventId = (event: UAEvent): string | undefined => {
+      const id = event.payload?.turnId ?? event.payload?.turn_id ?? event.payload?.nativeTurnId
+      return id === undefined || id === null || id === '' ? undefined : String(id)
+    }
+    const canContinueWithTask = (turn?: Turn): boolean =>
+      Boolean(turn && (turn.user !== null || turn.segments.some(segment => segment.kind === 'reply' || segment.kind === 'chain')))
+    const isTaskNotification = (ev.type === 'system_notice' || ev.type === 'error') && (
+      ev.payload?.kind === 'task_notification' ||
+      /^kimi-native-frame-task:/.test(String(ev.payload?.id || ''))
+    )
+    if (
+      !supplementTurn &&
+      isTaskNotification &&
+      cur &&
+      cur.user === null &&
+      cur.segments.length === 0 &&
+      turns.length >= 2 &&
+      turns[turns.length - 2].done &&
+      !(teamProject && turns[turns.length - 2].teamCompleted) &&
+      canContinueWithTask(turns[turns.length - 2])
+    ) {
+      const nascent = turns.pop()!
+      const target = turns[turns.length - 1]
+      cur = target
+      target.done = false
+      target.completionSeq = null
+      target.completionSegmentCount = null
+      target.finalReplySeq = null
+      target.endTs = Math.max(target.endTs, nascent.endTs, ev.ts)
+      if (nascent.nativeTurnId) target.nativeTurnId = nascent.nativeTurnId
+      target.events.push(...nascent.events)
+    }
     const previousTurn = turns[turns.length - 1]
-    const t =
-      previousTurn?.done && (ev.type === 'context_compaction' || ev.type === 'model_switch')
+    const nextTurnId = ev.type === 'turn_started' ? turnEventId(ev) : undefined
+    const continuesPreviousTurn = Boolean(
+      ev.type === 'turn_started' &&
+      ev.payload?.originKind === 'task' &&
+      previousTurn?.done &&
+      !(teamProject && previousTurn.teamCompleted) &&
+      canContinueWithTask(previousTurn)
+    )
+    const startsAutonomousTurn = Boolean(
+      !continuesPreviousTurn &&
+      previousTurn?.done &&
+      !(teamProject && previousTurn.teamCompleted) &&
+      nextTurnId &&
+      nextTurnId !== previousTurn.nativeTurnId
+    )
+    const t = supplementTurn || (
+      previousTurn?.done && (ev.type === 'context_compaction' || ev.type === 'model_switch' || startsAutonomousTurn)
         ? startCur(ev)
-        : ensure(ev)
+        : ensure(ev))
+    if (continuesPreviousTurn && !supplementTurn) {
+      t.done = false
+      t.completionSeq = null
+      t.completionSegmentCount = null
+      t.finalReplySeq = null
+    }
     t.events.push(ev)
     const routerCall = routerAssignmentCall(ev)
     if (routerCards && routerCall) {
@@ -641,16 +1002,20 @@ function groupTurns(events: UAEvent[], activeWaitingHandoffId = '', teamProject?
       }
       continue
     }
-    if (teamProject && ev.type === 'tool_call' && /(?:^|__)(ask_team_user|dispatch_team_task)$/.test(String(ev.payload.name || '')) && ev.state !== 'failed') continue
+    if (teamProject && ev.type === 'tool_call' && (isTeamDispatchToolCall(ev) || /(?:^|__)ask_team_user$/.test(String(ev.payload.name || ''))) && ev.state !== 'failed') continue
+    if (teamProject && isTeamProjectCompleteToolCall(ev)) {
+      t.teamCompleted = true
+      t.finalReplySeq = null
+    }
     t.endTs = Math.max(t.endTs, ev.ts)
     // Hook history stays on the turn, outside the live and completed work timeline.
     if (ev.type === 'hook') continue
     if (ev.type === 'turn_started') {
       // 需求一 — remember the provider's native turn id for a turn-scoped review.
-      const tid = ev.payload?.turnId ?? ev.payload?.turn_id
+      const tid = turnEventId(ev)
       if (tid && !t.done) {
-        t.rewindTurnId ??= String(tid)
-        t.nativeTurnId = String(tid)
+        t.rewindTurnId ??= tid
+        t.nativeTurnId = tid
       }
       continue
     }
@@ -658,10 +1023,11 @@ function groupTurns(events: UAEvent[], activeWaitingHandoffId = '', teamProject?
       if (!t.done) {
         t.done = true
         t.completionSeq = ev.seq
-        const tid = ev.payload?.turnId ?? ev.payload?.turn_id
+        t.completionSegmentCount = t.segments.length
+        const tid = turnEventId(ev)
         if (tid) {
-          t.rewindTurnId ??= String(tid)
-          t.nativeTurnId = String(tid)
+          t.rewindTurnId ??= tid
+          t.nativeTurnId = tid
         }
       }
       continue
@@ -743,7 +1109,11 @@ function groupTurns(events: UAEvent[], activeWaitingHandoffId = '', teamProject?
         continue
       }
       for (const milestone of milestones) {
-        const identity = milestone.milestone === 'delivered' || milestone.milestone === 'force-delivered'
+        // A start or followup delivery is identified by its task id so the main
+        // process notice and the tool call that produced it render one card, not
+        // two. Force deliveries keep the event id: they reuse the original task
+        // id and every forced message must stay visible.
+        const identity = milestone.milestone === 'force-delivered'
           ? String(ev.payload?.id ?? ev.seq)
           : milestone.taskId
         const key = `${milestone.milestone}:${identity}`
@@ -772,7 +1142,11 @@ function groupTurns(events: UAEvent[], activeWaitingHandoffId = '', teamProject?
         id: `reply-${ev.payload?.id ?? ev.seq}`,
         event: ev,
       })
-      if (ev.payload?.phase === 'final_answer' && t.finalReplySeq === null) {
+      if (
+        !supplementTurn &&
+        t.finalReplySeq === null &&
+        ev.payload?.phase === 'final_answer'
+      ) {
         t.finalReplySeq = ev.seq
       }
       continue
@@ -1007,6 +1381,33 @@ export function EventStream({
   const teamContext = useContext(TeamSessionContext)
   const ignoreFoldScrollRef = useRef(false)
   const followRef = useRef(true)
+  const jumpingToBottomRef = useRef(false)
+  const scrollEdgeRef = useRef({ top: false, bottom: false })
+  const [scrollEdge, setScrollEdge] = useState({ top: false, bottom: false })
+  const updateScrollEdge = useCallback((el: HTMLDivElement | null): void => {
+    if (!el) return
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight)
+    const top = maxScroll > 8 && el.scrollTop > 8
+    const bottom = maxScroll > 90 && (maxScroll - el.scrollTop) > 90
+    if (scrollEdgeRef.current.top === top && scrollEdgeRef.current.bottom === bottom) return
+    scrollEdgeRef.current = { top, bottom }
+    setScrollEdge({ top, bottom })
+  }, [])
+  const jumpToBottom = useCallback((): void => {
+    const stream = streamRef.current
+    if (!stream) return
+    commentScrollRef.current = null
+    followRef.current = true
+    const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    if (reduced) {
+      jumpingToBottomRef.current = false
+      stream.scrollTop = stream.scrollHeight
+      updateScrollEdge(stream)
+      return
+    }
+    jumpingToBottomRef.current = true
+    stream.scrollTo({ top: stream.scrollHeight, behavior: 'smooth' })
+  }, [updateScrollEdge])
   const focusedRouterRequest = useRef<string>()
   useEffect(() => {
     if (!focusRouterRequestId) { focusedRouterRequest.current = undefined; return }
@@ -1403,6 +1804,7 @@ export function EventStream({
     const previous = scrollSnapshot.current
     if (!previous || previous.sessionKey !== sessionKey || previous.signal !== scrollToBottomSignal) {
       followRef.current = true
+      jumpingToBottomRef.current = false
       commentScrollRef.current = null
       ignoreFoldScrollRef.current = false
       earlierLoadRef.current = null
@@ -1423,6 +1825,7 @@ export function EventStream({
       // Limit navigation to this transcript; scrollIntoView also scrolls ancestors.
       if (followRef.current) stream.scrollTop = stream.scrollHeight
       scrollSizeRef.current = { height: stream.scrollHeight, viewport: stream.clientHeight }
+      updateScrollEdge(stream)
     }
     syncLayout()
     const observer = new ResizeObserver(syncLayout)
@@ -1470,11 +1873,14 @@ export function EventStream({
   const resolvedHandoffSessionTargets = useMemo(() => {
     const targets = { ...(handoffSessionTargets || {}) }
     for (const event of events) {
-      if (!isHandoffEndEvent(event)) continue
+      // Both notices carry the confirmed target, so a card can jump before the
+      // session list catches up and even for agents that never echo a taskId.
+      if (!isHandoffStartEvent(event) && !isHandoffEndEvent(event)) continue
       const p = event.payload
       if (p.targetSessionId) targets[p.taskId] = {
         ...targets[p.taskId], sessionId: p.targetSessionId,
         agentName: targets[p.taskId]?.agentName || p.agentName,
+        ...(p.roleName ? { roleName: targets[p.taskId]?.roleName || p.roleName } : {}),
       }
     }
     for (const event of events) {
@@ -1482,7 +1888,7 @@ export function EventStream({
       if (action !== 'create' && action !== 'followup') continue
       const input = (event.payload.input || {}) as { taskId?: string; followupTaskId?: string; agent?: string }
       const followupTaskId = action === 'followup' ? input.taskId || input.followupTaskId : undefined
-      const taskId = handoffTaskIdFromResult(event.payload.result)
+      const taskId = handoffTaskIdFromResult(handoffPayloadResult(event.payload))
       const target = followupTaskId ? targets[followupTaskId] : taskId ? targets[taskId] : undefined
       if (taskId && target) targets[taskId] = { ...target,
         agentName: target.agentName || (input.agent ? handoffAgentName(input.agent) : undefined),
@@ -1514,17 +1920,20 @@ export function EventStream({
     <HandoffTaskEndsContext.Provider value={handoffTaskEnds}>
     <HtmlPreviewSessionContext.Provider value={sessionId}>
     <RequestPresentationContext.Provider value={{ docked: !!dockTarget, locateSeq, select: selectRequest, asyncReplies, onOpenFile }}>
-    <div className="stream-area">
+    <div className={`stream-area${scrollEdge.top ? ' has-scroll-top' : ''}${scrollEdge.bottom ? ' has-scroll-bottom' : ''}`}>
       <div
         ref={streamRef}
         className="event-stream"
-        onPointerDown={() => { commentScrollRef.current = null }}
+        onPointerDown={() => { commentScrollRef.current = null; jumpingToBottomRef.current = false }}
         onKeyDown={event => {
-          if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) commentScrollRef.current = null
+          if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) {
+            commentScrollRef.current = null
+            jumpingToBottomRef.current = false
+          }
         }}
         onWheel={(e) => {
           commentScrollRef.current = null
-          if (e.deltaY < 0) { followRef.current = false; requestEarlier() }
+          if (e.deltaY < 0) { followRef.current = false; jumpingToBottomRef.current = false; requestEarlier() }
         }}
         onScroll={(e) => {
           if (ignoreFoldScrollRef.current) return
@@ -1538,7 +1947,15 @@ export function EventStream({
             commentScrollRef.current = null
           }
           const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60
-          followRef.current = atBottom
+          if (jumpingToBottomRef.current) {
+            if (atBottom) {
+              jumpingToBottomRef.current = false
+              followRef.current = true
+            }
+          } else {
+            followRef.current = atBottom
+          }
+          updateScrollEdge(el)
         }}
       >
         {beforeConversation}
@@ -1548,6 +1965,9 @@ export function EventStream({
           <TurnBlock
             turn={t}
             active={t.id === activeTurnId}
+            isFirstTurn={index === 0}
+            isLastTurn={index === turns.length - 1}
+            sessionStatus={status}
             liveStatus={index === turns.length - 1 ? liveStatus : null}
             waitingForMembers={waitingForMembers && index === turns.length - 1}
             showFooters={(!teamProject || t.done) && (!busy || index < turns.length - 1)}
@@ -1584,6 +2004,20 @@ export function EventStream({
         {afterConversation}
         <div />
       </div>
+      {turns.length > 0 && (
+        <button
+          type="button"
+          className={`stream-jump-pill${scrollEdge.bottom ? ' visible' : ''}`}
+          aria-hidden={!scrollEdge.bottom}
+          tabIndex={scrollEdge.bottom ? 0 : -1}
+          aria-label={busy ? '回到最新输出' : '回到底部'}
+          onClick={jumpToBottom}
+        >
+          {busy && <span className="stream-jump-dot" aria-hidden />}
+          <span>{busy ? '回到最新输出' : '回到底部'}</span>
+          <UiIcon name="arrow-down" size={12} />
+        </button>
+      )}
       {selection && (
         <SelectionLayer
           streamRef={streamRef}
@@ -1937,6 +2371,7 @@ export function replyHasLiveCursor(
 export function StatusLine({ text }: { text: string }): JSX.Element {
   return (
     <div className="status-line" aria-live="polite">
+      <span className="status-line-spin" aria-hidden />
       <span className="status-line-text shimmer">{text}</span>
     </div>
   )
@@ -2042,15 +2477,22 @@ function handoffMilestones(
   activeWaitingHandoffId = '',
 ): { milestone: HandoffMilestone; taskId: string }[] {
   const p = ev.payload || {}
+  if (isHandoffStartEvent(ev)) {
+    return [{
+      milestone: p.followup === true || p.delivery === 'delivered' ? 'delivered' : 'start',
+      taskId: p.taskId,
+    }]
+  }
   if (isHandoffEndEvent(ev)) return [{ milestone: 'terminal', taskId: p.taskId }]
   const action = handoffTaskAction(ev)
   if (action === 'create' || action === 'followup') {
     const input = (p.input || {}) as { wait?: boolean }
-    const taskId = handoffTaskIdFromResult(p.result)
+    const result = handoffPayloadResult(p)
+    const taskId = handoffTaskIdFromResult(result)
       || (input.wait === true && activeWaitingHandoffId ? activeWaitingHandoffId : '')
     if (!taskId) return []
     const out: { milestone: HandoffMilestone; taskId: string }[] = []
-    const event = handoffEventMarker(p.result)
+    const event = handoffEventMarker(result)
     if (event) out.push({ milestone: event, taskId })
     else if (
       input.wait === true &&
@@ -2060,11 +2502,11 @@ function handoffMilestones(
       // The main process confirms a real target before publishing waitingForHandoff.
       out.push({ milestone: action === 'followup' ? 'delivered' : 'start', taskId })
     }
-    if (handoffTerminalMarker(p.result)) out.push({ milestone: 'terminal', taskId })
+    if (handoffTerminalMarker(result)) out.push({ milestone: 'terminal', taskId })
     return out
   }
   if (action === 'get') {
-    const parsed = parsedHandoffStatus(p.result)
+    const parsed = parsedHandoffStatus(handoffPayloadResult(p))
     const terminal = parsed.done === true && (
       parsed.status === 'completed' || parsed.status === 'failed' || parsed.status === 'stopped'
     )
@@ -2072,8 +2514,9 @@ function handoffMilestones(
     return terminal && taskId ? [{ milestone: 'terminal', taskId }] : []
   }
   if (action === 'stop') {
-    const taskId = handoffTaskIdFromResult(p.result) || String(p.input?.taskId || '')
-    return handoffTerminalMarker(p.result) === 'stopped' && taskId
+    const result = handoffPayloadResult(p)
+    const taskId = handoffTaskIdFromResult(result) || String(p.input?.taskId || '')
+    return handoffTerminalMarker(result) === 'stopped' && taskId
       ? [{ milestone: 'terminal', taskId }]
       : []
   }
@@ -2091,6 +2534,18 @@ function deriveHandoffRow(ev: UAEvent, milestone: HandoffMilestone): {
   reply: string
 } | null {
   const p = ev.payload || {}
+  if (isHandoffStartEvent(ev)) {
+    return {
+      state: p.followup === true || p.delivery === 'delivered' ? 'delivered' : 'start',
+      agentId: typeof p.agentId === 'string' ? p.agentId : undefined,
+      agentName: typeof p.agentName === 'string' ? p.agentName : '',
+      isFollowup: p.followup === true,
+      force: false,
+      stoppedByMcp: false,
+      input: typeof p.prompt === 'string' ? p.prompt : '',
+      reply: '',
+    }
+  }
   if (isHandoffEndEvent(ev)) {
     const state = p.status === 'completed' ? 'done' : p.status === 'failed' ? 'failed' : 'interrupted'
     return {
@@ -2116,22 +2571,22 @@ function deriveHandoffRow(ev: UAEvent, milestone: HandoffMilestone): {
       agentName,
       isFollowup,
       force: input.force === true,
-      stoppedByMcp: /\[uniagent:source=stop_uniagent_task\]/.test(handoffResultText(p.result)),
+      stoppedByMcp: /\[uniagent:source=stop_uniagent_task\]/.test(handoffResultText(handoffPayloadResult(p))),
       input: prefix,
     }
     if (milestone === 'start') return { state: 'start', ...base, reply: '' }
     if (milestone === 'delivered' || milestone === 'force-delivered') {
       return { state: 'delivered', ...base, force: milestone === 'force-delivered', reply: '' }
     }
-    const terminal = handoffTerminalMarker(p.result)
+    const terminal = handoffTerminalMarker(handoffPayloadResult(p))
     if (!terminal) return null
-    const text = stripHandoffMarkers(handoffResultText(p.result))
+    const text = stripHandoffMarkers(handoffResultText(handoffPayloadResult(p)))
     const state = terminal === 'failed' ? 'failed' : terminal === 'stopped' ? 'interrupted' : 'done'
     const reply = text.replace(/^[\s\S]*?：\n\n/, '').trim()
     return { state, ...base, reply }
   }
   if (action === 'get') {
-    const parsed = parsedHandoffStatus(p.result)
+    const parsed = parsedHandoffStatus(handoffPayloadResult(p))
     const s = parsed.status
     const state = s === 'completed' ? 'done' : s === 'failed' ? 'failed' : s === 'stopped' ? 'interrupted' : null
     if (!state) return null
@@ -2145,8 +2600,8 @@ function deriveHandoffRow(ev: UAEvent, milestone: HandoffMilestone): {
       reply: parsed.latestReply || '',
     }
   }
-  if (action === 'stop' && handoffTerminalMarker(p.result) === 'stopped') {
-    const text = stripHandoffMarkers(handoffResultText(p.result))
+  if (action === 'stop' && handoffTerminalMarker(handoffPayloadResult(p)) === 'stopped') {
+    const text = stripHandoffMarkers(handoffResultText(handoffPayloadResult(p)))
     return {
       state: 'interrupted',
       agentName: '任务',
@@ -2437,10 +2892,12 @@ function retainCompletedQueueWait(turn: Turn): void {
     }
   }
   const segments: Segment[] = []
-  for (const segment of turn.segments) {
+  let completionSegmentCount = turn.completionSegmentCount
+  turn.segments.forEach((segment, index) => {
+    if (index === turn.completionSegmentCount) completionSegmentCount = segments.length
     if (segment.kind !== 'chain') {
       segments.push(segment)
-      continue
+      return
     }
     let chainEvents: UAEvent[] = []
     const flush = (): void => {
@@ -2465,8 +2922,12 @@ function retainCompletedQueueWait(turn: Turn): void {
       }
     }
     flush()
+  })
+  if (turn.completionSegmentCount !== null && turn.completionSegmentCount >= turn.segments.length) {
+    completionSegmentCount = segments.length
   }
   turn.segments = segments
+  turn.completionSegmentCount = completionSegmentCount
 }
 
 /** Use the same second rounding as the runtime detail. */
@@ -2695,6 +3156,9 @@ function computeCumulativeUsage(events: UAEvent[]): Map<number, CumUsage> {
 function TurnBlock({
   turn,
   active,
+  isFirstTurn = true,
+  isLastTurn,
+  sessionStatus,
   liveStatus,
   waitingForMembers,
   showFooters,
@@ -2719,6 +3183,11 @@ function TurnBlock({
 }: {
   turn: Turn
   active: boolean
+  isFirstTurn?: boolean
+  /** 后面是否已经有下一轮用户消息（回合因此肯定已结束）。 */
+  isLastTurn: boolean
+  /** 会话当前状态；非忙碌状态也说明该回合已经结束（重启/历史恢复）。 */
+  sessionStatus?: string
   liveStatus?: ReactNode
   waitingForMembers: boolean
   showFooters: boolean
@@ -2748,23 +3217,72 @@ function TurnBlock({
       kind: 'approval', id: `approval-${planRequest.payload.requestId}`, event: planRequest,
     }] }
     : turn, [turn, planRequest])
-  const lastReplyIdx = useMemo(() => {
-    let idx = -1
+  const finalReplyPlan = useMemo(() => {
+    const preCompletionEnd = turn.completionSegmentCount ?? turn.segments.length
+    let lastIdx = -1
     turn.segments.forEach((s, i) => {
       if (s.kind !== 'reply') return
       if (turn.finalReplySeq !== null) {
-        if (s.event.seq === turn.finalReplySeq) idx = i
-      } else if (turn.completionSeq === null || s.event.seq < turn.completionSeq) idx = i
+        if (s.event.seq === turn.finalReplySeq) lastIdx = i
+      } else if (i < preCompletionEnd) lastIdx = i
     })
-    return idx
-  }, [turn.segments, turn.completionSeq, turn.finalReplySeq])
+    // 原生显式标记的最终答复保持原语义：只认那一条，后续回复都是补充信息。
+    if (turn.finalReplySeq !== null) return { indices: lastIdx >= 0 ? [lastIdx] : [], hidden: [] as number[] }
+    if (lastIdx < 0) return { indices: [], hidden: [] as number[] }
+    const lastReply = turn.segments[lastIdx]
+    const firstExecutionSegment = buildFirstExecutionSegmentMap(turn.segments)
+    // 中断回合：最后的 reply 若只是旁白或后面还有执行工作，仍按过程内容折叠。
+    if (lastReply.kind !== 'reply' || lastReply.event.payload?.phase === 'commentary' ||
+      hasExecutionWorkAfter(turn.segments, lastIdx, firstExecutionSegment, preCompletionEnd)) return { indices: [], hidden: [] as number[] }
+    // 无真实执行间隔的末尾连续回复属于同一条最终答复：正序合并成多段正文。
+    const collected: number[] = []
+    for (let i = lastIdx; i >= 0; i--) {
+      const segment = turn.segments[i]
+      if (segment.kind === 'reply') {
+        if (segment.event.payload?.phase !== 'commentary' &&
+          String(segment.event.payload?.text || '').trim()) collected.push(i)
+        continue
+      }
+      if (segmentBreaksFinalReplyTail(segment, i, firstExecutionSegment)) break
+    }
+    collected.reverse()
+    const indices = dedupeTrailingReplies(collected, index =>
+      String((turn.segments[index] as Extract<Segment, { kind: 'reply' }>).event.payload?.text || ''))
+    const kept = new Set(indices)
+    // 被更完整后文覆盖的重复帧/重试告警不展示，也不能落进「已处理」。
+    return { indices, hidden: collected.filter(index => !kept.has(index)) }
+  }, [turn.segments, turn.completionSegmentCount, turn.finalReplySeq])
+  const finalReplyIndices = finalReplyPlan.indices
   const latestReplySeq = turn.events.findLast((event) => event.type === 'agent_message')?.seq
   const showTurnFooters = showFooters && !routerContext
 
-  const useProcessedFold = !routerContext && turn.done && lastReplyIdx >= 0 && !waitingForMembers && !liveStatus
-  const finalReply = useProcessedFold
-    ? (turn.segments[lastReplyIdx] as Extract<Segment, { kind: 'reply' }>).event
+  const effectiveFinalReplyIdx = finalReplyIndices[0] ?? -1
+  // 回合是否已经结束：有完成事件、后面已有新一轮用户消息，或会话已不再忙碌。
+  const isSettled = turn.done || !isLastTurn ||
+    (sessionStatus !== undefined && !isSessionBusy(sessionStatus))
+  // 独立系统回合（纯模型切换卡 / 独立压缩卡）保持原有展示。
+  const isStandaloneSystemTurn = !turn.user && (
+    turn.segments.some(segment => segment.kind === 'model_switch') ||
+    turn.segments.some(segment => segment.kind === 'runtime' && segment.event.type === 'context_compaction')
+  )
+  const interruption = !routerContext && !active && !waitingForMembers && !liveStatus && !isStandaloneSystemTurn
+    ? resolveTurnInterruption(turn, { isSettled, hasFinalReply: effectiveFinalReplyIdx >= 0 })
     : null
+  const useProcessedFold = !routerContext && !active && !waitingForMembers && !liveStatus &&
+    !isStandaloneSystemTurn && (interruption !== null || (turn.done && effectiveFinalReplyIdx >= 0))
+  const finalReplySegments = finalReplyIndices
+    .map(index => turn.segments[index])
+    .filter((segment): segment is Extract<Segment, { kind: 'reply' }> => segment?.kind === 'reply')
+  const finalReply = finalReplySegments.at(-1)?.event ?? null
+  const combinedFinalText = finalReplySegments.length > 0
+    ? joinReplyTexts(finalReplySegments.map(segment => String(segment.event.payload?.text || '')))
+    : undefined
+  // 多条末尾正文时，沉浸阅读打开正文真正最长的主报告。
+  const readerFinalEvent = finalReplySegments.length > 1
+    ? finalReplySegments.reduce((longest, segment) =>
+      String(segment.event.payload?.text || '').trim().length > String(longest.event.payload?.text || '').trim().length
+        ? segment : longest).event
+    : finalReply
   const hooks = useMemo(() => {
     const latest = new Map<string, UAEvent>()
     for (const event of turn.events) {
@@ -2788,6 +3306,7 @@ function TurnBlock({
       {turn.user && (
         <UserBubble
           ev={turn.user}
+          showTurnDivider={!isFirstTurn}
           onOpenFile={onOpenFile}
           onRewind={
             onRewindToTurn && rewindable && turn.user && (turn.rewindTurnId || turn.nativeTurnId)
@@ -2800,7 +3319,11 @@ function TurnBlock({
         {useProcessedFold ? (
           <DoneTurn
             turn={timelineTurn}
-            lastReplyIdx={lastReplyIdx}
+            finalReplyIndices={finalReplyIndices}
+            hiddenReplyIndices={finalReplyPlan.hidden}
+            combinedFinalText={combinedFinalText}
+            readerFinalEvent={readerFinalEvent ?? undefined}
+            interruption={interruption}
             onRespond={onRespond}
             onOpenSubAgent={onOpenSubAgent}
             waitingForHandoff={waitingForHandoff}
@@ -2817,6 +3340,8 @@ function TurnBlock({
             liveStatus={liveStatus}
             waitingForMembers={waitingForMembers}
             latestReplySeq={latestReplySeq}
+            finalReplyIndices={finalReplyIndices}
+            hiddenReplyIndices={finalReplyPlan.hidden}
             onRespond={onRespond}
             onOpenSubAgent={onOpenSubAgent}
             waitingForHandoff={waitingForHandoff}
@@ -2863,8 +3388,9 @@ function TurnBlock({
           <MessageActions
             event={actionEvent}
             kind="agent"
-            text={actionEvent.type === 'agent_message' ? String(actionEvent.payload.text || '') : undefined}
-            readable={actionEvent.type === 'agent_message' && actionEvent.payload.phase !== 'commentary'}
+            text={finalReply ? combinedFinalText : actionEvent.type === 'agent_message' ? String(actionEvent.payload.text || '') : undefined}
+            readable={finalReply ? finalReply.payload.phase !== 'commentary' : actionEvent.type === 'agent_message' && actionEvent.payload.phase !== 'commentary'}
+            readerEvent={readerFinalEvent ?? undefined}
             hooks={showHooks ? hooks : undefined}
             usage={usageEvents.length > 0 ? <UsageAction
               events={usageEvents}
@@ -3115,9 +3641,15 @@ function lastTurnDurationMs(events: UAEvent[]): number | null {
   return null
 }
 
-/** UniAgent task tools that may carry a confirmed, renderable milestone. */
+/**
+ * UniAgent task milestones. The main process owns the authoritative start/end
+ * notices, because ACP clients (Antigravity, Grok, Kimi, MiniMax Code) never
+ * forward the MCP reply text, so a tool call alone cannot resolve the taskId.
+ * Structured MCP tool calls stay supported for every other adapter and for
+ * sessions recorded before the notices existed.
+ */
 function isHandoffTaskCall(event: UAEvent): boolean {
-  return isHandoffEndEvent(event) || event.type === 'tool_call' &&
+  return isHandoffStartEvent(event) || isHandoffEndEvent(event) || event.type === 'tool_call' &&
     event.payload?.server === 'uniagent' &&
     handoffTaskAction(event) !== undefined
 }
@@ -3383,8 +3915,53 @@ function launchItemId(event: UAEvent): string {
   return `launch-${event.payload?.id ?? event.seq}`
 }
 
+/**
+ * Narration text used as a step title. Some providers fold the step's reasoning
+ * into the visible narration and emit that narration twice. Only that repeated
+ * pattern is normalized: the duplicate leading paragraph is dropped and the
+ * folded reasoning paragraphs (already rendered by the reasoning card) are
+ * removed. Every other message keeps its exact Markdown, including indentation
+ * and coincidental text that merely equals the reasoning.
+ */
+function stepTitleText(step: ProcessStep): string {
+  const raw = step.title?.payload?.text || ''
+  if (!raw.trim()) return ''
+  const separator = /(?:\r?\n){2,}/
+  const paragraphs = raw.split(separator)
+  // Without a repeated leading paragraph this is ordinary narration: keep it verbatim.
+  if (paragraphs.length < 2 || paragraphs[0].trim() !== paragraphs[1].trim()) return raw
+  while (paragraphs.length > 1 && paragraphs[0].trim() === paragraphs[1].trim()) paragraphs.shift()
+  const reasoning = step.events
+    .filter(event => event.type === 'reasoning')
+    .map(event => String(event.payload?.text || '').trim().split(separator))
+    .filter(value => value.length > 0 && value[0] !== '')
+  for (let stripped = true; stripped && paragraphs.length > 1;) {
+    stripped = false
+    for (const tail of reasoning) {
+      if (tail.length >= paragraphs.length) continue
+      const start = paragraphs.length - tail.length
+      if (paragraphs.slice(start).join('\n\n').trim() !== tail.join('\n\n').trim()) continue
+      paragraphs.splice(start, tail.length)
+      stripped = true
+    }
+  }
+  return paragraphs.join('\n\n').trimEnd()
+}
+
+function stepHasExecutionWork(step: ProcessStep): boolean {
+  return step.events.some(event =>
+    event.type === 'command_exec' ||
+    event.type === 'tool_call' ||
+    (event.type === 'reasoning' && !!(event.payload?.text || '').trim())) ||
+    step.items.some(item => 'kind' in item)
+}
+
 /** Project ordered calls and sub-agent phases into steps; other interactive cards stay outside. */
-function processItems(segments: Segment[], finalReplySeq: number | null): ProcessItem[] {
+function processItems(
+  segments: Segment[],
+  finalReplySeq: number | null,
+  options?: { trailingContinuation?: boolean },
+): ProcessItem[] {
   const flatEvents = segments.flatMap(segment =>
     segment.kind === 'chain' ? segment.events : 'event' in segment ? [segment.event] : [])
   const hiddenQuestionTools = coveredQuestionToolSeqs(flatEvents)
@@ -3392,6 +3969,7 @@ function processItems(segments: Segment[], finalReplySeq: number | null): Proces
     segments.flatMap(segment => (segment.kind === 'subagent' ? segment.agents : [])),
     flatEvents)
   const items: ProcessItem[] = []
+  const teamEvents: { index: number; event: UAEvent }[] = []
   let current: ProcessStep | undefined
   const waitingAttempts = new Set(segments.flatMap(segment => segment.kind === 'team_wait'
     ? (segment.event.payload.assignmentRefs || []).map((ref: { assignmentId: string; attempt: number }) => `${ref.assignmentId}:${ref.attempt}`)
@@ -3409,16 +3987,39 @@ function processItems(segments: Segment[], finalReplySeq: number | null): Proces
       ...segment.event.payload, assignmentRefs: [{ assignmentId: segment.assignmentId, attempt: segment.attempt }], summary: segment.summary,
     } } }]
   })
+  const isSubstantiveContinuation = (segment: Segment): boolean => {
+    if (segment.kind === 'hint' || segment.kind === 'notice' || segment.kind === 'router_assignment') return false
+    if (segment.kind === 'chain') {
+      const visible = segment.events.filter(event =>
+        !hiddenQuestionTools.has(event.seq) && !hiddenSubAgentTools.has(event.seq))
+      return visible.length > 0 && (
+        visible.some(event => event.type === 'system_notice' && event.payload?.kind === 'launch') ||
+        !visible.every(isPassiveChainEvent)
+      )
+    }
+    if (segment.kind === 'reply') return !!segment.event.payload?.text?.trim()
+    return true
+  }
+  const hasFollowingContinuation = (index: number): boolean =>
+    Boolean(options?.trailingContinuation) || segments.slice(index + 1).some(isSubstantiveContinuation)
   segments.forEach((segment, index) => {
     if (segment.kind === 'reply') {
-      const next = segments[index + 1]
+      const hasText = !!segment.event.payload?.text?.trim()
       // App-server only supplies phase reliably when the item completes; keep live text in-place meanwhile.
       const streamingNarration = segment.event.state === 'running' &&
-        !segment.event.payload?.phase && !!segment.event.payload?.text?.trim()
-      const narration = segment.event.seq !== finalReplySeq &&
+        !segment.event.payload?.phase && hasText
+      const commentary = segment.event.seq !== finalReplySeq &&
         segment.event.payload?.phase !== 'final_answer' &&
-        (segment.event.payload?.phase === 'commentary' || streamingNarration || next?.kind === 'chain' || next?.kind === 'subagent')
-      if (narration) {
+        (segment.event.payload?.phase === 'commentary' || streamingNarration)
+      // 本来是回合 final msg 的回复，若团队/流程尚未结束且后续仍有实质输出或等待节点，
+      // 则转为时间轴步骤节点，并合并紧邻上方的无标题执行调用与紧邻下方的执行调用/过程提示。
+      const continuedReply = !commentary && hasText && hasFollowingContinuation(index)
+      if (commentary || continuedReply) {
+        if (continuedReply && current && !current.title && stepHasExecutionWork(current)) {
+          current.title = segment.event
+          current.endTs = Math.max(current.endTs ?? 0, segment.event.ts)
+          return
+        }
         if (current) current.endTs = segment.event.ts
         current = {
           kind: 'step',
@@ -3456,6 +4057,10 @@ function processItems(segments: Segment[], finalReplySeq: number | null): Proces
       }
       current.events.push(...events)
       current.items.push(...groupLaunchItems(events))
+      const lastChainTs = events.at(-1)?.ts
+      if (lastChainTs !== undefined && current.endTs !== undefined) {
+        current.endTs = Math.max(current.endTs, lastChainTs)
+      }
       return
     }
     if (segment.kind === 'subagent') {
@@ -3470,6 +4075,7 @@ function processItems(segments: Segment[], finalReplySeq: number | null): Proces
         items.push(current)
       }
       current.items.push(segment)
+      if (current.endTs !== undefined) current.endTs = Math.max(current.endTs, segment.ts)
       return
     }
     // 压缩属于当前工作步骤；保留 current，让后续工具调用继续追加。
@@ -3480,6 +4086,12 @@ function processItems(segments: Segment[], finalReplySeq: number | null): Proces
       }
       current.events.push(segment.event)
       current.items.push(segment.event)
+      if (current.endTs !== undefined) current.endTs = Math.max(current.endTs, segment.event.ts)
+      return
+    }
+    // 团队唤醒上下文不独立占时间轴行，也不得切断当前步骤而凭空裂出新的「执行调用」。
+    if (segment.kind === 'team_event') {
+      teamEvents.push({ index: items.length, event: segment.event })
       return
     }
     // 步骤进行中收到的「提示」（会话提示、原生上下文通知）就地并入当前步骤；
@@ -3494,19 +4106,19 @@ function processItems(segments: Segment[], finalReplySeq: number | null): Proces
     current = undefined
     items.push(segment)
   })
-  const teamEvents = items.filter((item): item is Extract<Segment, { kind: 'team_event' }> => item.kind === 'team_event')
   if (teamEvents.length === 0) return items
-  const taskStart = items.find((item): item is ProcessStep => item.kind === 'step' && !item.title)
-  if (taskStart) taskStart.teamEvents = teamEvents.map(item => item.event)
-  else items.splice(items.findIndex(item => item.kind === 'team_event'), 0, {
+  const teamEventHost = items.find((item): item is ProcessStep => item.kind === 'step' && !item.title)
+    ?? items.find((item): item is ProcessStep => item.kind === 'step')
+  if (teamEventHost) teamEventHost.teamEvents = teamEvents.map(item => item.event)
+  else items.splice(teamEvents[0].index, 0, {
     kind: 'step',
-    id: `step-${teamEvents[0].id}`,
+    id: `step-team-event-${teamEvents[0].event.payload?.id ?? teamEvents[0].event.seq}`,
     events: [],
     items: [],
     teamEvents: teamEvents.map(item => item.event),
     startTs: teamEvents[0].event.ts,
   })
-  return items.filter(item => item.kind !== 'team_event')
+  return items
 }
 
 type CompactCall = { kind: 'call'; id: string; events: UAEvent[] }
@@ -3835,13 +4447,14 @@ function ProcessStepRow({ step, active, endTs, latestOutputKey, fallbackTitle, o
   const duration = step.title && (active ? nowTick : endTs) !== undefined && step.startTs > 0
     ? fmtDuration(Math.max(0, (active ? nowTick : endTs!) - step.startTs)) : ''
   const latest = active && !open ? latestReasoning(step.events) : undefined
-  const title = step.title?.payload?.text || fallbackTitle || '执行调用'
+  const narration = stepTitleText(step)
+  const title = narration || fallbackTitle || '执行调用'
   return (
     <div className={`process-step${active ? ' active' : ''}${open ? ' open' : ''}`} data-step-id={step.id}>
-      <span className="process-step-node" aria-hidden>{active ? <span className="process-step-live-dot" /> : <span className="process-step-done-dot" />}</span>
+      <span className="process-step-node" aria-hidden>{active ? <span className="process-step-live-dot" /> : <span className="process-step-done-dot"><UiIcon name="check" size={10} /></span>}</span>
       <div className="process-step-content">
         <div className="process-step-head">
-          {open && step.title?.payload?.text
+          {open && narration
             ? (
               // 展开后点击旁白标题同样收起；拖选文字不收起。Markdown 内的链接与
               // 文件路径点击已 stopPropagation，不会冒泡到这里。
@@ -3852,7 +4465,7 @@ function ProcessStepRow({ step, active, endTs, latestOutputKey, fallbackTitle, o
                   setManualOpen(false)
                 }}
               >
-                <Markdown text={title} onOpenFile={onOpenFile} />
+                <Markdown text={narration} onOpenFile={onOpenFile} />
               </div>
             )
             : <button className="process-step-title" type="button" aria-expanded={open} onClick={() => setManualOpen(!open)}>{title}</button>}
@@ -4069,6 +4682,29 @@ function UserAppendStep({ ev }: { ev: UAEvent }): JSX.Element {
   )
 }
 
+function ReplySupplements({
+  supplements,
+  onOpenFile,
+}: {
+  supplements: Extract<Segment, { kind: 'reply' }>[]
+  onOpenFile?: (path: string, line?: number) => void
+}): JSX.Element | null {
+  if (supplements.length === 0) return null
+  return (
+    <details className="reply-supplements">
+      <summary>
+        <Chevron size={13} />
+        <span>补充信息 · {supplements.length} 条</span>
+      </summary>
+      <div className="reply-supplements-body">
+        {supplements.map((segment) => (
+          <ReplyBlock key={segment.id} ev={segment.event} dim onOpenFile={onOpenFile} />
+        ))}
+      </div>
+    </details>
+  )
+}
+
 /** Still running (or finished with no reply): show segments in real order. */
 function LiveTurn({
   turn,
@@ -4076,6 +4712,8 @@ function LiveTurn({
   liveStatus,
   waitingForMembers = false,
   latestReplySeq,
+  finalReplyIndices,
+  hiddenReplyIndices,
   onRespond,
   onOpenSubAgent,
   waitingForHandoff,
@@ -4087,6 +4725,9 @@ function LiveTurn({
   liveStatus?: ReactNode
   waitingForMembers?: boolean
   latestReplySeq?: number
+  /** 末尾连续正文组（与 DoneTurn 共用），运行态同样保持多段正文。 */
+  finalReplyIndices?: number[]
+  hiddenReplyIndices?: number[]
   onRespond?: (requestId: string, answer: unknown) => void | Promise<void>
   onOpenSubAgent?: (agentThreadId: string) => void
   waitingForHandoff?: WaitingForHandoff
@@ -4094,21 +4735,84 @@ function LiveTurn({
   onOpenFile?: (path: string, line?: number) => void
 }): JSX.Element {
   const routerContext = useContext(RouterAssignmentContext)
-  const items = processItems(turn.segments, turn.finalReplySeq)
-  const steps = items.filter((item): item is ProcessStep => item.kind === 'step')
-  const latestWork = items.findLast(item => !['hint', 'notice', 'event'].includes(item.kind))
-  const lastStep = latestWork?.kind === 'step' ? latestWork : undefined
-  const latestOutputKey = latestProcessReasoningKey(items)
   const fallbackWait = waitingForMembers && !turn.segments.some(s => s.kind === 'team_wait')
+  // 只有一个仍在流式输出且没有阶段标记的回复时不算「稳定的末尾组」：
+  // 继续走 processItems 的 streamingNarration，保留首字即进入活动步骤的既有行为。
+  const candidateFinalIndices = finalReplyIndices ?? []
+  const liveFinalIndices = !routerContext && !fallbackWait && candidateFinalIndices.length > 0 &&
+    candidateFinalIndices.some(index => {
+      const segment = turn.segments[index]
+      return segment?.kind === 'reply' && (segment.event.state !== 'running' ||
+        segment.event.payload?.phase === 'final_answer' || segment.event.seq === turn.finalReplySeq)
+    })
+    ? candidateFinalIndices
+    : []
+  const hasLiveFinal = liveFinalIndices.length > 0
+  const firstLiveFinalIdx = liveFinalIndices[0] ?? -1
+  const lastLiveFinalIdx = liveFinalIndices.at(-1) ?? -1
+  const liveFinalIndexSet = new Set(liveFinalIndices)
+  const liveHiddenIndexSet = new Set(hasLiveFinal ? hiddenReplyIndices ?? [] : [])
+  const liveSupplementSet = new Set<number>()
+  const liveSupplements = hasLiveFinal
+    ? turn.segments.filter((segment, index): segment is Extract<Segment, { kind: 'reply' }> => {
+      const keep = segment.kind === 'reply' && Boolean(segment.event.payload?.text?.trim()) && (turn.finalReplySeq !== null
+        ? index > lastLiveFinalIdx
+        : turn.completionSegmentCount !== null && index >= turn.completionSegmentCount)
+      if (keep) liveSupplementSet.add(index)
+      return keep
+    })
+    : []
+  const postFinalQueueIdx = hasLiveFinal
+    ? turn.segments.findIndex((segment, index) => index > lastLiveFinalIdx && segment.kind === 'queue_wait')
+    : -1
+  const isPostFinalTimeline = (segment: Segment, index: number): boolean => {
+    if (!hasLiveFinal || index <= lastLiveFinalIdx) return false
+    if (liveSupplementSet.has(index) || liveHiddenIndexSet.has(index)) return false
+    if (segment.kind === 'reply' && !String(segment.event.payload?.text || '').trim()) return false
+    if (postFinalQueueIdx >= 0 && index >= postFinalQueueIdx) return true
+    return segment.kind === 'approval' || segment.kind === 'user_append'
+  }
+  const processSegments = hasLiveFinal
+    ? turn.segments.filter((segment, index) => {
+      if (segment.kind === 'image' || segment.kind === 'router_assignment') return false
+      if (liveFinalIndexSet.has(index) || liveHiddenIndexSet.has(index) || isPostFinalTimeline(segment, index)) return false
+      if (index < firstLiveFinalIdx) return true
+      return POST_FINAL_PROCESS_KINDS.has(segment.kind)
+    })
+    : turn.segments
+  const postFinalSegments = hasLiveFinal
+    ? turn.segments.filter((segment, index) => isPostFinalTimeline(segment, index))
+    : []
+  const preItems = processItems(processSegments, turn.finalReplySeq, { trailingContinuation: fallbackWait || hasLiveFinal })
+  const postItems = hasLiveFinal && postFinalSegments.length > 0
+    ? processItems(postFinalSegments, turn.finalReplySeq, { trailingContinuation: true })
+    : []
+  const allItems = postItems.length > 0 ? [...preItems, ...postItems] : preItems
+  const liveImages = hasLiveFinal
+    ? turn.segments.filter((segment, index): segment is Extract<Segment, { kind: 'image' }> =>
+      !isPostFinalTimeline(segment, index) && segment.kind === 'image')
+    : []
+  const liveRouterAssignments = hasLiveFinal
+    ? turn.segments.filter((segment, index) => !isPostFinalTimeline(segment, index) && segment.kind === 'router_assignment')
+    : []
+  const liveFinalSegments = liveFinalIndices
+    .map(index => turn.segments[index])
+    .filter((segment): segment is Extract<Segment, { kind: 'reply' }> => segment?.kind === 'reply')
+  const steps = allItems.filter((item): item is ProcessStep => item.kind === 'step')
+  const latestWork = allItems.findLast(item => !['hint', 'notice', 'event'].includes(item.kind))
+  const lastStep = !fallbackWait && latestWork?.kind === 'step' ? latestWork : undefined
+  const latestOutputKey = latestProcessReasoningKey(allItems)
   // 本轮第一个没有模型旁白标题的步骤叫「任务开始」，其余仍是「执行调用」。
   const firstUntitledStep = steps.find((step) => !step.title)
   // 模型切换回合（无用户消息、含切换卡片）只保留切换卡片：切换附带的启动信息、
   // 压缩进度、失败异常等一切都由卡片承载（步骤行与卡片内错误框），时间轴不再
   // 渲染该回合的其它任何行。
-  const switchOnly = !turn.user && items.some((item) => item.kind === 'model_switch')
-  const visibleItems = routerContext
-    ? items.filter(item => ['router_assignment', 'approval', 'user_append'].includes(item.kind))
-    : switchOnly ? items.filter((item) => item.kind === 'model_switch') : items
+  const switchOnly = !turn.user && allItems.some((item) => item.kind === 'model_switch')
+  const filterVisibleItems = (list: ProcessItem[]): ProcessItem[] => routerContext
+    ? list.filter(item => ['router_assignment', 'approval', 'user_append'].includes(item.kind))
+    : switchOnly ? list.filter((item) => item.kind === 'model_switch') : list
+  const preVisibleItems = filterVisibleItems(preItems)
+  const postVisibleItems = filterVisibleItems(postItems)
   const renderRow = (row: ProcessRow): JSX.Element | null => {
     const seg = row.item
     if (seg.kind === 'router_assignment') return <RouterAssignmentEvent event={seg.event} />
@@ -4162,21 +4866,41 @@ function LiveTurn({
       return <ApprovalCard ev={seg.event} onRespond={onRespond} />
     return null
   }
+  const renderStages = (stages: ProcessStage[]) => stages.map((stage) =>
+    stage.kind === 'anchor' ? (
+      <Fragment key={stage.row.key}>{renderRow(stage.row)}</Fragment>
+    ) : stage.kind === 'folded' ? (
+      <ProcessStageFold key={stage.id} rows={stage.rows} renderRow={renderRow} />
+    ) : (
+      <Fragment key={stage.id}>
+        {stage.folded.length > 0 && <ProcessStageFold rows={stage.folded} renderRow={renderRow} />}
+        {stage.visible.map((row) => <Fragment key={row.key}>{renderRow(row)}</Fragment>)}
+      </Fragment>
+    ),
+  )
   return (
     <>
-      {!routerContext && !switchOnly && <ProcessTimelineHead items={items} fallbackWait={fallbackWait} />}
-      {partitionProcessStages(visibleItems).map((stage) =>
-        stage.kind === 'anchor' ? (
-          <Fragment key={stage.row.key}>{renderRow(stage.row)}</Fragment>
-        ) : stage.kind === 'folded' ? (
-          <ProcessStageFold key={stage.id} rows={stage.rows} renderRow={renderRow} />
-        ) : (
-          <Fragment key={stage.id}>
-            {stage.folded.length > 0 && <ProcessStageFold rows={stage.folded} renderRow={renderRow} />}
-            {stage.visible.map((row) => <Fragment key={row.key}>{renderRow(row)}</Fragment>)}
-          </Fragment>
-        ),
-      )}
+      {!routerContext && !switchOnly && <ProcessTimelineHead items={allItems} fallbackWait={fallbackWait} />}
+      {renderStages(partitionProcessStages(preVisibleItems))}
+      {liveImages.map((segment) => <GeneratedImageCard key={segment.id} ev={segment.event} />)}
+      {liveRouterAssignments.map((segment) => segment.kind === 'router_assignment'
+        ? <RouterAssignmentEvent key={segment.id} event={segment.event} /> : null)}
+      {liveFinalSegments.map((segment, index) => (
+        <ReplyBlock
+          key={segment.id}
+          ev={segment.event}
+          hideAvatar={index > 0}
+          streaming={replyHasLiveCursor(
+            segment.event.state,
+            turn.done,
+            active,
+            segment.event.seq === latestReplySeq,
+          )}
+          onOpenFile={onOpenFile}
+        />
+      ))}
+      {renderStages(partitionProcessStages(postVisibleItems))}
+      <ReplySupplements supplements={liveSupplements} onOpenFile={onOpenFile} />
       {fallbackWait && <TeamWaitingMembersStep />}
       {liveStatus}
     </>
@@ -4186,7 +4910,11 @@ function LiveTurn({
 /** Completed turn: fold its execution history into one "已处理" block. */
 function DoneTurn({
   turn,
-  lastReplyIdx,
+  finalReplyIndices,
+  hiddenReplyIndices = [],
+  combinedFinalText,
+  readerFinalEvent,
+  interruption,
   onRespond,
   onOpenSubAgent,
   waitingForHandoff,
@@ -4197,7 +4925,13 @@ function DoneTurn({
   showFinalActions,
 }: {
   turn: Turn
-  lastReplyIdx: number
+  /** 空数组表示本轮没有最终回复（中断回合）：所有过程内容都折进「已处理」。 */
+  finalReplyIndices: number[]
+  /** 被更完整后文覆盖的重复帧：既不展示正文，也不进入「已处理」。 */
+  hiddenReplyIndices?: number[]
+  combinedFinalText?: string
+  readerFinalEvent?: UAEvent
+  interruption?: ResolvedTurnInterruption | null
   onRespond?: (requestId: string, answer: unknown) => void | Promise<void>
   onOpenSubAgent?: (agentThreadId: string) => void
   waitingForHandoff?: WaitingForHandoff
@@ -4207,23 +4941,36 @@ function DoneTurn({
   onOpenFile?: (path: string, line?: number) => void
   showFinalActions: boolean
 }): JSX.Element {
+  const firstFinalIdx = finalReplyIndices[0] ?? -1
+  const lastFinalIdx = finalReplyIndices.at(-1) ?? -1
+  const finalIndexSet = new Set(finalReplyIndices)
+  const hiddenIndexSet = new Set(hiddenReplyIndices)
   // Runtime events and notices keep their chronological position in the history.
   // Generated images retain their standalone preview beside the final reply.
   const processed = turn.segments.filter((segment, index) => {
     if (segment.kind === 'image' || segment.kind === 'router_assignment') return false
-    if (index < lastReplyIdx) return true
-    return index > lastReplyIdx &&
-      ['handoff', 'team_wait', 'team_dispatch', 'team_delivery', 'team_event', 'queue_wait', 'runtime', 'notice', 'hint', 'model_switch', 'subagent'].includes(segment.kind)
+    // 被正文中断说明接管的终态/授权错误不再折进「已处理」，避免重复展示。
+    if (segment.kind === 'runtime' && isPromotedInterruptionError(segment.event, interruption)) return false
+    if (firstFinalIdx < 0) {
+      if (segment.kind === 'notice' && segment.event.payload?.kind === 'interrupted') return false
+      // 未决审批 / 计划卡留在折叠外，保持可交互。
+      return segment.kind !== 'approval'
+    }
+    if (finalIndexSet.has(index) || hiddenIndexSet.has(index)) return false
+    if (index < firstFinalIdx) return true
+    return POST_FINAL_PROCESS_KINDS.has(segment.kind)
   })
   const images = turn.segments.filter((segment): segment is Extract<Segment, { kind: 'image' }> =>
     segment.kind === 'image'
   )
-  const finalSeg = turn.segments[lastReplyIdx]
-  const supplements = turn.segments
-    .filter((segment): segment is Extract<Segment, { kind: 'reply' }> =>
-      segment.kind === 'reply' && (turn.finalReplySeq !== null
-        ? segment.event.seq > turn.finalReplySeq
-        : turn.completionSeq !== null && segment.event.seq > turn.completionSeq))
+  const finalSegments = finalReplyIndices
+    .map(index => turn.segments[index])
+    .filter((segment): segment is Extract<Segment, { kind: 'reply' }> => segment?.kind === 'reply')
+  const supplements = lastFinalIdx >= 0 ? turn.segments
+    .filter((segment, index): segment is Extract<Segment, { kind: 'reply' }> =>
+      segment.kind === 'reply' && Boolean(segment.event.payload?.text?.trim()) && (turn.finalReplySeq !== null
+        ? index > lastFinalIdx
+        : turn.completionSegmentCount !== null && index >= turn.completionSegmentCount)) : []
   return (
     <>
       {processed.length > 0 && (
@@ -4232,6 +4979,7 @@ function DoneTurn({
           finalReplySeq={turn.finalReplySeq}
           endTs={turn.endTs}
           durationMs={turn.endTs - turn.startTs}
+          interrupted={!!interruption}
           onRespond={onRespond}
           onOpenSubAgent={onOpenSubAgent}
           waitingForHandoff={waitingForHandoff}
@@ -4244,24 +4992,62 @@ function DoneTurn({
       {images.map((segment) => <GeneratedImageCard key={segment.id} ev={segment.event} />)}
       {turn.segments.map(segment => segment.kind === 'router_assignment'
         ? <RouterAssignmentEvent key={segment.id} event={segment.event} /> : null)}
-      {finalSeg.kind === 'reply' && <ReplyBlock ev={finalSeg.event} readable={finalSeg.event.payload.phase !== 'commentary'} onOpenFile={onOpenFile} showActions={showFinalActions} />}
-      {turn.segments.slice(lastReplyIdx + 1).map(segment => segment.kind === 'approval'
+      {finalSegments.map((segment, index) => (
+        <ReplyBlock
+          key={segment.id}
+          ev={segment.event}
+          readable={segment.event.payload.phase !== 'commentary'}
+          hideAvatar={index > 0}
+          showActions={showFinalActions && index === finalSegments.length - 1}
+          {...(index === finalSegments.length - 1 && combinedFinalText !== undefined
+            ? { actionText: combinedFinalText, readerEvent: readerFinalEvent }
+            : {})}
+          onOpenFile={onOpenFile}
+        />
+      ))}
+      {interruption && <TurnInterruptionBody interruption={interruption} onOpenFile={onOpenFile} />}
+      {turn.segments.slice(lastFinalIdx + 1).map(segment => segment.kind === 'approval'
         ? <ApprovalCard key={segment.id} ev={segment.event} onRespond={onRespond} />
         : null)}
-      {supplements.length > 0 && (
-        <details className="reply-supplements">
-          <summary>
-            <Chevron size={13} />
-            <span>补充信息 · {supplements.length} 条</span>
-          </summary>
-          <div className="reply-supplements-body">
-            {supplements.map((segment) => (
-              <ReplyBlock key={segment.id} ev={segment.event} dim onOpenFile={onOpenFile} />
-            ))}
-          </div>
+      <ReplySupplements supplements={supplements} onOpenFile={onOpenFile} />
+    </>
+  )
+}
+
+/**
+ * 中断回合的正文说明：折叠条下方直接展示「已中断 · 类别」与原因，
+ * 特殊错误（登录失效 / 上下文上限）保留原有富交互内容。
+ */
+function TurnInterruptionBody({
+  interruption,
+  onOpenFile,
+}: {
+  interruption: ResolvedTurnInterruption
+  onOpenFile?: (path: string, line?: number) => void
+}): JSX.Element {
+  const { kind, label, reason, detail, partial, errorEvent } = interruption
+  const richError = errorEvent && (errorEvent.payload?.authLogin || providerContextLimit(errorEvent.payload?.message))
+    ? errorEvent : undefined
+  const showPartialHint = partial && !reason.includes('可能不完整')
+  return (
+    <div className={`turn-interrupted-body kind-${kind}${partial ? ' is-partial' : ''}`}>
+      <div className="turn-interrupted-head">
+        <UiIcon name="warn" size={13} />
+        <span className="turn-interrupted-label">已中断 · {label}</span>
+      </div>
+      {richError ? (
+        <EventCard ev={richError} onOpenFile={onOpenFile} />
+      ) : (
+        <div className="turn-interrupted-text">{reason}</div>
+      )}
+      {!richError && detail && (
+        <details className="turn-interrupted-detail">
+          <summary><Chevron size={10} />错误详情</summary>
+          <pre>{detail}</pre>
         </details>
       )}
-    </>
+      {showPartialHint && <div className="turn-interrupted-hint">以上回复可能不完整。</div>}
+    </div>
   )
 }
 
@@ -4293,6 +5079,7 @@ function TurnChangeCard({
   return (
     <div className="turn-change-card">
       <div className="tcc-head">
+        <UiIcon name="file-diff" size={13} className="tcc-icon" />
         <span className="tcc-title">
           {verb} {files.length} 个文件
         </span>
@@ -4300,7 +5087,7 @@ function TurnChangeCard({
           <span className="p">+{total.added}</span> <span className="m">−{total.removed}</span>
         </span>
         {onOpenReview && (
-          <button className="tcc-review" onClick={() => onOpenReview(undefined)}>
+          <button type="button" className="tcc-review" onClick={() => onOpenReview(undefined)}>
             审核 →
           </button>
         )}
@@ -4308,17 +5095,27 @@ function TurnChangeCard({
       <div className="tcc-files">
         {shown.map((f) => {
           const badge = f.kind === 'add' ? 'A' : f.kind === 'delete' ? 'D' : f.kind === 'rename' ? 'R' : 'M'
+          const slash = f.path.lastIndexOf('/')
+          const dir = slash >= 0 ? f.path.slice(0, slash + 1) : ''
+          const name = slash >= 0 ? f.path.slice(slash + 1) : f.path
           return (
             <div
               key={f.path}
               className="tcc-file"
               data-file={f.path}
               role={onOpenReview ? 'button' : undefined}
+              tabIndex={onOpenReview ? 0 : undefined}
               onClick={onOpenReview ? () => onOpenReview(f.path) : undefined}
+              onKeyDown={onOpenReview ? (event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault()
+                  onOpenReview(f.path)
+                }
+              } : undefined}
               title={f.path}
             >
               <span className={`tcc-badge ${f.kind === 'rename' ? 'modify' : f.kind}`}>{badge}</span>
-              <span className="tcc-path">{f.path}</span>
+              <span className="tcc-path">{dir && <span className="tcc-dir">{dir}</span>}{name}</span>
               <span className="tcc-fstat">
                 {f.added > 0 && <span className="p">+{f.added}</span>}
                 {f.removed > 0 && <span className="m">−{f.removed}</span>}
@@ -4329,6 +5126,7 @@ function TurnChangeCard({
       </div>
       {rest > 0 && (
         <button
+          type="button"
           className="tcc-more"
           aria-expanded={expanded}
           onClick={() => setExpanded(!expanded)}
@@ -4340,7 +5138,7 @@ function TurnChangeCard({
   )
 }
 
-export function UserBubble({ ev, onRewind, onOpenFile }: { ev: UAEvent; onRewind?: () => void; onOpenFile?: (path: string, line?: number) => void }): JSX.Element {
+export function UserBubble({ ev, showTurnDivider = false, onRewind, onOpenFile }: { ev: UAEvent; showTurnDivider?: boolean; onRewind?: () => void; onOpenFile?: (path: string, line?: number) => void }): JSX.Element {
   const avatar = useContext(MessageAvatarContext)
   const readOnly = useContext(ReadOnlyConversationContext)
   const bubbleRef = useRef<HTMLDivElement>(null)
@@ -4361,7 +5159,7 @@ export function UserBubble({ ev, onRewind, onOpenFile }: { ev: UAEvent; onRewind
       ? ev.payload.displayText
       : ev.payload.text
   const assignmentCard = teamAssignmentContext
-    ? teamAssignmentCardForText(bubbleText, teamAssignmentContext)
+    ? teamAssignmentCardForText(ev.payload.text, teamAssignmentContext)
     : null
   if (assignmentCard) return assignmentCard
   const remote = ev.payload.source !== 'app' && typeof bubbleText === 'string'
@@ -4380,8 +5178,17 @@ export function UserBubble({ ev, onRewind, onOpenFile }: { ev: UAEvent; onRewind
       comment.comment,
     ].filter(Boolean).join('\n')),
   ].filter(Boolean).join('\n\n')
+  const turnTime = showTurnDivider && Number.isFinite(ev.ts) && ev.ts > 1_000_000_000_000
+    ? formatMessageTime(ev.ts)
+    : undefined
   return (
-    <div className={`card user-msg${remote ? ' has-feishu-context' : ''}`} data-source-seq={ev.seq} data-client-turn-key={ev.payload.clientTurnKey || ev.payload.routedInputId}>
+    <div
+      className={`card user-msg${remote ? ' has-feishu-context' : ''}`}
+      data-source-seq={ev.seq}
+      data-client-turn-key={ev.payload.clientTurnKey || ev.payload.routedInputId}
+      data-turn-divider={showTurnDivider ? 'true' : undefined}
+      data-turn-time={turnTime}
+    >
       {avatar && <span className="message-role-icon" role="img" aria-label="用户"><UiIcon name="user-circle" size={17} /></span>}
       <div className="bubble" ref={bubbleRef}>
         {generationLabel && <div className="composer-capability-chips bubble-capability-chips" aria-label="生成调用类型"><span className="capability-chip">{generationLabel}</span></div>}
@@ -4645,6 +5452,9 @@ export function ReplyBlock({
   streaming = false,
   readable = false,
   showActions = false,
+  actionText,
+  readerEvent,
+  hideAvatar = false,
   onOpenFile,
 }: {
   ev: UAEvent
@@ -4652,6 +5462,12 @@ export function ReplyBlock({
   streaming?: boolean
   readable?: boolean
   showActions?: boolean
+  /** 复制/操作栏使用的合并正文（多条末尾回复时传入）。 */
+  actionText?: string
+  /** 沉浸阅读打开的事件；默认就是本条回复。 */
+  readerEvent?: UAEvent
+  /** 连续多段正文只有第一段渲染角色头像。 */
+  hideAvatar?: boolean
   onOpenFile?: (path: string, line?: number) => void
 }): JSX.Element {
   // 选中即评论 — pull this reply's own annotation ranges from context (main chat
@@ -4667,10 +5483,10 @@ export function ReplyBlock({
       data-message-id={ev.payload.id}
       data-turn-id={ev.payload.turnId}
     >
-      {avatar && <span className="message-role-icon" role="img" aria-label="AI"><AgentIcon agentId={avatar.agentId} adapter={avatar.adapter} size={17} /></span>}
+      {avatar && !hideAvatar && <span className="message-role-icon" role="img" aria-label="AI"><AgentIcon agentId={avatar.agentId} adapter={avatar.adapter} size={17} /></span>}
       <Markdown text={ev.payload.text || ''} onOpenFile={onOpenFile} annotations={annotations} onEditAnnotation={onEditAnnotation} />
       {streaming && <span className="stream-cursor" aria-hidden />}
-      {showActions && <MessageActions event={ev} kind="agent" text={String(ev.payload.text || '')} readable={readable} />}
+      {showActions && <MessageActions event={ev} kind="agent" text={actionText ?? String(ev.payload.text || '')} readable={readable} readerEvent={readerEvent} />}
     </div>
   )
 }
@@ -4763,6 +5579,7 @@ function ProcessedFold({
   finalReplySeq,
   endTs,
   durationMs,
+  interrupted = false,
   onRespond,
   onOpenSubAgent,
   waitingForHandoff,
@@ -4775,6 +5592,7 @@ function ProcessedFold({
   finalReplySeq: number | null
   endTs: number
   durationMs: number
+  interrupted?: boolean
   onRespond?: (requestId: string, answer: unknown) => void | Promise<void>
   onOpenSubAgent?: (agentThreadId: string) => void
   waitingForHandoff?: WaitingForHandoff
@@ -4783,16 +5601,20 @@ function ProcessedFold({
   onToggle?: (opening: boolean) => void
   onOpenFile?: (path: string, line?: number) => void
 }): JSX.Element | null {
-  const hasError = segments.some(segment => segment.kind === 'runtime' && (segment.event.type === 'error' || segment.event.state === 'failed'))
-  const [open, setOpen] = useState(hasError)
-  useEffect(() => { if (hasError) setOpen(true) }, [hasError])
+  // 中断原因已经在正文直接可见，折叠条保持默认收起（报错不再强制展开过程）。
+  const [open, setOpen] = useState(false)
   const { locateSeq } = useContext(RequestPresentationContext)
   useEffect(() => {
     if (locateSeq !== null && segments.some(segment => segment.kind === 'approval' && segment.event.seq === locateSeq)) setOpen(true)
   }, [locateSeq, segments])
-  const items = processItems(segments, finalReplySeq)
+  const items = processItems(segments, finalReplySeq, { trailingContinuation: true })
   if (items.length === 0) return null
   const steps = items.filter((item): item is ProcessStep => item.kind === 'step')
+  const stepCount = steps.length +
+    items.filter(item => ['team_dispatch', 'team_wait', 'queue_wait', 'runtime', 'user_append'].includes(item.kind)).length
+  const callCount = steps.reduce((count, step) =>
+    count + step.events.filter((event) => event.type === 'command_exec' || event.type === 'tool_call').length, 0)
+  const summaryMeta = [stepCount > 0 && `${stepCount} 步`, callCount > 0 && `${callCount} 次调用`].filter(Boolean).join(' · ')
   const latestOutputKey = latestProcessReasoningKey(items)
   const userAppendCount = items.filter((item) => item.kind === 'user_append').length
   const firstUntitledStep = steps.find((step) => !step.title)
@@ -4845,26 +5667,34 @@ function ProcessedFold({
   }
   return (
     <div className={`processed-fold ${open ? 'open' : 'closed'}`}>
-      <div
+      <button
+        type="button"
         className="processed-head"
+        aria-expanded={open}
         onClick={() => {
           onToggle?.(!open)
           setOpen(!open)
         }}
       >
-        <span className="processed-caret">
-          <Chevron open={open} size={15} />
+        <span className={`processed-ok-dot${interrupted ? ' is-interrupted' : ''}`} aria-hidden>
+          <UiIcon name={interrupted ? 'warn' : 'check'} size={10} />
         </span>
         <span className="processed-label">
           已处理 {fmtDuration(durationMs)}
         </span>
+        {summaryMeta && (
+          <span className="processed-meta">· {summaryMeta}</span>
+        )}
         {userAppendCount > 0 && (
           <span className="processed-user-appends">
             <UiIcon name="agent" size={11} />
             含 {userAppendCount} 条用户追加消息
           </span>
         )}
-      </div>
+        <span className="processed-caret">
+          <Chevron open={open} size={13} />
+        </span>
+      </button>
       <AnimatedCollapse open={open} className="processed-disclosure">
         <div className="processed-body">
           <ProcessTimelineHead items={items} />
@@ -5750,7 +6580,7 @@ export function ApprovalCard({
 }
 
 function interactionTitle(event: UAEvent): string {
-  if (event.payload.teamQuestion) return 'UniAgent 提问'
+  if (event.payload.teamQuestion) return event.payload.delivery === 'async' ? '团队异步提问' : 'UniAgent 提问'
   if (event.payload.delivery === 'async') return '异步提问'
   return kindTitle(isMcpToolApproval(event.payload.params) ? 'mcpTool' : event.payload.kind)
 }
@@ -5841,7 +6671,7 @@ export function RequestDetailCard({
   const mcpTool = kind === 'mcpTool' || (kind === 'elicitation' && isMcpToolApproval(params))
   const effectiveKind = mcpTool ? 'mcpTool' : kind
   const question = isQuestionKind(effectiveKind)
-  const title = ev.payload.teamQuestion ? 'UniAgent 提问' : kindTitle(effectiveKind)
+  const title = ev.payload.teamQuestion ? (ev.payload.delivery === 'async' ? '团队异步提问' : 'UniAgent 提问') : kindTitle(effectiveKind)
   const icon = <UiIcon name={question ? 'question' : 'shield'} size={14} />
   const submittedAnswer = ev.payload.submittedAnswer
   const cancelled = ev.state === 'cancelled' || isCancelledApprovalAnswer(submittedAnswer)
@@ -5906,7 +6736,6 @@ export function RequestDetailCard({
     const decisionText = offered?.name || offered?.label || interactionOutcome({ ...ev, payload: { ...ev.payload, submittedAnswer: displayedAnswer } })
     return <div className={'card approval readonly-approval ' + (resolved ? 'resolved' : 'pending')}>
       <div className="card-head">{icon}{title} · {ev.payload.interactionExpired ? '已失效' : question ? resolved ? cancelled ? '已取消' : isSkippedQuestionAnswer(displayedAnswer) ? '已跳过' : '已回答' : '等待处理' : decisionText}</div>
-      <TeamDecisionMaterials interactionId={ev.payload.teamInteractionId} />
       {question ? <QuestionForm kind={kind} method={method} params={params} answer={displayedAnswer} onOpenFile={onOpenFile} readOnly /> : kind === 'planMode' && params?.plan ? <Markdown text={params.plan} /> : <ApprovalDetail kind={effectiveKind} params={params} />}
       {!resolved && <p className="team-muted">请返回主会话查看请求处理状态</p>}
     </div>
@@ -5938,8 +6767,7 @@ export function RequestDetailCard({
           {icon} {title} · 已{displayedDone || '处理'}
           {expandable && <Chevron open={resolvedOpen} size={13} />}
         </div>
-        <TeamDecisionMaterials interactionId={ev.payload.teamInteractionId} />
-        {expandable && resolvedOpen && (
+          {expandable && resolvedOpen && (
           <QuestionForm
             kind={kind}
             method={method}
@@ -5962,7 +6790,6 @@ export function RequestDetailCard({
         <span className="approval-wait-chip">{question ? '待你回答' : '待你授权'}</span>
       </div>
       {ev.payload.teamSource && <p className="team-muted">来自 {ev.payload.teamSource}</p>}
-      <TeamDecisionMaterials interactionId={ev.payload.teamInteractionId} />
       {responseError && <div className="team-error" role="alert">{responseError}</div>}
       {question && kind === 'elicitation' && params?.message && <div className="question-prompt"><Markdown text={params.message} onOpenFile={onOpenFile} /></div>}
       <fieldset disabled={responding || !onRespond} style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}>
@@ -5974,16 +6801,18 @@ export function RequestDetailCard({
           params={params}
           onOpenFile={onOpenFile}
           hint={<>
-            {ev.payload.delivery === 'async' && <p className="interaction-hint">Agent 可继续执行，回答将发回当前会话。</p>}
-            {ev.payload.teamQuestion && <p className="interaction-hint">Agent 正在等待你的回答。</p>}
+            {ev.payload.teamQuestion
+              ? <p className="interaction-hint">{ev.payload.delivery === 'async' ? 'Leader 已提问并可结束本轮；回答后会继续同一会话。' : 'Agent 正在等待你的回答。'}</p>
+              : ev.payload.delivery === 'async' && <p className="interaction-hint">Agent 可继续执行，回答将发回当前会话。</p>}
           </>}
           onSubmit={(payload) => respond(payload, '回答')}
           onSkip={ev.payload.delivery === 'async' && requestId?.startsWith(ASYNC_QUESTION_PREFIX)
             ? () => respond({ action: 'skip' }, '跳过') : undefined}
           onCancel={
-            method === '_x.ai/ask_user_question' ? () => respond({ outcome: 'cancelled' }, '取消') : kind === 'elicitation' || method === 'zcode/userInput'
-              ? () => respond({ action: 'cancel' }, '取消')
-              : undefined
+            method === '_x.ai/ask_user_question' ? () => respond({ outcome: 'cancelled' }, '取消')
+              : kind === 'elicitation' || method === 'zcode/userInput' || method?.startsWith('stepcode/')
+                ? () => respond({ action: 'cancel' }, '取消')
+                : undefined
           }
         />
       ) : mcpTool ? (
@@ -6235,6 +7064,10 @@ export function QuestionForm({
   }
 
   const fieldSatisfied = (f: NormalizedField): boolean => {
+    if (answerKind === 'elicitation') {
+      try { validateQuestionAnswer(answerKind,[f],encodeAnswer(answerKind,[f],collected)); return true }
+      catch { return false }
+    }
     const state = get(f.id)
     if (f.type === 'text') return !f.required || state.text.trim().length > 0
     const chosen = state.choice

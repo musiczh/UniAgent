@@ -22,7 +22,7 @@ export function apply(ctx, config = {}) {
   const toolPolicy = role?.toolPolicy
   const skillAllow = role?.skills === undefined ? undefined : new Set(role.skills)
   const toolNames = new Set(toolPolicy?.tools)
-  const permissionMode = role?.permissionMode || config.permissionMode || 'ask'
+  const permissionMode = role?.permissionMode || config.permissionMode || 'full-access'
   const readonly = permissionMode === 'read-only' || permissionMode === 'plan'
   const initialized = new WeakSet()
   const deniedByRole = (name) => toolPolicy && (toolPolicy.mode === 'allow-only' ? !toolNames.has(name) : toolNames.has(name))

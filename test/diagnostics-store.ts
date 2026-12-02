@@ -379,6 +379,40 @@ try {
     ['old-broken-spawn'],
     'persisted empty wait noise must be hidden without masking malformed collaboration actions'
   )
+
+  const debouncedFile = join(root, 'debounced.jsonl')
+  const debounced = new (DiagnosticsStore as any)(debouncedFile, { persistDelayMs: 40, duplicateEmitCooldownMs: 60_000 })
+  let debouncedEmits = 0
+  debounced.on('diagnostic', () => { debouncedEmits += 1 })
+  const burstInput = {
+    category: 'session_import' as const,
+    level: 'warn' as const,
+    source: 'session-import',
+    agentId: 'claude',
+    code: 'unknown_claude_record',
+    field: 'burst',
+    message: 'burst warning'
+  }
+  debounced.record(burstInput)
+  for (let i = 0; i < 200; i++) debounced.record(burstInput)
+  assert.equal(debounced.list()[0].count, 201)
+  assert.equal(debouncedEmits, 1, 'duplicate diagnostics within cooldown must not flood listeners')
+  const beforeFlush = JSON.parse(readFileSync(debouncedFile, 'utf8').trim())
+  assert.equal(beforeFlush.count, 1, 'duplicate updates must debounce disk writes instead of writing synchronously on every hit')
+  debounced.flush()
+  const afterFlush = JSON.parse(readFileSync(debouncedFile, 'utf8').trim())
+  assert.equal(afterFlush.count, 201, 'flush persists accumulated duplicate counts immediately')
+  debounced.record(burstInput)
+  await new Promise((resolve) => setTimeout(resolve, 90))
+  const afterTimer = JSON.parse(readFileSync(debouncedFile, 'utf8').trim())
+  assert.equal(afterTimer.count, 202, 'debounced timer eventually persists duplicate counts to disk')
+
+  const unthrottled = new (DiagnosticsStore as any)(join(root, 'unthrottled.jsonl'), { persistDelayMs: 0, duplicateEmitCooldownMs: 0 })
+  let unthrottledEmits = 0
+  unthrottled.on('diagnostic', () => { unthrottledEmits += 1 })
+  unthrottled.record(burstInput)
+  unthrottled.record(burstInput)
+  assert.equal(unthrottledEmits, 2)
 } finally {
   rmSync(root, { recursive: true, force: true })
 }

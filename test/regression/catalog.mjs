@@ -15,6 +15,7 @@ const excluded = {
   'kimi-installation-native.ts': 'Explicit isolated official binary download qualification; requires UNIAGENT_KIMI_INSTALL_NATIVE_TEST=1',
   'grok-goal-native.ts': 'Real Grok 1.0.62 with isolated HOME and local model fixture; requires UNIAGENT_GROK_NATIVE_TEST=1',
   'grok-native-cli.ts': 'Real Grok 1.0.62 with isolated HOME and local model fixture; requires UNIAGENT_GROK_NATIVE_TEST=1',
+  'provider-session-reuse-native.ts': 'Explicit installed-Agent provider/session audit; requires UNIAGENT_PROVIDER_SESSION_NATIVE=1 and real local CLIs',
   'acceptance-process-sweeper.mjs': 'Shared packaged-app process cleanup helper, not a test',
   'headless.ts': 'Real CLI/model matrix; requires credentials and spends tokens',
   'headless-edge.ts': 'Real CLI/model matrix; requires credentials and spends tokens',

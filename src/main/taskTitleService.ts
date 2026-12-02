@@ -167,6 +167,7 @@ export class TaskTitleService {
       metadata.lastErrorCode = undefined
       metadata.nextEligibleAt = undefined
       metadata.attempts = 0
+      if (current.seed?.inputId !== seed.inputId) metadata.recoveryAttempted = undefined
       if (merged.usedClarification) metadata.clarificationCount = Math.min(1, metadata.clarificationCount + 1)
       metadata.generationState = 'pending'
     })).then(() => {
@@ -219,6 +220,8 @@ export class TaskTitleService {
   async rename(id: string, title: string): Promise<void> {
     const session = this.deps.session(id)
     if (!session) return
+    const next = title.trim().slice(0, 80)
+    if (!next) return
     const entry = this.entries.get(id)
     if (entry) {
       entry.rescheduleAfterRelease = false
@@ -227,7 +230,7 @@ export class TaskTitleService {
     }
     this.abortEntry(id, entry, 'rename')
     await this.store.update(session, metadata => {
-      metadata.title = title.trim() || session.title || undefined
+      metadata.title = next
       metadata.source = 'manual'
       metadata.generationState = 'ready'
       metadata.generationId = undefined
@@ -253,14 +256,56 @@ export class TaskTitleService {
   async recover(sessions: Session[]): Promise<void> {
     if (this.closed) return
     const resumable: Array<{ session: Session; metadata: TaskTitleMetadata; seed: TaskTitleSeed }> = []
+    const teamBackfills: Array<{ session: Session; metadata: TaskTitleMetadata }> = []
     for (const session of sessions) {
       if (this.closed) return
-      if (!this.canGenerate(session)) continue
-      const metadata = this.current(session)
+      if (!this.canGenerate(session) || session.origin === 'imported' || this.entries.has(session.id)) continue
+      let metadata = this.current(session)
       const seed = metadata?.seed ? sanitizeTaskTitleSeed(metadata.seed) : undefined
-      if (!metadata || !seed?.assistantResponse) continue
+      if (session.teamBinding?.isLeader === true && !session.archived && !seed && metadata?.source === 'fallback' && !metadata.title &&
+        metadata.generationState === 'pending' && !metadata.recoveryAttempted && this.deps.history) {
+        teamBackfills.push({ session, metadata })
+        continue
+      }
+      if (!metadata || !seed) continue
       if (metadata.generationState === 'ready') continue
-      if (metadata.generationState !== 'running' && metadata.generationState !== 'deferred' && metadata.generationState !== 'pending') continue
+      if (!seed.assistantResponse && metadata.source === 'fallback' && !metadata.title
+        && ['pending', 'deferred', 'needs-context'].includes(metadata.generationState) && this.deps.history) {
+        const events = await this.deps.history(session.id).catch(() => [])
+        const turns = taskTitleHistory(events, session.id)
+        const latest = turns.at(-1)
+        if (!latest?.initialResponse || this.entries.has(session.id) || this.current(session)?.version !== metadata.version) continue
+        await this.store.contexts.update(session.id, context => {
+          if (this.entries.has(session.id) || this.current(session)?.version !== metadata!.version) return
+          context.turns = turns.map(turn => {
+            const clean = sanitizeTaskTitleSeed({ primaryIntent: turn.input, assistantResponse: turn.initialResponse })
+            return { ...turn, input: clean.primaryIntent, initialResponse: clean.assistantResponse,
+              finalResponse: sanitizeTaskTitleSeed({ primaryIntent: '', assistantResponse: turn.finalResponse }).assistantResponse,
+              result: context.turns.find(saved => saved.inputId === turn.inputId)?.result }
+          })
+        }).catch(() => {})
+        if (this.entries.has(session.id) || this.current(session)?.version !== metadata.version) continue
+        const input = events.find(event => `${session.id}:${event.seq}:${event.ts}` === latest.inputId)
+        this.accepted(session.id, latest.input, { inputId: latest.inputId, inputSequence: input?.seq,
+          assistantResponse: latest.initialResponse, previousAssistantResponse: turns.at(-2)?.finalResponse,
+          images: Array.isArray(input?.payload.attachments) ? input.payload.attachments : undefined })
+        this.responded(session.id, latest.initialResponse, latest.inputId)
+        continue
+      }
+      if (!seed.assistantResponse) continue
+      if (metadata.generationState === 'failed' || metadata.generationState === 'needs-context') {
+        if (metadata.source !== 'fallback' || metadata.title || metadata.recoveryAttempted) continue
+        metadata = await this.store.update(session, current => {
+          if (current.version !== metadata!.version || !['failed', 'needs-context'].includes(current.generationState) || this.entries.has(session.id)) return false
+          current.recoveryAttempted = true
+          current.generationState = 'deferred'
+          current.generationId = undefined
+          current.lastErrorCode = undefined
+          current.attempts = 0
+          current.nextEligibleAt = undefined
+        }).catch(() => metadata!)
+      }
+      if (!['running', 'deferred', 'pending'].includes(metadata.generationState)) continue
       let recovered = metadata
       if (metadata.generationState === 'running') {
         const countedAttempts = Math.max(metadata.attempts, 1)
@@ -272,6 +317,7 @@ export class TaskTitleService {
           if (countedAttempts >= this.maxAttempts) {
             current.generationState = 'failed'
             current.lastErrorCode = 'attempts-exhausted'
+            current.recoveryAttempted = true
             current.nextEligibleAt = undefined
           } else {
             current.generationState = 'deferred'
@@ -285,7 +331,13 @@ export class TaskTitleService {
           current.generationId = undefined
           current.generationState = 'failed'
           current.lastErrorCode = 'attempts-exhausted'
+          current.recoveryAttempted = true
           current.nextEligibleAt = undefined
+        }).catch(() => metadata)
+      } else if (metadata.generationState === 'pending') {
+        recovered = await this.store.update(session, current => {
+          if (current.version !== metadata!.version || current.generationState !== 'pending') return false
+          current.generationState = 'deferred'
         }).catch(() => metadata)
       }
       if (recovered.generationState !== 'deferred') continue
@@ -307,6 +359,7 @@ export class TaskTitleService {
       if (recovered.nextEligibleAt && recovered.nextEligibleAt > this.now()) this.scheduleRetry(session.id, recovered.nextEligibleAt)
       else this.schedule(session.id)
     }
+    this.startTeamLeaderBackfills(teamBackfills)
   }
 
   configurationChanged(): void {
@@ -346,6 +399,54 @@ export class TaskTitleService {
     this.deferred.length = 0
     await Promise.all([...this.flights].map(flight => flight.catch(() => {})))
     await this.store.flush()
+  }
+
+  private startTeamLeaderBackfills(entries: Array<{ session: Session; metadata: TaskTitleMetadata }>): void {
+    if (this.closed || !entries.length) return
+    const operation = (async () => {
+      for (const { session, metadata } of entries) {
+        if (this.closed) return
+        await this.backfillTeamLeaderTitle(session, metadata).catch(() => {})
+      }
+    })()
+    this.flights.add(operation)
+    void operation.finally(() => this.flights.delete(operation)).catch(() => {})
+  }
+
+  private async backfillTeamLeaderTitle(session: Session, metadata: TaskTitleMetadata): Promise<void> {
+    if (!this.deps.history || this.closed) return
+    let events: readonly UAEvent[]
+    try { events = await this.deps.history(session.id) } catch { return }
+    if (this.closed || this.entries.has(session.id) || this.current(session)?.version !== metadata.version) return
+    const turns = taskTitleHistory(events, session.id)
+    const latest = turns.at(-1)
+    const reply = (latest?.finalResponse || latest?.initialResponse || '').trim()
+    if (!reply) {
+      await this.store.update(session, current => {
+        if (current.version !== metadata.version || current.source !== 'fallback' || current.title || current.generationState !== 'pending' || current.recoveryAttempted) return false
+        current.recoveryAttempted = true
+      }).catch(() => {})
+      return
+    }
+    await this.store.contexts.update(session.id, context => {
+      const results = new Map(context.turns.map(turn => [turn.inputId, turn.result]))
+      context.turns = turns.map(turn => {
+        const clean = sanitizeTaskTitleSeed({ primaryIntent: turn.input, assistantResponse: turn.finalResponse || turn.initialResponse })
+        return { inputId: turn.inputId, input: clean.primaryIntent, initialResponse: clean.assistantResponse,
+          finalResponse: sanitizeTaskTitleSeed({ primaryIntent: '', assistantResponse: turn.finalResponse }).assistantResponse,
+          ...(results.has(turn.inputId) ? { result: results.get(turn.inputId) } : {}) }
+      })
+    })
+    if (this.closed || this.entries.has(session.id) || this.current(session)?.version !== metadata.version) return
+    const input = events.find(event => `${session.id}:${event.seq}:${event.ts}` === latest!.inputId)
+    this.accepted(session.id, latest!.input, {
+      inputId: latest!.inputId,
+      inputSequence: input?.seq,
+      assistantResponse: reply,
+      previousAssistantResponse: turns.at(-2)?.finalResponse,
+      images: Array.isArray(input?.payload.attachments) ? input.payload.attachments : undefined
+    })
+    this.responded(session.id, reply, latest!.inputId)
   }
 
   private entry(id: string): RuntimeEntry {
@@ -410,7 +511,6 @@ export class TaskTitleService {
     const metadata = this.current(session)
     if (!metadata) return
     if (metadata.generationState === 'ready') return
-    if (metadata.generationState === 'needs-context' && metadata.clarificationCount >= 1) return
     if (metadata.nextEligibleAt && metadata.nextEligibleAt > this.now()) {
       this.scheduleRetry(id, metadata.nextEligibleAt)
       return
@@ -656,20 +756,13 @@ export class TaskTitleService {
         current.generatedAt = this.now()
         current.nextEligibleAt = undefined
         current.generationId = undefined
-        if (parsed.title) {
-          if (current.source !== 'manual' && current.source !== 'legacy-preserved') {
-            current.title = parsed.title
-            current.source = 'generated'
-          }
-          current.description = parsed.description!
-          current.generatedInputId = seed.inputId
-          current.generationState = 'ready'
-        } else if (current.clarificationCount >= 1) {
-          current.generationState = 'failed'
-          current.lastErrorCode = 'needs-context-limit'
-        } else {
-          current.generationState = 'needs-context'
+        if (current.source !== 'manual' && current.source !== 'legacy-preserved') {
+          current.title = parsed.title
+          current.source = 'generated'
         }
+        current.description = parsed.description
+        current.generatedInputId = seed.inputId
+        current.generationState = 'ready'
       })
       this.publish(latestSession)
     } catch (error) {

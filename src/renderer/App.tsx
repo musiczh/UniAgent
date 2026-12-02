@@ -9,9 +9,11 @@ export { agentInitializationPrompt } from '@shared/agentInitialization'
 import { parseAssistantCommand } from '@shared/assistant'
 import type { AssistantConversationSelection } from '@shared/assistantConversation'
 import { deleteConfirmedSession, deleteSessionWithConfirmation, useSessionDeletions } from './sessionDeletion'
+import { isSidebarPendingKey, PENDING_STATUS_KEY, reconcileSidebarPending, SessionPendingScans, type PendingInteractionIds } from './sidebarPending'
+import { isDeferrableTranscriptBatch } from './transcriptBatch'
 import './components/requirements.css'
 import { useRequirements } from './useRequirements'
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { startTransition, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { enterStartup, updateStartup } from './startup'
 import type {
@@ -59,6 +61,7 @@ import { WorktreeArchiveReview } from './components/WorktreeArchiveReview'
 import { isArchiveCancelled } from '@shared/worktreeArchive'
 import { MemberSession } from './components/TeamWorkspace'
 import { TeamSessionProvider, TeamSummary } from './components/TeamSessionExtras'
+import { TeamMetricsBoard } from './components/TeamMetricsBoard'
 import { teamSessionEvents } from './teamTimeline'
 import type { TeamCatalog, TeamCreateProjectInput } from '@shared/teamTypes'
 import { teamRowSessionId, teamRowSessionIds } from '@shared/teamAttention'
@@ -66,13 +69,14 @@ import { teamSessionRows } from './teamSessions'
 import { SessionList, type ReplyUnreadKind } from './components/SessionList'
 import { SpaceRequirementNavigation, WorkspaceDetail, useWorkspaceData } from './components/WorkspaceBrowser'
 import { AssistantConversations } from './components/AssistantConversations'
+import type { AssistantAppDraftTab } from './components/AssistantAppDraftComposer'
 import { RouterPanel, type RouterPanelViewState } from './components/RouterPanel'
 import { TaskBoard } from './components/TaskBoard'
 import { BROWSER_LOCATION_KEY, browserTaskAttentionBySession, readBrowserValue, saveBrowserValue, sessionBrowserLocation, type BrowserLocation } from './scopeBrowser'
 import { subAgentsFromEvents, TurnStatusBar, type HandoffSessionTarget } from './components/EventStream'
 import { isSessionBusy, sessionActivityStatus } from '@shared/sessionStatus'
 import type { SessionAttentionSnapshot } from '@shared/sessionAttention'
-import { interactionRequestKey, isAsyncQuestion, isPendingInteraction } from '@shared/interactionRequests'
+import { interactionRequestKey, isAsyncQuestion } from '@shared/interactionRequests'
 import { Composer, type ComposerDraftSeed, type ComposerPrefill } from './components/Composer'
 import { WORKTREE_MERGE_PROMPT } from '@shared/sessionWorktreeStatus'
 import { GoalStatusBar } from './components/GoalStatusBar'
@@ -95,6 +99,7 @@ import { CommentPanel } from './components/CommentPanel'
 import { COMMENT_ANNOTATION_PREFIX, findCommentHighlight, useComments } from './comments'
 import { findCommentSource, type CommentThread } from '@shared/comments'
 import { QuotaHoverButton } from './components/QuotaHoverButton'
+import type { ModelSourceOpenTarget } from './components/ModelSourceSettings'
 import type { Annotation } from './textAnnotations'
 import { AgentIcon } from './components/AgentIcon'
 import { FolderIcon, SidebarIcon, UiIcon } from './components/Icons'
@@ -102,6 +107,8 @@ import { computeContext, displayedContextWindow } from './contextWindow'
 import { contextCompactionAvailability, supportsManualContextCompaction } from './contextCompaction'
 import { ReviewPanel } from './components/ReviewPanel'
 import { ModelPicker } from './components/ModelPicker'
+import { ProviderSwitchConfirmation } from './components/ProviderSwitchConfirmation'
+import type { ProviderSwitchPreflight } from '@shared/providerSwitch'
 import { FileBrowser } from './components/FileBrowser'
 import { ImmersiveReader } from './components/ImmersiveReader'
 import { TokenUsagePanel } from './components/TokenUsagePanel'
@@ -264,8 +271,6 @@ export function mergeHydratedSessionEvents(snapshot: UAEvent[], live: UAEvent[])
 
 const SIDEBAR_UNREAD_KEY = 'ua.sidebarUnread'
 const SIDEBAR_PENDING_KEY = 'ua.sidebarPendingInteractions'
-const PENDING_STATUS_KEY = 'status:awaiting-approval'
-type PendingInteractionIds = Record<string, string[]>
 
 function loadSidebarUnread(): Partial<Record<string, ReplyUnreadKind>> {
   try {
@@ -281,38 +286,10 @@ function loadSidebarPending(): PendingInteractionIds {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
     return Object.fromEntries(Object.entries(value).flatMap(([id, keys]) => {
       if (!id || !Array.isArray(keys)) return []
-      const valid = [...new Set(keys.filter((key): key is string => typeof key === 'string' &&
-        (key === PENDING_STATUS_KEY || key.startsWith('request:') && key.length > 'request:'.length)))]
+      const valid = [...new Set(keys.filter(isSidebarPendingKey))]
       return valid.length ? [[id, valid]] : []
     }))
   } catch { return {} }
-}
-
-function reconcileSidebarPending(
-  previous: PendingInteractionIds,
-  eventsBySession: Record<string, UAEvent[]>,
-  hydrated: Record<string, boolean>,
-  statuses: Record<string, Session['status']>
-): PendingInteractionIds {
-  let next = previous
-  for (const [sessionId, events] of Object.entries(eventsBySession)) {
-    const old = previous[sessionId] || []
-    const keys = new Set(hydrated[sessionId] ? [] : old)
-    for (const event of events) {
-      const requestId = interactionRequestKey(event)
-      if (!requestId) continue
-      const key = `request:${requestId}`
-      if (isPendingInteraction(event)) keys.add(key)
-      else keys.delete(key)
-    }
-    if (hydrated[sessionId] && statuses[sessionId] === 'awaiting-approval') keys.add(PENDING_STATUS_KEY)
-    const updated = [...keys]
-    if (updated.length === old.length && updated.every((key, index) => key === old[index])) continue
-    if (next === previous) next = { ...previous }
-    if (updated.length) next[sessionId] = updated
-    else delete next[sessionId]
-  }
-  return next
 }
 
 function saveSidebarState(key: string, value: unknown): void {
@@ -366,6 +343,7 @@ export function App(): JSX.Element {
     return () => { cancelled = true }
   }, [])
   const [teamCatalog, setTeamCatalog] = useState<TeamCatalog>({ teams: [], projects: [], errors: [] })
+  const [teamMetricsView, setTeamMetricsView] = useState<{ projectId?: string; view: 'project' | 'overview'; returnSessionId?: string } | null>(null)
   const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>('general')
   const [settingsNavigationKey, setSettingsNavigationKey] = useState(0)
   const [sidebarShortcuts, setSidebarShortcuts] = useState<readonly SettingsCategory[]>(DEFAULT_SIDEBAR_SHORTCUTS)
@@ -378,17 +356,28 @@ export function App(): JSX.Element {
   })
   const [browserReturn, setBrowserReturn] = useState<BrowserLocation | null>(null)
   const [assistantWorkspaceOpen, setAssistantWorkspaceOpen] = useState(false)
+  const [assistantAppDrafts, setAssistantAppDrafts] = useState<AssistantAppDraftTab[]>([])
+  const [assistantAppTabId, setAssistantAppTabId] = useState<string | null>(() => {
+    const saved = readBrowserValue<unknown>('ua.assistantConversation.appTabId', null)
+    return typeof saved === 'string' && saved ? saved : null
+  })
+  const [assistantAppTabOrder, setAssistantAppTabOrder] = useState<Record<string, number>>({})
   const [assistantReplacements, setAssistantReplacements] = useState<Record<string, string>>({})
   const [boardReturn, setBoardReturn] = useState(false)
   const [browserNotice, setBrowserNotice] = useState('')
   const knownRequirementOwners = useRef(new Map<string,string>())
   const settingsNavigationGuard = useRef<(() => boolean) | null>(null)
   const [settingsTeamId, setSettingsTeamId] = useState<string>()
+  const [settingsModelSource, setSettingsModelSource] = useState<ModelSourceOpenTarget | undefined>(undefined)
+  const modelSourceTargetSeq = useRef(0)
   const [teamError, setTeamError] = useState('')
   const [teamsLoading, setTeamsLoading] = useState(true)
   const teamVersion = useRef(0)
   const refreshTeams = () => { const version = ++teamVersion.current; void window.uniagent.teamCatalog().then(c => { if (version === teamVersion.current) { setTeamCatalog(c); setTeamError('') } }).catch(e => { if (version === teamVersion.current) setTeamError(String(e)) }).finally(() => { if (version === teamVersion.current) setTeamsLoading(false) }) }
   useEffect(() => { refreshTeams(); const off = window.uniagent.onTeamChanged(refreshTeams); return () => { teamVersion.current++; off() } }, [])
+  useEffect(() => window.uniagent.onTeamMetricsChanged(({ projectId, summary }) => {
+    setTeamCatalog(catalog => ({ ...catalog, projects: catalog.projects.map(project => project.id === projectId ? { ...project, metricsSummary: summary } : project) }))
+  }), [])
   const [agents, setAgents] = useState<AgentDef[]>([])
   useEffect(() => { if (agents.length) refreshTeams() }, [agents])
   const [agentsLoading, setAgentsLoading] = useState(true)
@@ -402,6 +391,38 @@ export function App(): JSX.Element {
   const [agentChoiceSettingsLoading, setAgentChoiceSettingsLoading] = useState(true)
   const [sessionsLoading, setSessionsLoading] = useState(true)
   const [attentionLoading, setAttentionLoading] = useState(true)
+  const [boardQuestion, setBoardQuestion] = useState(false)
+  useEffect(() => {
+    if (sessionsLoading || attentionLoading) return
+    let active = true
+    let loading = false
+    let changed = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const refresh = async (): Promise<void> => {
+      timer = undefined
+      loading = true
+      changed = false
+      try {
+        const pending = await window.uniagent.getTaskBoardQuestion()
+        if (active && !changed) setBoardQuestion(pending === true)
+      } catch { /* Retain the last known question state until the board refreshes. */ }
+      finally {
+        loading = false
+        if (active && changed) schedule()
+      }
+    }
+    const schedule = (): void => {
+      changed = true
+      if (!loading && timer === undefined) timer = setTimeout(() => { void refresh() }, 100)
+    }
+    const off = window.uniagent.onTaskBoardChanged(schedule)
+    void refresh()
+    return () => {
+      active = false
+      clearTimeout(timer)
+      off()
+    }
+  }, [sessionsLoading, attentionLoading])
   const [sessionsLoadError, setSessionsLoadError] = useState<string | null>(null)
   const blockingError = startupError || sessionsLoadError
   const startupBlocking = !startupReady || agentsLoading || agentChoiceSettingsLoading || sessionsLoading || attentionLoading || teamsLoading || !!blockingError
@@ -454,7 +475,9 @@ export function App(): JSX.Element {
   }
   const eventsBySessionRef = useRef(eventsBySession)
   const archivedEventCaches = useRef(new Set<string>())
-  eventsBySessionRef.current = eventsBySession
+  // Async readers must only see committed events (a render-time assignment could
+  // expose a transition that never commits); hydration guards compare committed arrays.
+  useLayoutEffect(() => { eventsBySessionRef.current = eventsBySession }, [eventsBySession])
   function applyZCodeSnapshot(snapshot: ZCodeEventsSnapshot): void {
     setEventView(prev => {
       const prior = prev.zcodeCursors[snapshot.sessionId]
@@ -478,6 +501,7 @@ export function App(): JSX.Element {
   const nativeRefreshesRef = useRef(new Set<string>())
   const syncedNativeVersionsRef = useRef<Record<string, string>>({})
   const [unreadBySession, setUnreadBySession] = useState<Partial<Record<string, ReplyUnreadKind>>>({})
+  const [sideUnreadBySession, setSideUnreadBySession] = useState<Partial<Record<string, true>>>({})
   const [savedPendingInteractions, setSavedPendingInteractions] = useState<PendingInteractionIds>(loadSidebarPending)
   const [hydratedSessions, setHydratedSessions] = useState<Record<string, boolean>>({})
   const hydratedSessionsRef = useRef(new Set<string>())
@@ -492,6 +516,8 @@ export function App(): JSX.Element {
   )
   const [routerFocusRequestId, setRouterFocusRequestId] = useState<string>()
   const routerViewState = useRef<RouterPanelViewState>()
+  // Router 页面有自己的会话正文；它显示时也应按“正在阅读的会话”保持实时。
+  const [routerVisibleSessionId, setRouterVisibleSessionId] = useState<string | null>(null)
   const [capabilitySyncRequest, setCapabilitySyncRequest] = useState<CapabilityInventorySyncRequest | null>(null)
   // Doc5 — which sub-agent's detail panel is open (child thread id), if any.
   const [openSubAgent, setOpenSubAgent] = useState<string | null>(null)
@@ -588,6 +614,13 @@ export function App(): JSX.Element {
   })
   const [activeHistoryForkPoints, setActiveHistoryForkPoints] = useState<HistoryForkPoint[]>([])
   const [historyForkConfirmation, setHistoryForkConfirmation] = useState<HistoryAction | null>(null)
+  const [providerSwitchConfirmation, setProviderSwitchConfirmation] = useState<{
+    sessionId: string
+    patch: Partial<SessionConfig>
+    preflight: ProviderSwitchPreflight
+  } | null>(null)
+  const [providerSwitchBusy, setProviderSwitchBusy] = useState(false)
+  const [providerSwitchError, setProviderSwitchError] = useState('')
   const [latestSessionFork, setLatestSessionFork] = useState<{ sessionId: string; action: HistoryAction } | null>(null)
   // 需求15: sidebar is resizable (drag the right edge) and collapsible.
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
@@ -698,24 +731,32 @@ export function App(): JSX.Element {
       if (!eventBatch.length) return
       const batch = eventBatch
       eventBatch = []
-      setEventView((prev) => {
-        const next = { ...prev.events }
-        const copied = new Set<string>()
-        for (const event of batch) {
-          if (archivedEventCaches.current.has(event.sessionId)) continue
-          if (!copied.has(event.sessionId)) { next[event.sessionId] = [...(next[event.sessionId] || [])]; copied.add(event.sessionId) }
-          next[event.sessionId] = event.payload.zcodeProjection || prev.zcodeCursors[event.sessionId]
-            ? mergeZCodeEvent(next[event.sessionId], event, prev.zcodeCursors[event.sessionId])
-            : mergeSessionEvent(next[event.sessionId], event, true)
-        }
-        return { ...prev, events: next }
-      })
+      const applyBatch = (): void => {
+        setEventView((prev) => {
+          const next = { ...prev.events }
+          const copied = new Set<string>()
+          for (const event of batch) {
+            if (archivedEventCaches.current.has(event.sessionId)) continue
+            if (!copied.has(event.sessionId)) { next[event.sessionId] = [...(next[event.sessionId] || [])]; copied.add(event.sessionId) }
+            next[event.sessionId] = event.payload.zcodeProjection || prev.zcodeCursors[event.sessionId]
+              ? mergeZCodeEvent(next[event.sessionId], event, prev.zcodeCursors[event.sessionId])
+              : mergeSessionEvent(next[event.sessionId], event, true)
+          }
+          return { ...prev, events: next }
+        })
+      }
+      // Pure streaming text is never more urgent than a keystroke; semantic frames
+      // (approvals, answers, terminal states) keep the synchronous commit path.
+      if (isDeferrableTranscriptBatch(batch)) startTransition(applyBatch)
+      else applyBatch()
     }
     let attentionRevision = -1
     const receiveAttention = (snapshot: SessionAttentionSnapshot): void => {
       if (cancelled || !snapshot || snapshot.revision < attentionRevision) return
       attentionRevision = snapshot.revision
       setUnreadBySession(snapshot.unreadBySession)
+      // The side branch keeps its own marker so a running card can still show that reply.
+      setSideUnreadBySession(snapshot.sideUnreadBySession || {})
     }
     // Subscribe before the initial read; a delayed IPC response must not replace a newer push.
     const offAttention = window.uniagent.onSessionAttentionChanged(receiveAttention)
@@ -866,17 +907,23 @@ export function App(): JSX.Element {
     session.id,
     sessionActivityStatus(session, teamCatalog.projects.find(p => p.id === session.teamBinding?.teamProjectId), runtimeSessions)
   ] as const)), [runtimeSessions, teamCatalog.projects])
+  // One cached projection per session: a streamed batch only rescans the sessions
+  // whose event array it replaced, instead of every event of every loaded session.
+  const pendingScans = useRef(new SessionPendingScans())
+  // Functional update: a concurrent status/approval updater in the same commit wins
+  // instead of being overwritten by the render-time table.
   useEffect(() => {
-    setSavedPendingInteractions(previous => reconcileSidebarPending(previous, eventsBySession, hydratedSessions, statusBySession))
+    setSavedPendingInteractions(previous =>
+      reconcileSidebarPending(previous, eventsBySession, hydratedSessions, statusBySession, pendingScans.current).pending)
   }, [eventsBySession, hydratedSessions, statusBySession])
-  const pendingInteractionBySession = useMemo(() => {
-    const pending = reconcileSidebarPending(savedPendingInteractions, eventsBySession, hydratedSessions, statusBySession)
-    return Object.fromEntries([
-      ...Object.entries(pending).map(([sessionId, keys]) => [sessionId, keys.length > 0]),
-      ...Object.entries(eventsBySession).filter(([, events]) => events.some(event => isPendingInteraction(event) && !interactionRequestKey(event)))
-        .map(([sessionId]) => [sessionId, true])
-    ])
-  }, [savedPendingInteractions, eventsBySession, hydratedSessions, statusBySession])
+  const sidebarPending = useMemo(
+    () => reconcileSidebarPending(savedPendingInteractions, eventsBySession, hydratedSessions, statusBySession, pendingScans.current),
+    [savedPendingInteractions, eventsBySession, hydratedSessions, statusBySession]
+  )
+  const pendingInteractionBySession = useMemo(() => Object.fromEntries([
+    ...Object.entries(sidebarPending.pending).map(([sessionId, keys]) => [sessionId, keys.length > 0]),
+    ...[...sidebarPending.flagged].map(sessionId => [sessionId, true])
+  ]), [sidebarPending])
   const activeTeam = teamCatalog.projects.find(p => Object.values(p.memberSessions).includes(activeId || '') || activeId === 'team:' + p.id)
   const activeMember = !!activeTeam && activeId !== activeTeam.memberSessions[activeTeam.team.leaderMemberId] && activeId !== 'team:' + activeTeam.id
   const activeSession = runtimeSessions.find(s => s.id === (activeId?.startsWith('team:') ? activeTeam?.memberSessions[activeTeam.team.leaderMemberId] : activeId) && !activeMember && (!s.teamBinding || !!activeTeam)) || null
@@ -932,7 +979,17 @@ export function App(): JSX.Element {
     : activeSession ? teamRowSessionId(teamRowIds, activeSession.id)
       : activeMember && activeId ? teamRowSessionId(teamRowIds, activeId)
         : null
-  useSessionAttention(displayedRowId)
+  // Streaming keeps running for a team member the user opened, even though its
+  // unread dot belongs to the Leader row; report both ids so only the transcript
+  // actually on screen stays real-time.
+  const displayedSessionId = startupVisible
+    ? null
+    : panel === 'router' ? routerVisibleSessionId
+      : panel ? null
+        : activeSession ? activeSession.id
+          : activeMember && activeId ? activeId
+            : null
+  useSessionAttention(displayedRowId, displayedSessionId)
   useEffect(() => { if (activeId === 'team:' + activeTeam?.id) setActiveId(activeTeam!.memberSessions[activeTeam!.team.leaderMemberId]) }, [activeId, activeTeam?.id])
   const deletion = useSessionDeletions()
   const sidebarSessions = useMemo(() => [...runtimeSessions.filter(s => !s.teamBinding&&!s.config.managedPurpose), ...teamSessionRows(teamCatalog.projects, runtimeSessions)].filter(session => !deletion.hiddenIds.has(session.id)), [runtimeSessions, teamCatalog.projects, deletion.hiddenIds])
@@ -1305,6 +1362,7 @@ export function App(): JSX.Element {
   }
 
   function openNewTask(seed: (Partial<Pick<SessionConfig, 'agentId' | 'projectId' | 'requirementId'>> & { teamId?: string }) | null = null): void {
+    setTeamMetricsView(null)
     setAssistantWorkspaceOpen(false)
     setBoardReturn(false)
     setBrowserReturn(null)
@@ -1345,7 +1403,9 @@ export function App(): JSX.Element {
 
   async function handleAssistantCommand(sessionId: string, command: 'new' | 'clear', selection?: AssistantConversationSelection): Promise<void> {
     const session = await window.uniagent.assistantCommand(sessionId, command, crypto.randomUUID(), selection)
-    setSessions(current => [...current.filter(item => item.id !== session.id), session].map(item => item.id === sessionId && command === 'clear' ? { ...item, archived: true } : item))
+    setSessions(current => [...current.filter(item => item.id !== session.id), session].map(item =>
+      item.id === sessionId ? { ...item, assistantEndReason: command, ...(command === 'clear' ? { archived: true } : {}) } : item
+    ))
     setAssistantReplacements(current => ({ ...current, [sessionId]: session.id }))
     if (activeIdRef.current === sessionId) setActiveId(session.id)
   }
@@ -1576,6 +1636,20 @@ export function App(): JSX.Element {
   async function handleUpdateConfig(patch: Partial<SessionConfig>): Promise<void> {
     if (!activeId) return
     const sessionId = activeId
+    if (patch.model !== undefined || patch.modelSource !== undefined) {
+      try {
+        const preflight = await window.uniagent.providerSwitchPreflight(sessionId, patch)
+        if (preflight.required) {
+          if (activeIdRef.current !== sessionId) return
+          setProviderSwitchError('')
+          setProviderSwitchConfirmation({ sessionId, patch, preflight })
+          return
+        }
+      } catch (error) {
+        setRewindWarning(errorMessage(error))
+        return
+      }
+    }
     const preparesModel = activeSession?.config.agentId === 'codex' && (patch.model !== undefined || patch.modelSource !== undefined)
     if (preparesModel) setModelPreparingBySession((prev) => ({ ...prev, [sessionId]: true }))
     try {
@@ -1598,6 +1672,29 @@ export function App(): JSX.Element {
       // Keep the controlled selectors on their prior committed props.
     } finally {
       if (preparesModel) setModelPreparingBySession((prev) => ({ ...prev, [sessionId]: false }))
+    }
+  }
+
+  async function handleProviderSwitchConfirm(): Promise<void> {
+    const pending = providerSwitchConfirmation
+    if (!pending || providerSwitchBusy) return
+    setProviderSwitchBusy(true)
+    setProviderSwitchError('')
+    try {
+      const updated = await window.uniagent.providerSwitchWithSummary(pending.sessionId, pending.patch)
+      const events = await window.uniagent.getEvents(updated.id)
+      setSessions(prev => prev.map(session => session.id === updated.id ? updated : session))
+      setEventsBySession(prev => ({ ...prev, [updated.id]: events }))
+      setProviderSwitchConfirmation(null)
+      void window.uniagent.setPrefs(updated.config.agentId, {
+        model: updated.config.model,
+        effort: updated.config.effort,
+        permissionMode: updated.config.permissionMode
+      })
+    } catch (error) {
+      setProviderSwitchError(errorMessage(error))
+    } finally {
+      setProviderSwitchBusy(false)
     }
   }
   async function handleRespond(requestId: string, answer: unknown): Promise<void> {
@@ -2047,6 +2144,7 @@ export function App(): JSX.Element {
   // Opening a session closes any open history/scheduled panel so the session
   // view takes the main area.
   function handleSelect(id: string): void {
+    setTeamMetricsView(null)
     setGenerationTaskId(null)
     setAssistantWorkspaceOpen(false)
     setBoardReturn(false)
@@ -2128,7 +2226,7 @@ export function App(): JSX.Element {
   }, [sidebarCollapsed])
   // 计时胶囊重构 — persist the summary dock's pinned state + width, and grow the
   // window's minimum width while the dock occupies layout space.
-  const summaryDockOpen = summaryPinned && !!activeSession
+  const summaryDockOpen = summaryPinned && !!activeSession && !teamMetricsView
   useEffect(() => {
     localStorage.setItem('ua.summaryPinned', summaryPinned ? '1' : '0')
   }, [summaryPinned])
@@ -2189,6 +2287,7 @@ export function App(): JSX.Element {
     const leavingSettingsView = (panel === 'settings' || panel === 'settings-window') && p !== 'settings' && p !== 'settings-window'
     if (leavingSettingsView && settingsNavigationGuard.current?.() === false) return
     setGenerationTaskId(null)
+    setTeamMetricsView(null)
     setAssistantWorkspaceOpen(false)
     setBoardReturn(false)
     invalidateForkOperation()
@@ -2203,6 +2302,7 @@ export function App(): JSX.Element {
     if ((panel === 'settings' || panel === 'settings-window') && category !== settingsCategory && settingsNavigationGuard.current?.() === false) return
     setSettingsCategory(category)
     setSettingsTeamId(undefined)
+    setSettingsModelSource(undefined)
     setSettingsNavigationKey(key => key + 1)
     openPanel('settings')
   }
@@ -2214,8 +2314,18 @@ export function App(): JSX.Element {
     if ((panel === 'settings' || panel === 'settings-window') && category !== settingsCategory && settingsNavigationGuard.current?.() === false) return
     setSettingsCategory(category)
     setSettingsTeamId(undefined)
+    setSettingsModelSource(undefined)
     setSettingsNavigationKey(key => key + 1)
     openPanel('settings-window')
+  }
+
+  function openModelSourcesSettings(target?: { sourceId: string; openQuotaQuery?: boolean }): void {
+    if ((panel === 'settings' || panel === 'settings-window') && settingsNavigationGuard.current?.() === false) return
+    setSettingsCategory('codex-sources')
+    setSettingsTeamId(undefined)
+    setSettingsModelSource(target ? { ...target, key: ++modelSourceTargetSeq.current } : undefined)
+    setSettingsNavigationKey(key => key + 1)
+    openPanel('settings')
   }
 
   function isSidebarShortcutActive(id: SettingsCategory): boolean {
@@ -2339,8 +2449,9 @@ export function App(): JSX.Element {
             </div>
           </div>
           <div className="sidebar-nav">
-            <button className={`sidebar-nav-item ${panel === 'board' ? 'active' : ''}`} onClick={() => openPanel('board')}>
+            <button className={`sidebar-nav-item ${panel === 'board' ? 'active' : ''}`} aria-label={boardQuestion ? '任务看板，有待回答提问' : undefined} onClick={() => openPanel('board')}>
               <span className="nav-ic"><UiIcon name="table-of-contents" /></span>任务看板
+              {boardQuestion && <span className="sidebar-board-question" title="有待回答提问" aria-hidden="true"><UiIcon name="question" size={16}/></span>}
             </button>
             {SETTINGS_CATEGORIES.filter(item => sidebarShortcuts.includes(item.id)).map(item => (
               <button
@@ -2383,7 +2494,7 @@ export function App(): JSX.Element {
             >
               <span className="nav-ic"><UiIcon name="settings" /></span> 设置
             </button>
-            <QuotaHoverButton agents={agents} enabledAgentIds={enabledAgentIds} zcodeProviderId={activeSession?.config.agentId === 'zcode' ? activeSession.config.zcodeModelSelection?.providerId : undefined} />
+            <QuotaHoverButton agents={agents} enabledAgentIds={enabledAgentIds} zcodeProviderId={activeSession?.config.agentId === 'zcode' ? activeSession.config.zcodeModelSelection?.providerId : undefined} onOpenModelSources={openModelSourcesSettings} />
           </div>
       </aside>
       {(!sidebarHidden || settingsCover) && (
@@ -2397,9 +2508,18 @@ export function App(): JSX.Element {
         />
       )}
 
-      <main className={`main${sideChatOpen && !archivedAssistantConversation && activeSession && activeAgent?.capabilities.sideChat === true && !panel ? ' side-chat-open' : ''}${summaryDockOpen ? ' summary-dock-open' : ''}`}>
+      <main className={`main${sideChatOpen && !archivedAssistantConversation && activeSession && activeAgent?.capabilities.sideChat === true && !panel && !teamMetricsView ? ' side-chat-open' : ''}${summaryDockOpen ? ' summary-dock-open' : ''}`}>
         {(teamError || teamCatalog.errors.length > 0) && <div className="team-error" role="alert">{teamError || teamCatalog.errors.join('；')}</div>}
-        {assistantWorkspaceOpen && !panel && <AssistantConversations agents={agents} sessions={sessions} activeId={activeId} replacements={assistantReplacements} unread={unreadBySession}
+        {assistantWorkspaceOpen && !panel && <AssistantConversations agents={agents} sessions={sessions} activeId={activeId} replacements={assistantReplacements} unread={unreadBySession} status={activityBySession} pending={pendingInteractionBySession}
+          draftTabs={assistantAppDrafts} appTabId={assistantAppTabId} tabOrderBySessionId={assistantAppTabOrder}
+          onDraftTabsChange={setAssistantAppDrafts}
+          onAppTabIdChange={next => setAssistantAppTabId(current => {
+            const resolved = typeof next === 'function' ? next(current) : next
+            if (resolved && !resolved.startsWith('draft-')) saveBrowserValue('ua.assistantConversation.appTabId', resolved)
+            else if (!resolved) saveBrowserValue('ua.assistantConversation.appTabId', '')
+            return resolved
+          })}
+          onTabOrderChange={update => setAssistantAppTabOrder(update)}
           onSelect={id => {
             if (id) handleSelect(id)
             else { setActiveId(null); setSideChatOpen(false); setReviewOpen(false); setFilesOpen(false) }
@@ -2416,21 +2536,26 @@ export function App(): JSX.Element {
             return [...merged.values()]
           })}
           onCreated={session => setSessions(current => [session, ...current.filter(item => item.id !== session.id)])}
+          onAppTabClosed={(closed, replacement) => setSessions(current => {
+            const next = current.map(item => item.id === closed.id ? closed : item)
+            if (!next.some(item => item.id === closed.id)) next.push(closed)
+            return replacement ? [replacement, ...next.filter(item => item.id !== replacement.id)] : next
+          })}
           onNew={(id, selection) => handleAssistantCommand(id, 'new', selection)}
           onArchive={handleArchive} onUnarchive={handleUnarchive}
           onSettings={() => openSettingsCategory('assistants')}/>
         }
         <div style={{ display: !panel && !activeSession && !activeTeam && !assistantWorkspaceOpen ? 'contents' : 'none' }}>
-          <NewTaskPanel teams={teamCatalog.teams} teamUnavailableReasons={teamCatalog.unavailableReasons} onCreateTeam={handleCreateTeam} onManageTeams={() => { setSettingsCategory('teams'); setSettingsTeamId(undefined); openPanel('settings') }} key={newTaskKey} agents={agents} enabledAgentIds={enabledAgentIds} loading={agentsLoading || agentsRedetecting || agentChoiceSettingsLoading || sessionsLoading} loadError={sessionsLoadError} onCreate={handleCreate} onCreateNativeAction={handleCreateNativeAction} onCommitCreatedSession={handleCommitCreatedSession} promptPrefill={newTaskPrefill} onRouterSubmitting={() => openPanel('router')} onRouterSubmitted={() => openPanel('router')} onOpenAssistantSettings={() => { setSettingsCategory('assistants'); openPanel('settings') }} onOpenSettings={() => openPanel('settings')} onRedetect={redetectAgents} quickCreateSeed={quickCreateSeed} requirementsEnabled={requirementsEnabled} />
+          <NewTaskPanel teams={teamCatalog.teams} teamUnavailableReasons={teamCatalog.unavailableReasons} onCreateTeam={handleCreateTeam} onManageTeams={() => { setSettingsCategory('teams'); setSettingsTeamId(undefined); openPanel('settings') }} key={newTaskKey} agents={agents} enabledAgentIds={enabledAgentIds} loading={agentsLoading || agentsRedetecting || agentChoiceSettingsLoading || sessionsLoading} loadError={sessionsLoadError} onCreate={handleCreate} onCreateNativeAction={handleCreateNativeAction} onCommitCreatedSession={handleCommitCreatedSession} promptPrefill={newTaskPrefill} onRouterSubmitting={() => openPanel('router')} onRouterSubmitted={() => openPanel('router')} onOpenSettings={() => openPanel('settings')} onRedetect={redetectAgents} quickCreateSeed={quickCreateSeed} requirementsEnabled={requirementsEnabled} />
         </div>
         {panel === 'board' ? (
-          <TaskBoard projects={workspaceData.projects} requirements={workspaceData.requirements} agents={agents} attentionBySession={attentionBySession} unreadBySession={unreadBySession} onCreate={() => openNewTask()} onOpenRouter={id => openPanel('router', id)} onOpenRequirement={id => openBrowser({ kind: 'requirement', id })} onDeleteTask={handleDelete} onOpenTask={async id => {
+          <TaskBoard projects={workspaceData.projects} requirements={workspaceData.requirements} teamProjects={teamCatalog.projects} agents={agents} attentionBySession={attentionBySession} unreadBySession={unreadBySession} sideUnreadBySession={sideUnreadBySession} onCreate={() => openNewTask()} onOpenRouter={id => openPanel('router', id)} onOpenRequirement={id => openBrowser({ kind: 'requirement', id })} onDeleteTask={handleDelete} onOpenTask={async id => {
             const next = await window.uniagent.listSessions()
             if (!next.some(session => session.id === id)) throw new Error('任务已移除，请刷新看板后重试')
             setSessions(next); handleSelect(id); setBoardReturn(true)
           }}/>
         ) : panel === 'workspace' ? (
-          <WorkspaceDetail key={browserLocation.kind === 'assistant' ? 'assistant' : browserLocation.kind + ':' + browserLocation.id} location={browserLocation} data={workspaceData} requirementsEnabled={requirementsEnabled} sessions={sidebarSessions} agents={agents} pending={pendingInteractionBySession} unread={unreadBySession} status={activityBySession} sessionsLoading={sessionsLoading} sessionsError={sessionsLoadError} onRetrySessions={async () => { const next = await window.uniagent.listSessions(); setSessions(next); setSessionsLoadError(null) }} onNavigate={openBrowser} onCreate={openNewTask} onOpenRouter={id => openPanel('router', id)} onDeleteTask={handleDelete} onOpenFile={handleOpenRequirement} onOpenDirectory={root => { setReviewOpen(false); setFileFocus({ path: '', root, requirement: true }); setOverlayCover(false); setFilesOpen(true) }} onOpenTask={async (id, seq) => {
+          <WorkspaceDetail key={browserLocation.kind === 'assistant' ? 'assistant' : browserLocation.kind + ':' + browserLocation.id} location={browserLocation} data={workspaceData} requirementsEnabled={requirementsEnabled} sessions={sidebarSessions} teamProjects={teamCatalog.projects} agents={agents} pending={pendingInteractionBySession} unread={unreadBySession} sideUnread={sideUnreadBySession} status={activityBySession} sessionsLoading={sessionsLoading} sessionsError={sessionsLoadError} onRetrySessions={async () => { const next = await window.uniagent.listSessions(); setSessions(next); setSessionsLoadError(null) }} onNavigate={openBrowser} onCreate={openNewTask} onOpenRouter={id => openPanel('router', id)} onDeleteTask={handleDelete} onOpenFile={handleOpenRequirement} onOpenDirectory={root => { setReviewOpen(false); setFileFocus({ path: '', root, requirement: true }); setOverlayCover(false); setFilesOpen(true) }} onOpenTask={async (id, seq) => {
             const next = await window.uniagent.listSessions()
             if (!next.some(session => session.id === id)) throw new Error('任务已移除，请刷新后重试')
             if (seq !== undefined) {
@@ -2442,7 +2567,7 @@ export function App(): JSX.Element {
             } else setSourceFocus(null)
             setSessions(next); handleSelect(id); setBrowserReturn(browserLocation)
           }} onManage={openSettingsCategory} notice={browserNotice} />
-        ) : panel === 'router' ? <RouterPanel focusRequestId={routerFocusRequestId} agents={agents} enabledAgentIds={enabledAgentIds} requirementsEnabled={requirementsEnabled} viewState={routerViewState} onOpenTask={handleSelect} onSettings={()=>openSettingsCategory('requirement-tasks')} onOpenFile={handleOpenFile} mergeEvent={mergeSessionEvent}/> : panel === 'history' ? (
+        ) : panel === 'router' ? <RouterPanel focusRequestId={routerFocusRequestId} onVisibleSession={setRouterVisibleSessionId} agents={agents} teams={teamCatalog.teams} teamUnavailableReasons={teamCatalog.unavailableReasons} enabledAgentIds={enabledAgentIds} requirementsEnabled={requirementsEnabled} viewState={routerViewState} onOpenTask={handleSelect} onSettings={()=>openSettingsCategory('requirement-tasks')} onManageTeams={()=>{setSettingsCategory('teams');setSettingsTeamId(undefined);openPanel('settings')}} onOpenFile={handleOpenFile} mergeEvent={mergeSessionEvent}/> : panel === 'history' ? (
           <ResumePanel
             agents={installedAgents}
             e2eFixtures={e2eFixtures}
@@ -2461,10 +2586,10 @@ export function App(): JSX.Element {
         ) : panel === 'capability-sync' ? (
           <CapabilitySyncPanel initialRequest={capabilitySyncRequest} onBack={() => { setCapabilitySyncRequest(null); openPanel(capabilitySyncReturn.current) }} />
         ) : panel === 'settings' || panel === 'settings-window' ? (
-          <SettingsPanel windowed={panel === 'settings-window'} initialCategory={settingsCategory} initialTeamId={settingsTeamId}
+          <SettingsPanel windowed={panel === 'settings-window'} initialCategory={settingsCategory} initialTeamId={settingsTeamId} initialModelSource={settingsModelSource}
             navigationKey={settingsNavigationKey}
             navigationGuard={settingsNavigationGuard}
-            onCategoryChange={category => { setSettingsCategory(category); setSettingsTeamId(undefined) }}
+            onCategoryChange={category => { setSettingsCategory(category); setSettingsTeamId(undefined); setSettingsModelSource(undefined) }}
             onSidebarShortcutsChange={setSidebarShortcuts}
             onRequirementsEnabledChange={setRequirementsEnabled}
             onSidebarStyleChange={setSpaceRequirementSidebar}
@@ -2484,10 +2609,28 @@ export function App(): JSX.Element {
             onImport={handleImport}
             onForkCross={handleCrossImport}
           />
+        ) : teamMetricsView ? (
+          <TeamMetricsBoard
+            key={`team-metrics:${teamMetricsView.projectId || 'overview'}:${teamMetricsView.view}`}
+            project={teamCatalog.projects.find(project => project.id === teamMetricsView.projectId)}
+            projectId={teamMetricsView.projectId}
+            projects={teamCatalog.projects}
+            teams={teamCatalog.teams}
+            initialView={teamMetricsView.view}
+            onBack={() => {
+              const project = teamCatalog.projects.find(item => item.id === teamMetricsView.projectId) || activeTeam
+              const returnSessionId = teamMetricsView.returnSessionId || (project ? project.memberSessions[project.team.leaderMemberId] : undefined)
+              setTeamMetricsView(null)
+              if (returnSessionId) handleSelect(returnSessionId)
+              else setActiveId(null)
+            }}
+            onOpenSession={(sessionId) => { setTeamMetricsView(null); handleSelect(sessionId) }}
+            onOpenProject={(projectId) => setTeamMetricsView(current => current ? { ...current, projectId, view: 'project' } : { projectId, view: 'project' })}
+          />
         ) : activeTeam && activeMember && activeId ? (
-          <MemberSession key={activeId} sessionId={activeId} p={activeTeam} agents={agents} sessions={runtimeSessions} events={eventsBySession[activeId] || []} loading={!eventsBySession[activeId]} onBack={() => boardReturn ? openPanel('board') : handleSelect(activeTeam.memberSessions[activeTeam.team.leaderMemberId])} onForkLatest={sessionId => setLatestSessionFork({ sessionId, action: { kind: 'same' } })} />
+          <MemberSession key={activeId} sessionId={activeId} p={activeTeam} agents={agents} sessions={runtimeSessions} events={eventsBySession[activeId] || []} loading={!eventsBySession[activeId]} onBack={() => boardReturn ? openPanel('board') : handleSelect(activeTeam.memberSessions[activeTeam.team.leaderMemberId])} onOpenTeamMetrics={() => setTeamMetricsView({ projectId: activeTeam.id, view: 'project', returnSessionId: activeId })} onForkLatest={sessionId => setLatestSessionFork({ sessionId, action: { kind: 'same' } })} />
         ) : activeSession ? (
-          <TeamSessionProvider key={activeSession.id} project={activeTeam} sessions={runtimeSessions} agents={agents} onOpenMember={handleSelect}>
+          <TeamSessionProvider key={activeSession.id} project={activeTeam} sessions={runtimeSessions} agents={agents} onOpenMember={handleSelect} onOpenMetrics={projectId => setTeamMetricsView({ projectId, view: 'project', returnSessionId: activeSession.id })}>
           <div className="session-view" ref={taskConversationRef} style={generationTaskId === activeSession.id ? { display: 'none' } : undefined} id={assistantWorkspaceOpen ? 'assistant-conversation-content' : undefined} role={assistantWorkspaceOpen ? 'tabpanel' : undefined} aria-label={assistantWorkspaceOpen ? sessionDisplayTitle(activeSession) : undefined}>
             {!assistantWorkspaceOpen && <SessionHeader
               session={activeSession}
@@ -2504,6 +2647,8 @@ export function App(): JSX.Element {
               onOpenSide={activeToolSession || activeAgent?.capabilities.sideChat !== true ? undefined : () => { comments?.close(); setOpenSubAgent(null); setSideChatOpen(true) }}
               onOpenComments={activeToolSession || !comments ? undefined : () => { setOpenSubAgent(null); setSideChatOpen(false); comments.setTab('ai'); comments.show() }}
               commentsOpen={comments?.open}
+              onOpenTeamMetrics={activeTeam ? () => setTeamMetricsView({ projectId: activeTeam.id, view: 'project', returnSessionId: activeSession.id }) : undefined}
+              teamMetricsOpen={false}
               onOpenFiles={() => { setReviewOpen(false); setFilesOpen(true) }}
               onForkLatest={currentSessionForkTargets(activeAgent, agents).length
                 ? () => setLatestSessionFork({ sessionId: activeSession.id, action: { kind: 'same' } })
@@ -2798,7 +2943,7 @@ export function App(): JSX.Element {
             }}
           />
         )}
-        {activeSession && !activeToolSession && !archivedAssistantConversation && activeAgent?.capabilities.sideChat === true && (
+        {activeSession && !activeToolSession && !archivedAssistantConversation && activeAgent?.capabilities.sideChat === true && !teamMetricsView && (
           <SideChatPanel
             key={`side:${activeSession.id}`}
             open={sideChatOpen && !panel}
@@ -2811,7 +2956,7 @@ export function App(): JSX.Element {
             onClearComments={() => clearAnnotations(`side:${activeSession.id}`)}
           />
         )}
-        {activeSession && !activeToolSession && !panel && !filesOpen && !readerEvent && <CommentPanel pending={annotationsBySession[activeSession.id] || []} />}
+        {activeSession && !activeToolSession && !panel && !teamMetricsView && !filesOpen && !readerEvent && <CommentPanel pending={annotationsBySession[activeSession.id] || []} />}
       </main>
       {commentNotice && <div className="lifecycle-progress-toast" role="status">{commentNotice}<button onClick={() => setCommentNotice('')}>关闭</button></div>}
       {!startupBlocking && startupProgress?.phase === 'failed' && (
@@ -2865,6 +3010,19 @@ export function App(): JSX.Element {
         />
       )}
       {compactFork.view}
+      {providerSwitchConfirmation && (
+        <ProviderSwitchConfirmation
+          preflight={providerSwitchConfirmation.preflight}
+          busy={providerSwitchBusy}
+          error={providerSwitchError}
+          onCancel={() => {
+            if (providerSwitchBusy) return
+            setProviderSwitchConfirmation(null)
+            setProviderSwitchError('')
+          }}
+          onConfirm={() => { void handleProviderSwitchConfirm() }}
+        />
+      )}
       {activeSession?.forkedFrom?.exportId && <button className="fork-archive-entry" onClick={() => void window.uniagent.revealForkArchive(activeSession.forkedFrom!.exportId!)}>已带入压缩后的上下文 · 查看历史资料</button>}
       {forkBusy && (
         <dialog

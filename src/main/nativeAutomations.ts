@@ -6,6 +6,8 @@ import { matchesAutomationDay, nextScheduleRuns, parseScheduleExpression, type A
 import { atomicWrite } from './projectStore'
 import { resolveUserDataHome } from './userData'
 import { automationTaskScope, mergeAutomationPatch } from '../shared/automationOwnership'
+import { defaultPermissionForAgent } from '../shared/agentChoices'
+import { migrateStoredPermissionDefaults } from './permissionDefaults'
 
 interface AutomationRuntime {
   run: (task: AutomationDetail, isCurrent: () => boolean) => Promise<Session | null>
@@ -18,21 +20,22 @@ interface AutomationRuntime {
 const BUSY = new Set<AutomationDetail['lastRunStatus']>(['running', 'awaiting-approval'])
 
 function validateInput(input: NativeAutomationInput): NativeAutomationInput {
-  if (!input || !['name', 'prompt', 'schedule', 'agentId', 'permissionMode'].every(key =>
+  if (!input || !['name', 'prompt', 'schedule', 'agentId'].every(key =>
     typeof input[key as keyof NativeAutomationInput] === 'string' && String(input[key as keyof NativeAutomationInput]).trim()) ||
     (input.model !== undefined && typeof input.model !== 'string') ||
     (input.reasoningEffort !== undefined && !ALL_EFFORTS.includes(input.reasoningEffort)) ||
     (input.dayMode !== undefined && !['all', 'workday', 'non-workday'].includes(input.dayMode))) {
     throw new Error('原生定时任务配置无效')
   }
-  if (!PERMISSION_MODE_IDS.includes(input.permissionMode)) throw new Error('权限模式无效')
+  const permissionMode = input.permissionMode ?? defaultPermissionForAgent(input.agentId)
+  if (!PERMISSION_MODE_IDS.includes(permissionMode)) throw new Error('权限模式无效')
   const taskScope = automationTaskScope(input)
   const schedule = parseScheduleExpression(input.schedule)
   if (!schedule.ok) throw new Error('请选择有效的执行计划')
   if (schedule.freq === 'once' && input.dayMode && input.dayMode !== 'all') throw new Error('一次性任务不支持工作日筛选')
   return {
     name: input.name.trim(), prompt: input.prompt.trim(), schedule: input.schedule,
-    agentId: input.agentId, taskScope, projectId: taskScope.kind === 'space' ? taskScope.projectId : undefined, permissionMode: input.permissionMode,
+    agentId: input.agentId, taskScope, projectId: taskScope.kind === 'space' ? taskScope.projectId : undefined, permissionMode,
     model: input.model || undefined, reasoningEffort: input.reasoningEffort, dayMode: input.dayMode ?? 'all'
   }
 }
@@ -69,7 +72,7 @@ export class NativeAutomations {
 
   load(): void {
     if (this.loaded) return
-    if (!existsSync(this.file)) { this.loaded = true; return }
+    if (!existsSync(this.file)) { migrateStoredPermissionDefaults(this.file, [], () => {}); this.loaded = true; return }
     let rows: unknown
     try { rows = JSON.parse(readFileSync(this.file, 'utf8')) }
     catch { throw new Error('原生定时任务文件无法读取，请检查 native-automations.json') }
@@ -108,6 +111,12 @@ export class NativeAutomations {
       if (consumed && item.status !== 'completed') { item.status = 'completed'; recovered = true }
       return item
     })
+    migrateStoredPermissionDefaults(this.file, rows, items => {
+      for (const [index, item] of items.entries()) {
+        item.permissionMode = defaultPermissionForAgent(item.agentId)
+        next[index].permissionMode = item.permissionMode
+      }
+    })
     if (recovered) atomicWrite(this.file, JSON.stringify(next, null, 2))
     this.items = next
     this.loaded = true
@@ -134,18 +143,29 @@ export class NativeAutomations {
     return structuredClone(item)
   }
 
-  update(id: string, patch: AutomationEditPatch): boolean {
+  update(id: string, patch: AutomationEditPatch, expectedUpdatedAt?: string): boolean {
     this.load()
     const current = this.items.find(item => item.id === id)
     if (!current) return false
+    if (expectedUpdatedAt !== undefined && current.updatedAt !== expectedUpdatedAt) {
+      throw new Error('定时任务已被修改，请先重新查询最新配置后再更新')
+    }
+    if (patch.status !== undefined && patch.status !== 'active' && patch.status !== 'paused') {
+      throw new Error('计划状态无效')
+    }
     const fields = validateInput(mergeAutomationPatch(current as NativeAutomationInput, patch))
     const now = Date.now()
     const changedPlan = fields.schedule !== current.schedule || fields.dayMode !== current.dayMode
-    const nextRunAt = changedPlan ? requiredNextRun(fields, now) : current.nextRunAt
+    if (patch.status !== undefined && current.status === 'completed' && !changedPlan) {
+      throw new Error('一次性任务已执行，请重新设置未来的执行时间')
+    }
+    const status = patch.status ?? (changedPlan && current.status === 'completed' ? 'active' : current.status)
+    const needsNextRun = changedPlan || (patch.status === 'active' && current.status !== 'active')
+    const nextRunAt = needsNextRun ? requiredNextRun(fields, now) : current.nextRunAt
     // Multiple edits can share one millisecond; pending work still needs a new revision.
     this.commit(this.items.map(item => item.id === id ? {
       ...item, ...fields, updatedAt: String(Math.max(now, (Number(current.updatedAt) || 0) + 1)),
-      status: changedPlan && item.status === 'completed' ? 'active' : item.status, nextRunAt
+      status, nextRunAt
     } : item))
     return true
   }
@@ -164,9 +184,13 @@ export class NativeAutomations {
     return true
   }
 
-  delete(id: string): boolean {
+  delete(id: string, expectedUpdatedAt?: string): boolean {
     this.load()
-    if (!this.items.some(item => item.id === id)) return false
+    const current = this.items.find(item => item.id === id)
+    if (!current) return false
+    if (expectedUpdatedAt !== undefined && current.updatedAt !== expectedUpdatedAt) {
+      throw new Error('定时任务已被修改，请先重新查询最新配置后再删除')
+    }
     this.commit(this.items.filter(item => item.id !== id))
     return true
   }

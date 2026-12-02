@@ -8,6 +8,7 @@ import {
   openSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeSync
 } from 'node:fs'
@@ -28,6 +29,7 @@ import type {
   UASubAgent,
   UAEvent
 } from '../shared/types'
+import { USER_INTERRUPTION_REASON, RESTART_INTERRUPTION_REASON, nativeIdentityString, sanitizeTurnInterruption } from '../shared/turnInterruption'
 import { resolveUserDataHome } from './userData.ts'
 import { PERMISSION_MODE_IDS } from '../shared/types'
 import { parseAgentRole } from './roleStore.ts'
@@ -35,6 +37,21 @@ import { parseSessionWorktree } from './worktreeService.ts'
 import { parseSessionPromptContext } from '../shared/promptContext'
 import { parseNativeThreadAction } from '../shared/nativeCapabilities'
 import { sanitizeZCodeSelection, sanitizeZCodeState } from './zcode/store'
+import type { ProviderSwitchHandoff } from '../shared/providerSwitch'
+
+function validProviderSwitchHandoff(value: unknown): ProviderSwitchHandoff | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const row = value as Record<string, unknown>
+  if (typeof row.sessionId !== 'string' || !row.sessionId || typeof row.nativeId !== 'string' || !row.nativeId ||
+      typeof row.title !== 'string' || typeof row.content !== 'string' || !row.content.trim() ||
+      !Number.isSafeInteger(row.createdAt)) return undefined
+  const targetNativeId = typeof row.targetNativeId === 'string' && row.targetNativeId ? row.targetNativeId : undefined
+  const nativeSessionIds = Array.isArray(row.nativeSessionIds) && row.nativeSessionIds.length &&
+    row.nativeSessionIds.every(item => typeof item === 'string' && item)
+    ? row.nativeSessionIds as string[] : undefined
+  return { sessionId: row.sessionId, nativeId: row.nativeId, title: row.title, content: row.content,
+    createdAt: row.createdAt as number, ...(targetNativeId ? { targetNativeId } : {}), ...(nativeSessionIds ? { nativeSessionIds } : {}) }
+}
 
 /**
  * Persists UniAgent's own session metadata to disk (Doc2 需求 3.1) so the
@@ -45,15 +62,30 @@ import { sanitizeZCodeSelection, sanitizeZCodeState } from './zcode/store'
  * re-read from the native rollout on demand to avoid duplicate storage and
  * unbounded growth.
  */
+export interface SessionStoreOptions {
+  /**
+   * Coalesce best-effort metadata writes within this window instead of rewriting
+   * the whole session list synchronously on every status/title update. Durable
+   * paths still use `saveOrThrow` and immediately flush the pending snapshot.
+   */
+  saveDebounceMs?: number
+}
+
 export class SessionStore {
   private file: string
   private sideChatsFile: string
   private ready = false
+  private readonly saveDebounceMs: number
+  private pendingSave?: Session[]
+  private pendingIdentity?: string
+  private saveTimer?: ReturnType<typeof setTimeout>
 
   constructor(
     fileOverride?: string,
-    private readonly normalizeConfig?: (config: SessionConfig) => SessionConfig
+    private readonly normalizeConfig?: (config: SessionConfig) => SessionConfig,
+    options: SessionStoreOptions = {}
   ) {
+    this.saveDebounceMs = Math.max(0, options.saveDebounceMs ?? 0)
     // `app` is unavailable in headless tests; allow an explicit override.
     this.file = fileOverride || join(resolveUserDataHome(), 'sessions.json')
     this.sideChatsFile = basename(this.file) === 'sessions.json'
@@ -111,8 +143,32 @@ export class SessionStore {
     }
   }
 
-  /** Persist the full session list (metadata only). */
+  /** Persist the full session list (metadata only), coalescing bursts when configured. */
   save(sessions: Session[]): void {
+    if (this.saveDebounceMs <= 0) { this.writeBestEffort(sessions); return }
+    this.pendingSave = sessions
+    // Remember which file version this snapshot was based on: if another writer
+    // replaces sessions.json before our window elapses, that commit wins.
+    this.pendingIdentity = fileIdentity(this.file)
+    if (this.saveTimer) return
+    this.saveTimer = setTimeout(() => { this.saveTimer = undefined; this.flush() }, this.saveDebounceMs)
+    this.saveTimer.unref?.()
+  }
+
+  /** Write any coalesced snapshot now (quit, or a durability-sensitive caller). */
+  flush(): void {
+    if (this.saveTimer) clearTimeout(this.saveTimer)
+    this.saveTimer = undefined
+    const sessions = this.pendingSave
+    const identity = this.pendingIdentity
+    this.pendingSave = undefined
+    this.pendingIdentity = undefined
+    if (!sessions) return
+    if (identity !== fileIdentity(this.file)) return
+    this.writeBestEffort(sessions)
+  }
+
+  private writeBestEffort(sessions: Session[]): void {
     this.ensureDir()
     try {
       this.saveOrThrow(sessions)
@@ -129,6 +185,12 @@ export class SessionStore {
     this.ensureDir()
     const meta = sessions.map(serializeSession)
     atomicWriteFileSync(this.file, JSON.stringify(meta, null, 2))
+    // Only a committed durable write supersedes the deferred best-effort snapshot;
+    // a failed serialization/write keeps it so the earlier valid metadata is not lost.
+    if (this.saveTimer) clearTimeout(this.saveTimer)
+    this.saveTimer = undefined
+    this.pendingSave = undefined
+    this.pendingIdentity = undefined
   }
 
   loadSideChats(): PersistedSideChat[] {
@@ -225,7 +287,11 @@ function serializeSession(s: Session): Record<string, unknown> {
   return {
     id: s.id,
     ...(s.taskRegistration ? { taskRegistration: s.taskRegistration } : {}),
-    ...(s.teamBinding ? { teamBinding: s.teamBinding } : {}),
+    ...(s.teamBinding ? { teamBinding: {
+      teamProjectId: s.teamBinding.teamProjectId,
+      memberId: s.teamBinding.memberId,
+      ...(s.teamBinding.isLeader === true ? { isLeader: true } : {})
+    } } : {}),
     title: s.title,
     ...(s.worktreeTask ? { worktreeTask: s.worktreeTask } : {}),
     ...(s.worktreeTaskError ? { worktreeTaskError: s.worktreeTaskError } : {}),
@@ -236,6 +302,7 @@ function serializeSession(s: Session): Record<string, unknown> {
     nativeSessionId: s.nativeSessionId,
     ...(s.promptContext ? { promptContext: s.promptContext } : {}),
     ...(s.initialRequirementContext ? { initialRequirementContext: s.initialRequirementContext } : {}),
+    ...(s.providerSwitchHandoff ? { providerSwitchHandoff: s.providerSwitchHandoff } : {}),
     ...(zcodeState ? { zcodeState } : {}),
     ...(s.zcodeStateInvalid ? { zcodeStateInvalid: true as const } : {}),
     ...(s.pendingClaudeFork ? { pendingClaudeFork: s.pendingClaudeFork } : {}),
@@ -378,7 +445,8 @@ function parseSessionRow(
   const title = value.title
   if (typeof title !== 'string') return undefined
   const teamBinding = value.teamBinding
-  if (teamBinding !== undefined && (!isRecord(teamBinding) || !isNonEmptyString(teamBinding.teamProjectId) || !isNonEmptyString(teamBinding.memberId))) return undefined
+  if (teamBinding !== undefined && (!isRecord(teamBinding) || !isNonEmptyString(teamBinding.teamProjectId) || !isNonEmptyString(teamBinding.memberId)
+    || teamBinding.isLeader !== undefined && typeof teamBinding.isLeader !== 'boolean')) return undefined
 
   const parsedConfig = parseSessionConfig(value.config)
   if (!parsedConfig) return undefined
@@ -430,12 +498,24 @@ function parseSessionRow(
   const importMode = sanitizeImportMode(value.importMode)
   const forkedFrom = sanitizeForkedFrom(value.forkedFrom)
   const agentContract = sanitizeAgentContract(value.agentContract)
-  const pendingQueue = sanitizePendingQueue(value.pendingQueue, true, ['kimi', 'deepseek', 'grok', 'zcode'].includes(config.agentId))
+  const pendingQueue = sanitizePendingQueue(value.pendingQueue, true, ['kimi', 'deepseek', 'grok', 'zcode', 'antigravity', 'stepcode'].includes(config.agentId))
   if (config.agentId === 'zcode') for (const item of pendingQueue) {
     const receipt = zcodeState?.deliveries.filter(record => record.queueItemId === item.id).at(-1)
     item.deliveryUncertain = zcodeStateInvalid || !!receipt && ['sent', 'acknowledged', 'uncertain', 'observed'].includes(receipt.phase) || undefined
   }
   const submittedUserMessages = sanitizeSubmittedUserMessages(value.submittedUserMessages)
+  // No turn survives a process restart, so a persisted in-flight status means the
+  // previous process died mid-turn. Record why that turn never finished before
+  // normalizeStatus() erases the evidence, so the restored timeline can fold it
+  // and explain the reason in the reply body instead of reopening a live turn.
+  if (status === 'running' || status === 'awaiting-approval' || status === 'cancelling') {
+    const pendingMessage = submittedUserMessages.findLast(item => !item.appendedToTurn)
+    if (pendingMessage && pendingMessage.completedAt === undefined && !pendingMessage.interruption) {
+      pendingMessage.interruption = status === 'cancelling'
+        ? { kind: 'user', reason: USER_INTERRUPTION_REASON }
+        : { kind: 'unexpected', reason: RESTART_INTERRUPTION_REASON }
+    }
+  }
   const worktreeTask = parseWorktreeTask(value.worktreeTask)
   const pendingWorktree = !!config.worktree && !!worktreeTask && !submittedUserMessages.length && !pendingQueue.length
   if (config.worktree?.state === 'creating' && !nativeSessionId) {
@@ -466,7 +546,11 @@ function parseSessionRow(
     id,
     ...(taskRegistration ? { taskRegistration } : {}),
     title,
-    ...(teamBinding ? { teamBinding: { teamProjectId: teamBinding.teamProjectId as string, memberId: teamBinding.memberId as string } } : {}),
+    ...(teamBinding ? { teamBinding: {
+      teamProjectId: teamBinding.teamProjectId as string,
+      memberId: teamBinding.memberId as string,
+      ...(teamBinding.isLeader === true ? { isLeader: true } : {})
+    } } : {}),
     config,
     // No turn can survive a process restart, so nothing is "running".
     status: zcodeStateInvalid ? 'error' : taskRegistration?.phase === 'provisioning' && !nativeSessionId || pendingWorktree || config.worktree && config.worktree.state !== 'ready' && !nativeSessionId ? 'draft' : normalizeStatus(status),
@@ -476,6 +560,7 @@ function parseSessionRow(
     ...(nativeSessionId === undefined ? {} : { nativeSessionId }),
     ...(parseSessionPromptContext(value.promptContext) ? { promptContext: parseSessionPromptContext(value.promptContext) } : {}),
     ...(typeof value.initialRequirementContext === 'string' ? { initialRequirementContext: value.initialRequirementContext } : {}),
+    ...(validProviderSwitchHandoff(value.providerSwitchHandoff) ? { providerSwitchHandoff: validProviderSwitchHandoff(value.providerSwitchHandoff) } : {}),
     ...(zcodeState ? { zcodeState } : {}),
     ...(zcodeStateInvalid ? { zcodeStateInvalid: true as const } : {}),
     ...(pendingClaudeFork ? { pendingClaudeFork } : {}),
@@ -603,9 +688,14 @@ function sanitizeSubmittedUserMessages(value: unknown): SubmittedUserMessage[] {
     const attachments = sanitizeAttachments(candidate.attachments)
     if (attachments === INVALID_OPTIONAL_FIELD) continue
     const nativeContext = sanitizeNativeContext(candidate.nativeContext)
+    const interruption = sanitizeTurnInterruption(candidate.interruption)
+    const nativeTurnId = nativeIdentityString(candidate.nativeTurnId)
+    const sourceCommandId = nativeIdentityString(candidate.sourceCommandId)
     messages.push({
       type: candidate.type,
       ...(typeof candidate.routedInputId === 'string' && /^[a-f0-9-]{36}$/i.test(candidate.routedInputId) ? { routedInputId: candidate.routedInputId } : {}),
+      ...(nativeTurnId ? { nativeTurnId } : {}),
+      ...(sourceCommandId ? { sourceCommandId } : {}),
       ...(candidate.appendedToTurn === true ? { appendedToTurn: true } : {}),
       ...(candidate.source === 'feishu' || candidate.source === 'weixin' || candidate.source === 'app' || candidate.source === 'mcp'
         ? { source: candidate.source }
@@ -615,11 +705,15 @@ function sanitizeSubmittedUserMessages(value: unknown): SubmittedUserMessage[] {
       ...(typeof candidate.assistantText === 'string' && candidate.assistantText.length <= 65536 ? { assistantText: candidate.assistantText } : {}),
       ...(typeof candidate.assistantMessageId === 'string' && /^[\w-]{1,100}$/.test(candidate.assistantMessageId) ? { assistantMessageId: candidate.assistantMessageId } : {}),
       acceptedAt: candidate.acceptedAt as number,
+      ...(Number.isSafeInteger(candidate.completedAt) && (candidate.completedAt as number) >= (candidate.acceptedAt as number)
+        ? { completedAt: candidate.completedAt as number }
+        : {}),
       ...(typeof candidate.automaticRecovery === 'string' && candidate.automaticRecovery.length <= 150 ? { automaticRecovery: candidate.automaticRecovery } : {}),
       ...(candidate.command === undefined ? {} : { command: candidate.command }),
       ...sanitizeBubbleInput(candidate),
       ...(attachments === undefined ? {} : { attachments }),
-      ...(nativeContext === undefined ? {} : { nativeContext })
+      ...(nativeContext === undefined ? {} : { nativeContext }),
+      ...(interruption === undefined ? {} : { interruption })
     })
   }
   return messages.slice(-MAX_SUBMITTED_USER_MESSAGES)
@@ -1056,6 +1150,16 @@ function sanitizeAgentContract(value: unknown): SessionAgentContract | undefined
   const currentPermissionMode = value.currentPermissionMode
   if (currentPermissionMode !== undefined && !isPermissionMode(currentPermissionMode)) return undefined
 
+  const commandDetails = Array.isArray(value.commandDetails)
+    ? value.commandDetails.flatMap((entry) => {
+        if (!isRecord(entry) || !isNonEmptyString(entry.name)) return []
+        const description = typeof entry.description === 'string' && entry.description.trim()
+          ? entry.description.trim().slice(0, 400)
+          : undefined
+        return [{ name: entry.name.trim(), ...(description ? { description } : {}) }]
+      })
+    : undefined
+
   return {
     models,
     ...(currentModelId === undefined ? {} : { currentModelId }),
@@ -1082,6 +1186,7 @@ function sanitizeAgentContract(value: unknown): SessionAgentContract | undefined
     ...(typeof value.additionalDirectoriesNew === 'boolean' ? { additionalDirectoriesNew: value.additionalDirectoriesNew } : {}),
     ...(typeof value.additionalDirectoriesResume === 'boolean' ? { additionalDirectoriesResume: value.additionalDirectoriesResume } : {}),
     commands: [...value.commands],
+    ...(commandDetails?.length ? { commandDetails } : {}),
     ...(Array.isArray(value.collaborationModes)
       ? { collaborationModes: [...new Set(value.collaborationModes)] }
       : {})
@@ -1186,4 +1291,14 @@ function normalizeStatus(status: Session['status']): Session['status'] {
     return 'idle'
   }
   return status || 'idle'
+}
+
+/** Cheap version token for the persisted file, used to avoid clobbering another writer. */
+function fileIdentity(file: string): string | undefined {
+  try {
+    const stat = statSync(file)
+    return `${stat.ino}:${stat.mtimeMs}:${stat.size}`
+  } catch {
+    return undefined
+  }
 }

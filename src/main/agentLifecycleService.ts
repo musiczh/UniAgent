@@ -12,9 +12,13 @@ import { updateDeepSeekRuntime } from './deepseekService.ts'
 import { compareSemver, parseSemver } from './semver.ts'
 import { nativeCredentialEnv } from './agentSetupCredentials.ts'
 import { checkZCodeUpdate, getZCodeUpdateSource, updateZCodeRuntime } from './zcode/updater'
+import { latestAntigravityVersion } from './antigravityService.ts'
+import { latestStepCodeVersion, updateStepCode } from './stepcode/service.ts'
 
-type CommandAdapterId = 'codex' | 'traex' | 'claude' | 'grok' | 'kimi' | 'deepseek' | 'mcode' | 'qoder'
-type AdapterId = CommandAdapterId | 'zcode'
+type CommandAdapterId = 'codex' | 'traex' | 'claude' | 'grok' | 'kimi' | 'deepseek' | 'mcode' | 'qoder' | 'antigravity'
+// Adapters whose check/update is driven by a service instead of a CLI command
+// table, so they stay out of `COMMANDS` (and its whitelist).
+type AdapterId = CommandAdapterId | 'zcode' | 'stepcode'
 type CommandSpec = { args: readonly string[]; timeoutMs: number; cwd?: string; env?: NodeJS.ProcessEnv }
 type RunResult = { code: number; stdout: string; stderr: string; timedOut?: boolean }
 export type DeepSeekUpdater = (version?: string) => Promise<RunResult>
@@ -29,6 +33,10 @@ export interface StartupDetection {
 }
 
 const COMMANDS: Record<CommandAdapterId, { auth: CommandSpec; health: CommandSpec; checkUpdate: CommandSpec; update: CommandSpec }> = {
+  antigravity: {
+    auth: { args: ['--version'], timeoutMs: 8000 }, health: { args: ['--version'], timeoutMs: 8000 },
+    checkUpdate: { args: [], timeoutMs: 20_000 }, update: { args: ['update'], timeoutMs: 300_000 }
+  },
   codex: {
     auth: { args: ['login', 'status'], timeoutMs: 8000 },
     health: { args: ['--version'], timeoutMs: 8000 },
@@ -93,7 +101,7 @@ const defaultRunner: LifecycleRunner = (bin, spec) => new Promise((resolve) => {
 })
 
 function adapterFor(agent: AgentDef): AdapterId | undefined {
-  return agent.adapter === 'codex' || agent.adapter === 'traex' || agent.adapter === 'claude' || agent.adapter === 'grok' || agent.adapter === 'kimi' || agent.adapter === 'deepseek' || agent.adapter === 'mcode' || agent.adapter === 'zcode' || agent.adapter === 'qoder'
+  return agent.adapter === 'codex' || agent.adapter === 'traex' || agent.adapter === 'claude' || agent.adapter === 'grok' || agent.adapter === 'kimi' || agent.adapter === 'deepseek' || agent.adapter === 'mcode' || agent.adapter === 'zcode' || agent.adapter === 'qoder' || agent.adapter === 'antigravity' || agent.adapter === 'stepcode'
     ? agent.adapter : undefined
 }
 
@@ -212,7 +220,7 @@ function updateFailure(adapter: AdapterId, result: RunResult): string {
   if (result.timedOut) return '更新超时，请重试'
   const text = `${result.stdout} ${result.stderr}`
   if (adapter === 'claude' && /\bENOTEMPTY\b/i.test(text)) return 'Claude 更新目录存在旧版残留，自动隔离失败，请重试'
-  if ((adapter === 'deepseek' || adapter === 'zcode') && result.stderr.trim()) return result.stderr.trim().split('\n')[0]
+  if ((adapter === 'deepseek' || adapter === 'zcode' || adapter === 'stepcode') && result.stderr.trim()) return result.stderr.trim().split('\n')[0]
   return '更新失败'
 }
 
@@ -486,7 +494,7 @@ export class AgentLifecycleService extends EventEmitter {
     // Grok authentication and protocol health are established by the ACP
     // initialize + session/new probe. There is no non-interactive login-status
     // command, so lifecycle verification must not invoke the interactive login.
-    if (agent.adapter === 'grok' || agent.adapter === 'kimi' || agent.adapter === 'deepseek' || agent.adapter === 'mcode' || agent.adapter === 'qoder') {
+    if (agent.adapter === 'grok' || agent.adapter === 'kimi' || agent.adapter === 'deepseek' || agent.adapter === 'mcode' || agent.adapter === 'qoder' || agent.adapter === 'antigravity' || agent.adapter === 'stepcode') {
       const updateHelp = agent.adapter === 'kimi'
         ? await this.runner(agent.bin, { args: ['upgrade', '--help'], timeoutMs: 8000, cwd: tmpdir() })
         : undefined
@@ -503,7 +511,9 @@ export class AgentLifecycleService extends EventEmitter {
       }
     }
     const adapter = adapterFor(agent)
-    if (!adapter || adapter === 'zcode') return {
+    // StepCode is verified by the Step RPC probe above; it has no CLI command
+    // table, exactly like ZCode.
+    if (!adapter || adapter === 'zcode' || adapter === 'stepcode') return {
       availability: 'unhealthy', auth: 'unknown', health: 'unhealthy', updateStatus: 'idle',
       message: '不支持的 Agent 适配器', checkedAt
     }
@@ -608,24 +618,28 @@ export class AgentLifecycleService extends EventEmitter {
       if (!silent) this.progress(agentId, lifecycle.updateStatus === 'failed' ? 'failed' : 'completed', lifecycle.message || '检查更新完成', updated)
       return updated
     }
-    const result = await this.runner(checkExecutable(adapter, agent), COMMANDS[adapter].checkUpdate)
+    const result = adapter === 'antigravity'
+      ? await latestAntigravityVersion().then(version => ({ code: 0, stdout: JSON.stringify(version), stderr: '' })).catch(() => ({ code: 1, stdout: '', stderr: '' }))
+      : adapter === 'stepcode'
+        ? await latestStepCodeVersion().then(version => ({ code: 0, stdout: JSON.stringify(version), stderr: '' }), () => ({ code: 1, stdout: '', stderr: '' }))
+        : await this.runner(checkExecutable(adapter, agent), COMMANDS[adapter].checkUpdate)
     if (generation !== this.detectGeneration || detectionVersion !== this.detectionVersions.get(agentId)) return this.requireAgent(agentId)
     const parsedGrok = adapter === 'grok' && result.code === 0 ? grokUpdateVersions(result.stdout) : undefined
     const parsedKimi = adapter === 'kimi' && result.code === 0 ? kimiUpdateVersions(result.stdout) : undefined
     const parsedQoder = adapter === 'qoder' && result.code === 0 ? qoderUpdateVersions(result.stdout, agent.version) : undefined
-    const parsedRegistry = (adapter === 'codex' || adapter === 'claude' || adapter === 'deepseek' || adapter === 'mcode') && result.code === 0
+    const parsedRegistry = (adapter === 'codex' || adapter === 'claude' || adapter === 'deepseek' || adapter === 'mcode' || adapter === 'antigravity' || adapter === 'stepcode') && result.code === 0
       ? registryVersionText(result.stdout)
       : undefined
     const parsedOutput = adapter === 'grok' || adapter === 'kimi' || adapter === 'qoder'
       ? !!(parsedGrok || parsedKimi || parsedQoder)
-      : adapter === 'codex' || adapter === 'claude' || adapter === 'deepseek' || adapter === 'mcode'
+      : adapter === 'codex' || adapter === 'claude' || adapter === 'deepseek' || adapter === 'mcode' || adapter === 'antigravity' || adapter === 'stepcode'
         ? !!parsedRegistry
         : true
     const current = parsedGrok?.current || parsedKimi?.current || parsedQoder?.current || versionText(agent.lifecycle?.currentVersion || '') || versionText(agent.version || '')
     const text = `${result.stdout} ${result.stderr}`
     const available = adapter === 'grok' || adapter === 'kimi' || adapter === 'qoder'
       ? parsedGrok?.latest || parsedKimi?.latest || parsedQoder?.latest
-      : adapter === 'codex' || adapter === 'claude' || adapter === 'deepseek' || adapter === 'mcode'
+      : adapter === 'codex' || adapter === 'claude' || adapter === 'deepseek' || adapter === 'mcode' || adapter === 'antigravity' || adapter === 'stepcode'
         ? parsedRegistry
         : latestVersionText(text)
     const updateAvailable = compareSemver(available, current) === 1 ||
@@ -724,6 +738,12 @@ export class AgentLifecycleService extends EventEmitter {
       // DeepSeek Harness 没有自带的自更新命令；更新就是把 UniAgent 托管的
       // runtime 重新安装到 UniAgent 已验证的 registry 版本。
       result = await this.deepseekUpdate(agent.lifecycle?.availableVersion)
+    } else if (adapter === 'stepcode') {
+      // `step update` replaces the shared native installation in place.
+      result = await updateStepCode().then(
+        () => ({ code: 0, stdout: '', stderr: '' }),
+        error => ({ code: 1, stdout: '', stderr: error instanceof Error ? error.message : '' })
+      )
     } else {
       let update: UpdateCommand = { bin: agent.bin, spec: COMMANDS[adapter].update }
       if (adapter === 'claude') {
@@ -763,7 +783,7 @@ export class AgentLifecycleService extends EventEmitter {
       throw new Error(message)
     }
     const currentVersion = verified.lifecycle.currentVersion
-    if ((adapter === 'codex' || adapter === 'kimi' || adapter === 'deepseek' || adapter === 'mcode') && compareSemver(currentVersion, agent.lifecycle.availableVersion) === -1 ||
+    if ((adapter === 'codex' || adapter === 'kimi' || adapter === 'deepseek' || adapter === 'mcode' || adapter === 'stepcode') && compareSemver(currentVersion, agent.lifecycle.availableVersion) === -1 ||
       adapter === 'kimi' && currentVersion !== updatedKimiVersion) {
       const message = `更新未生效，当前版本仍为 ${currentVersion}${adapter === 'kimi' ? '；如另有 Kimi 服务运行，请结束其任务并重启该服务后刷新状态' : ''}`
       const failed = this.replace({ ...verified, lifecycle: {

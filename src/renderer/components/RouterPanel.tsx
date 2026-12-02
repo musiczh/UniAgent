@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MutableRefObject } from 'react'
 import type { AgentDef, Session, UAEvent } from '@shared/types'
+import type { TeamDefinition } from '@shared/teamTypes'
 import { isSessionBusy } from '@shared/sessionStatus'
 import { mergeHydratedEvents } from '@shared/eventSnapshots'
 import { DEFAULT_ROUTER_CONFIG, compareRouterQueue, routerAssignmentCall, routerRequestInSession, type RouterSnapshot, type RouterConversationSession, type RouterRequest } from '@shared/router'
@@ -23,7 +24,7 @@ export interface RouterPanelViewState {
   segments: RouterConversationSession[]
 }
 
-export function RouterPanel({agents,enabledAgentIds,requirementsEnabled,focusRequestId,onOpenTask,onSettings,onOpenFile,mergeEvent,viewState}:{agents:AgentDef[];enabledAgentIds?:string[];requirementsEnabled?:boolean;focusRequestId?:string;onOpenTask:(id:string)=>void;onSettings:()=>void;onOpenFile?:(path:string,line?:number)=>void;mergeEvent:(events:UAEvent[],event:UAEvent)=>UAEvent[];viewState?:MutableRefObject<RouterPanelViewState|undefined>}):JSX.Element {
+export function RouterPanel({agents,teams,teamUnavailableReasons,enabledAgentIds,requirementsEnabled,focusRequestId,onOpenTask,onSettings,onManageTeams,onOpenFile,mergeEvent,viewState,onVisibleSession}:{agents:AgentDef[];teams?:TeamDefinition[];teamUnavailableReasons?:Record<string,string>;enabledAgentIds?:string[];requirementsEnabled?:boolean;focusRequestId?:string;onOpenTask:(id:string)=>void;onSettings:()=>void;onManageTeams?:()=>void;onOpenFile?:(path:string,line?:number)=>void;mergeEvent:(events:UAEvent[],event:UAEvent)=>UAEvent[];viewState?:MutableRefObject<RouterPanelViewState|undefined>;onVisibleSession?:(sessionId:string|null)=>void}):JSX.Element {
   const [snapshot,setSnapshot]=useState(viewState?.current?.snapshot),[session,setSession]=useState(viewState?.current?.session),[events,setEvents]=useState<UAEvent[]>(viewState?.current?.events||[]),[error,setError]=useState('')
   const sessionRef=useRef(session),alive=useRef(true)
   const requestDockRef=useRef<HTMLDivElement>(null)
@@ -74,6 +75,14 @@ export function RouterPanel({agents,enabledAgentIds,requirementsEnabled,focusReq
   useEffect(()=>{
     if(viewState)viewState.current={snapshot,session,events,history,segments}
   },[viewState,snapshot,session,events,history,segments])
+  // The panel renders its own router conversation (or a history detail); report the
+  // transcript actually on screen so its stream stays real-time instead of being
+  // treated as a background session.
+  const visibleSessionCallback=useRef(onVisibleSession)
+  visibleSessionCallback.current=onVisibleSession
+  const visibleTranscriptId=detail?(detailSessionId??null):(session?.id??null)
+  useEffect(()=>{visibleSessionCallback.current?.(visibleTranscriptId)},[visibleTranscriptId])
+  useEffect(()=>()=>{visibleSessionCallback.current?.(null)},[])
   const refresh=useCallback(async()=>{
     const version=++refreshing.current
     try{const next=await window.uniagent.getRouterSnapshot();if(alive.current&&version===refreshing.current)setSnapshot(current=>{
@@ -206,8 +215,8 @@ export function RouterPanel({agents,enabledAgentIds,requirementsEnabled,focusReq
         focusSeq={detailLocated?undefined:detailInput?.seq} onFocusLocated={()=>setDetailLocated(true)} onJumpToSession={onOpenTask} onOpenFile={onOpenFile}/>
     </div>}
     <div className="router-list-view" hidden={!!detail} ref={listRef}>
-    {unavailable?<div className="router-unavailable"><div className={`router-disabled ${requests.length?'has-requests':''}`}><h2>{snapshot!.config.enabled?'正在准备 RouterAgent…':'RouterAgent 尚未启用'}</h2><p>{snapshot!.reason||'配置一个可用的 Agent 后启用，新的自动归属输入会在这里排队，分配记录保存在同一段对话中。'}</p><button type="button" className="set-mini-btn primary" onClick={onSettings}><UiIcon name="settings" size={14}/>前往配置</button></div>{requests.flatMap(routerCardViews).map(view=><RouterAssignmentCard key={view.key} request={view.request} clarification={view.clarification} agents={agents} resolve={resolve} openTask={onOpenTask}/>)}</div>:
-      <RouterAssignmentContext.Provider value={{requests,sessionIds:segments.map(row=>row.sessionId),agents,resolve,openTask:onOpenTask}}>
+    {unavailable?<div className="router-unavailable"><div className={`router-disabled ${requests.length?'has-requests':''}`}><h2>{snapshot!.config.enabled?'正在准备 RouterAgent…':'RouterAgent 尚未启用'}</h2><p>{snapshot!.reason||'配置一个可用的 Agent 后启用，新的自动归属输入会在这里排队，分配记录保存在同一段对话中。'}</p><button type="button" className="set-mini-btn primary" onClick={onSettings}><UiIcon name="settings" size={14}/>前往配置</button></div>{requests.flatMap(routerCardViews).map(view=><RouterAssignmentCard key={view.key} request={view.request} clarification={view.clarification} agents={agents} teams={teams} resolve={resolve} openTask={onOpenTask}/>)}</div>:
+      <RouterAssignmentContext.Provider value={{requests,sessionIds:segments.map(row=>row.sessionId),agents,teams,resolve,openTask:onOpenTask}}>
         <SessionConversation sessionId={session?.id||'router-pending'} events={conversationEvents} status={session?.status||'idle'} loading={!session&&!localInputs.length&&!loadError} loadError={!session?loadError:undefined} onRetryLoad={()=>setHistoryRetry(value=>value+1)} onJumpToSession={onOpenTask} onOpenFile={onOpenFile} focusRouterRequestId={focusedRequest?.requestId}
           requestDockRef={requestDockRef} onRespond={async(requestId,answer)=>{if(!session||sessionRef.current?.id!==session.id)throw new Error('Router 会话已切换，请重新打开提问后回答');await window.uniagent.respondRequest(session.id,requestId,answer)}}
           beforeConversation={previousConversation}
@@ -223,7 +232,7 @@ export function RouterPanel({agents,enabledAgentIds,requirementsEnabled,focusReq
         <TurnStatusBar events={conversationEvents} status={session?.status||'idle'}/>
         {session&&isSessionBusy(session.status)&&<button type="button" aria-label="停止当前分配" onClick={()=>{void window.uniagent.interruptRouter().catch(reason=>setError(String(reason)))}}><span aria-hidden="true"/>停止当前分配</button>}
       </div>
-      {snapshot&&<NewTaskPanel agents={agents} enabledAgentIds={enabledAgentIds} requirementsEnabled={requirementsEnabled} routerMode={snapshot} onRouterSubmitted={()=>void refresh()} onOpenSettings={onSettings}/>}
+      {snapshot&&<NewTaskPanel agents={agents} teams={teams} teamUnavailableReasons={teamUnavailableReasons} onManageTeams={onManageTeams} enabledAgentIds={enabledAgentIds} requirementsEnabled={requirementsEnabled} routerMode={snapshot} onRouterSubmitted={()=>void refresh()} onOpenSettings={onSettings}/>}
     </>}
   </div>
 }

@@ -64,7 +64,7 @@ export function ModelSwitchCard({ ev }: { ev: UAEvent }): JSX.Element {
 
   const process = <>
     <div className="ms-steps">
-      {showCompactStep && <StepRow state={compactState}>压缩上下文，适配目标模型容量</StepRow>}
+      {showCompactStep && <StepRow state={compactState}>由源模型压缩上下文，适配目标模型容量</StepRow>}
       <StepRow state={applyState}>应用新模型并恢复会话</StepRow>
     </div>
     {hints.length > 0 && (

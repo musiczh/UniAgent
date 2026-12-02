@@ -40,11 +40,11 @@ const blocked = teamSessionEvents(pendingProject, 'leader', [native[0], question
 assert.equal(blocked.filter(event => event.type === 'approval_request').length, 1, 'persisted team questions must not be duplicated by timeline metadata')
 assert.equal(blocked.find(event => event.type === 'approval_request')!.payload.id, 'team-question:decision', 'the canonical question retains its event identity')
 assert.equal(blocked.find(event => event.type === 'approval_request')!.payload.method, 'team/askUser')
-assert.deepEqual(blocked.filter(event => event.payload.kind === 'team_delivery_notice').map(event => event.payload.attempt), [1], 'only deliveries preceding the pending question are shown')
-assert.equal(blocked.at(-1)!.payload.teamInteractionId, decision.id, 'the pending question remains the last visible interaction')
+assert.deepEqual(blocked.filter(event => event.payload.kind === 'team_delivery_notice').map(event => event.payload.attempt), [1, 2], 'deliveries are no longer deferred behind a team question')
+assert.equal(blocked.find(event => event.payload.teamInteractionId === decision.id)!.payload.teamQuestion, true, 'historical leader questions still render read-only')
 const answeredProject = { ...pendingProject, interactions: [{ ...decision, state: 'answered', revision: 2, answer: { answers: { scope: { answers: ['All'] } } } }] }
 const answered = teamSessionEvents(answeredProject, 'leader', [native[0], questionEvent])
-assert.equal(answered.filter(event => event.payload.kind === 'team_delivery_notice').length, 2, 'answering releases the deferred delivery')
+assert.equal(answered.filter(event => event.payload.kind === 'team_delivery_notice').length, 2, 'answered questions keep both delivery notices')
 assert.equal(answered.find(event => event.type === 'approval_request')!.state, 'success')
 const waitingEvents = [native[0], event(4, 'turn_completed', {}), event(6, 'turn_completed', {}), event(8, 'turn_completed', {})]
 const waiting = teamSessionEvents(project, 'leader', waitingEvents).filter(e => e.payload.kind === 'team_wait')

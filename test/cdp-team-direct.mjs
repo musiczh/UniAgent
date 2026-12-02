@@ -100,7 +100,11 @@ try {
   const prompt = '这是直接消息端到端验收。请先 get_team_context，再给 memberId=worker 派一个任务：用 shell 执行 sleep 90 保持当前回合，然后报告是否收到 DIRECT_SCOPE_42。派单后读取上下文，在 worker 仍运行时用 Agent 原生提问能力询问 scope：本轮约束是什么？随后结束 Leader 当前轮。用户回答会由原生提问事件恢复当前 Session。收到答案后，读取当前 assignmentId 和 attempt，调用 send_team_message，requestId=scope-confirmed，message=用户回答中的 DIRECT_SCOPE_42 约束。只能直接发送一次，不得再派单或排队。成员结果到达后确认 inbox，调用 review_team_task 验收成功交付，再 action=complete，最后发送普通回复，summary 包含 DIRECT_MESSAGE_ACCEPTANCE_OK。不得直接读取/写入系统状态。';
   await fill('.new-task textarea.prompt-input', prompt)
   await ev('document.querySelector(".new-task .sb-agent summary").click()')
-  await ev('[...document.querySelectorAll(".new-task .sb-sub-entry")].find(b=>b.textContent.includes("专家团")).click()')
+  await ev('[...document.querySelectorAll(".new-task .sb-sub-entry")].find(b=>b.querySelector(".sb-entry-body")?.firstChild?.textContent.trim()==="Agent").click()')
+  await poll(()=>ev('[...document.querySelectorAll(".new-task .sb-sub-opt")].some(b=>b.textContent.includes("agent团队"))'),Boolean,'agent team option')
+  await ev('[...document.querySelectorAll(".new-task .sb-sub-opt")].find(b=>b.textContent.includes("agent团队")).click()')
+  await poll(()=>ev('[...document.querySelectorAll(".new-task .sb-sub-entry")].some(b=>b.querySelector(".sb-entry-body")?.firstChild?.textContent.trim()==="agent团队选择")'),Boolean,'team selection entry')
+  await ev('[...document.querySelectorAll(".new-task .sb-sub-entry")].find(b=>b.querySelector(".sb-entry-body")?.firstChild?.textContent.trim()==="agent团队选择").click()')
   await poll(()=>ev('[...document.querySelectorAll(".new-task .sb-sub-opt")].some(b=>b.textContent.includes("Direct acceptance team") && !b.disabled)'),Boolean,'available team option')
   await screenshot('executor-picker')
   await ev('[...document.querySelectorAll(".new-task .sb-sub-opt")].find(b=>b.textContent.includes("Direct acceptance team")).click()')

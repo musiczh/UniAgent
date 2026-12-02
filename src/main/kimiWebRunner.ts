@@ -4,15 +4,17 @@ import type { AgentDef, Attachment, SessionAgentContract, SessionConfig, TurnUsa
 import type { GoalState, NativeGoalUpdate } from '../shared/nativeCapabilities.ts'
 import { prepareAssistantMessage, prepareAssistantInitializationForSession, reconcileAssistantText, type AssistantMessage } from './assistant/context'
 import { sessionInstructions } from './sessionInstructions'
+import { tagNotSubmitted } from './teamRuntime'
 import { projectACPTool } from './acp/acpEventProjection.ts'
 import { assertKimiWebConfig } from './kimiRoleConfig.ts'
 import { kimiWebContract } from './kimiWebContract.ts'
 import { KimiWebRuntime, profileFromConfig, projectKimiWebGoal, type KimiWebGoal } from './kimiWebRuntime.ts'
 import { KimiWebError, type KimiWebFrame, type KimiWebSnapshot } from './kimiWebTransport.ts'
 import { buildKimiWebContent, kimiWebQuestionAnswers, kimiWebQuestionParams, kimiWebTranscriptEvents, projectKimiWebUsage } from './kimiWebEventProjection.ts'
+import { computeCost } from './pricing.ts'
 
 type Event = Pick<UAEvent, 'type' | 'state' | 'payload'>
-type Segment = { id: string; kind: 'agent_message' | 'reasoning'; text: string; step: number }
+type Segment = { id: string; kind: 'agent_message' | 'reasoning'; text: string; step: number; settled?: boolean }
 const unsupported = (): Error => new Error('Kimi Web 2.2.0 尚未开放此能力。')
 // Wire events use numeric clock IDs; Transcript addresses the same turn as t<N>.
 const transcriptTurnId = (id: string | number): string => typeof id === 'number' ? `t${id}` : id
@@ -35,6 +37,7 @@ export class KimiWebRunner extends EventEmitter {
   private stepUsage = new Map<number, TurnUsage>()
   private baseline = new Set<string>()
   private transcriptMarkers = new Set<string>()
+  private transcriptEvents = new Map<string, string>()
   private transcriptEpoch?: string
   private initializedHistory = false
   private pending = new Map<string, { kind: 'approval' | 'question'; row: any }>()
@@ -87,18 +90,103 @@ export class KimiWebRunner extends EventEmitter {
     this.contract = kimiWebContract(models.items, status, this.config)
     this.emit('contract', structuredClone(this.contract))
   }
+  private async prepareContent(text: string, attachments?: Attachment[]): Promise<{ content: any[]; uploadedFileIds: string[] }> {
+    const hasImages = (attachments || []).some(item => item.kind === 'image')
+    if (hasImages && !this.contract?.imageAttachments) throw new KimiWebError('image_input_unsupported')
+    const uploadedFileIds: string[] = []
+    const canUpload = Boolean(this.runtime?.supportsFileUpload && typeof this.runtime.uploadFile === 'function')
+    try {
+      const content = await buildKimiWebContent(
+        text,
+        attachments,
+        canUpload
+          ? {
+              uploadImage: async (data, meta) => {
+                const uploaded = await this.runtime!.uploadFile(data, meta)
+                uploadedFileIds.push(uploaded.id)
+                return uploaded.id
+              }
+            }
+          : undefined
+      )
+      if (content.some(part => part.type === 'image') && !this.contract?.imageAttachments) {
+        throw new KimiWebError('image_input_unsupported')
+      }
+      return { content, uploadedFileIds }
+    } catch (error) {
+      this.cleanupUploadedFiles(uploadedFileIds)
+      throw error
+    }
+  }
+  private cleanupUploadedFiles(fileIds: string[]): void {
+    if (!fileIds.length || typeof this.runtime?.deleteFile !== 'function') return
+    void Promise.allSettled(fileIds.map(id => this.runtime!.deleteFile(id)))
+  }
+  private async isConfirmedNotSubmitted(error: unknown, promptId?: string): Promise<boolean> {
+    if (!(error instanceof KimiWebError)) return false
+    if ([
+      'payload_too_large',
+      'prompt_empty',
+      'runtime_closed',
+      'closed',
+      'path_invalid',
+      'slash_invalid',
+      'plugin_command_unsupported',
+      'slash_attachments_unsupported',
+      'image_input_unsupported'
+    ].includes(error.kind)) return true
+    if (error.kind === 'http' && error.code !== undefined && error.code >= 400 && error.code < 500) return true
+    if (error.kind === 'remote' && error.code !== undefined && error.code >= 40000 && error.code < 50000) return true
+    if (error.kind === 'remote' && (error.code === undefined || error.code >= 50000)) {
+      const runtime = this.runtime
+      if (!runtime || this.disposed || typeof runtime.prompts !== 'function' || typeof runtime.transcript !== 'function') return false
+      try {
+        const [prompts, transcript] = await Promise.all([runtime.prompts(), runtime.transcript(this.baseline)])
+        if (runtime !== this.runtime || this.disposed) return false
+        if (promptId && (prompts?.active?.prompt_id === promptId || prompts?.queued?.some(item => item.prompt_id === promptId))) return false
+        const newTurns = (transcript?.items || []).filter(row => row.kind === 'turn' && !this.baseline.has(String(row.turnId)))
+        if (newTurns.length > 0) {
+          for (const event of kimiWebTranscriptEvents(newTurns)) {
+            if (event.type === 'user_message') reconcileAssistantText(this.sessionId, String(event.payload.text || ''), this.nativeSessionId)
+          }
+          return false
+        }
+        if (prompts?.active || prompts?.queued?.length) return false
+        return true
+      } catch {
+        return false
+      }
+    }
+    return false
+  }
+  private formatTurnError(error: unknown): string {
+    if (error instanceof KimiWebError) {
+      if (error.recovered) return 'Kimi 本地服务已恢复；本次请求结果待确认，未自动重发。'
+      if (error.kind === 'payload_too_large' || (error.kind === 'remote' && error.code === 41301)) {
+        return '请求内容超出 Kimi 本地服务大小限制，请精简输入或分批发送附件。'
+      }
+      if (error.kind === 'image_input_unsupported') return '当前所选 Kimi 模型不支持图片输入。'
+      if (error.kind === 'slash_attachments_unsupported') return 'Kimi 斜杠命令暂不支持同时携带附件。'
+      return error.message
+    }
+    if (error instanceof Error) return error.message
+    return 'Kimi Web 请求失败；未自动重发。'
+  }
   async startTurn(prompt: string, attachments?: Attachment[]): Promise<void> {
     if (this.disposed || this.running) throw new KimiWebError('runner_busy')
-    this.running = true; this.cancelling = false; this.turnId = undefined; this.step = 0; this.segments = []; this.tools.clear(); this.stepUsage.clear()
+    this.running = true; this.cancelling = false; this.turnId = undefined; this.step = 0; this.segments = []; this.tools.clear(); this.stepUsage.clear(); this.transcriptEvents.clear()
     const done = new Promise<void>(resolve => { this.completeTurn = resolve })
-    let delivery: AssistantMessage | undefined, submitted = false
+    let delivery: AssistantMessage | undefined, submitted = false, promptId: string | undefined, uploadedFileIds: string[] = []
     try {
       await this.ensureReady()
-      if (this.disposed) return
+      if (this.disposed) { this.emit('turnNotSubmitted', new Error('team_start_cancelled')); return }
       if (this.cancelling) {
         if ((await this.runtime!.status()).busy) {
           await this.runtime!.abortSession(); this.scheduleRecovery(); await done
-        } else this.finish('cancelled')
+        } else {
+          this.emit('turnNotSubmitted', new Error('team_start_cancelled'))
+          this.finish('cancelled', 'not-submitted')
+        }
         return
       }
       delivery = await prepareAssistantMessage(this.sessionId, this.config, prompt, sessionInstructions(this.config, this.sessionId), false)
@@ -106,28 +194,44 @@ export class KimiWebRunner extends EventEmitter {
         if (attachments?.length) throw new KimiWebError('slash_attachments_unsupported')
         if (/^\/compact(?:\s|$)/.test(delivery.userText)) {
           submitted = true
-          await this.runtime!.compact(delivery.userText.replace(/^\/compact\s*/, '')); delivery.accepted(); this.finish('success'); return
+          await this.runtime!.compact(delivery.userText.replace(/^\/compact\s*/, '')); delivery.accepted(); this.emit('turnAccepted'); this.finish('success'); return
         }
         submitted = true
         const result = await this.runtime!.submitSlash(delivery.userText, this.contract?.commands)
         delivery.accepted()
+        this.emit('turnAccepted')
         if (result.kind === 'notice') { this.event({ type: 'system_notice', payload: { message: result.text } }); this.finish('success'); return }
       } else {
-        const text = delivery.text
-        const content = await buildKimiWebContent(text, attachments)
-        if (this.disposed) return
-        if (this.cancelling) { this.finish('cancelled'); return }
-        if (content.some(part => part.type === 'image') && !this.contract?.imageAttachments) throw new KimiWebError('image_input_unsupported')
+        const prepared = await this.prepareContent(delivery.text, attachments)
+        uploadedFileIds = prepared.uploadedFileIds
+        if (this.disposed) {
+          this.cleanupUploadedFiles(uploadedFileIds)
+          delivery.failed(true)
+          this.emit('turnNotSubmitted', new Error('team_start_cancelled'))
+          return
+        }
+        if (this.cancelling) {
+          this.cleanupUploadedFiles(uploadedFileIds)
+          delivery.failed(true)
+          this.emit('turnNotSubmitted', new Error('team_start_cancelled'))
+          this.finish('cancelled', 'not-submitted')
+          return
+        }
+        promptId = randomUUID()
         submitted = true
-        await this.runtime!.submitContent(content, randomUUID())
+        await this.runtime!.submitContent(prepared.content, promptId)
+        uploadedFileIds = []
         delivery.accepted()
+        this.emit('turnAccepted')
       }
       this.scheduleRecovery()
       await done
     } catch (error) {
-      delivery?.failed(!submitted)
-      this.event({ type: 'error', state: 'failed', payload: { message: error instanceof KimiWebError && error.recovered ? 'Kimi 本地服务已恢复；本次请求结果待确认，未自动重发。' : error instanceof Error ? error.message : 'Kimi Web 请求失败；未自动重发。' } })
-      this.finish('failed')
+      const knownNotSubmitted = !submitted || await this.isConfirmedNotSubmitted(error, promptId)
+      if (knownNotSubmitted && uploadedFileIds.length) this.cleanupUploadedFiles(uploadedFileIds)
+      delivery?.failed(knownNotSubmitted)
+      this.event({ type: 'error', state: 'failed', payload: { message: this.formatTurnError(error), nativeSubmission: knownNotSubmitted ? 'not-submitted' : 'unknown' } })
+      this.finish('failed', knownNotSubmitted ? 'not-submitted' : 'unknown')
     }
   }
   private scheduleRecovery(): void {
@@ -162,24 +266,31 @@ export class KimiWebRunner extends EventEmitter {
     this.event({ type: 'error', state: 'failed', payload: { code: 'recovery_turn_unconfirmed', message: 'Kimi 服务已恢复，但原回合结果无法确认；已有记录已保留，未重发任务，请核对后继续。' } })
     this.finish('failed')
   }
-  private begin(turnId: string | number): void {
+  private begin(turnId: string | number, originKind?: string): void {
+    if (turnId === undefined || turnId === null || turnId === '') return
     turnId = transcriptTurnId(turnId)
     if (this.turnId === turnId) return
-    this.turnId = turnId; this.step = 0; this.segments = []; this.tools.clear(); this.stepUsage.clear(); this.running = true
+    this.turnId = turnId; this.step = 0; this.segments = []; this.tools.clear(); this.stepUsage.clear(); this.transcriptEvents.clear(); this.running = true
     this.emit('goalTurn', { state: 'running', autonomous: this.goal?.autonomous === true })
-    this.event({ type: 'turn_started', payload: { id: `kimi-turn-${turnId}`, nativeTurnId: turnId, threadId: this.nativeSessionId } })
+    this.event({ type: 'turn_started', payload: { id: `kimi-turn-${turnId}`, turnId, nativeTurnId: turnId, threadId: this.nativeSessionId, ...(originKind ? { originKind } : {}) } })
   }
   private text(kind: Segment['kind'], text: string, replace = false): void {
+    if (replace && !text) return
     let segment = this.segments.at(-1)
-    if (!segment || segment.kind !== kind || segment.step !== this.step) {
+    if (replace) {
       // 快照重放（replace）时，服务端 in-flight 文本可能滞后于步骤推进或夹在思
-      // 考段之后；按内容归并到既有同 kind 段，避免同一文本被重复成新事件。
-      const reused = replace
-        ? [...this.segments].reverse().find(item => item.kind === kind && item.step === this.step)
-          ?? [...this.segments].reverse().find(item => item.kind === kind && item.text !== '' && text.startsWith(item.text))
-        : undefined
-      segment = reused ?? { id: `kimi-${this.instance}-${this.turnId}-${this.segments.length}`, kind, step: this.step, text: '' }
-      if (!reused) this.segments.push(segment)
+      // 考段之后；按内容归并到既有同 kind 段，避免同一文本被重复成新事件或覆盖后续步骤。
+      segment = [...this.segments].reverse().find(item => item.kind === kind && item.text !== '' &&
+        (item.text === text || item.text.startsWith(text) || (!item.settled && text.startsWith(item.text))))
+        ?? [...this.segments].reverse().find(item => item.kind === kind && item.step === this.step && !item.settled && item.text === '')
+      if (segment && (segment.settled || segment.text === text || segment.text.startsWith(text))) return
+      if (!segment) {
+        segment = { id: `kimi-${this.instance}-${this.turnId}-${this.segments.length}`, kind, step: this.step, text: '' }
+        this.segments.push(segment)
+      }
+    } else if (!segment || segment.kind !== kind || segment.step !== this.step || segment.settled) {
+      segment = { id: `kimi-${this.instance}-${this.turnId}-${this.segments.length}`, kind, step: this.step, text: '' }
+      this.segments.push(segment)
     }
     segment.text = replace ? text : segment.text + text
     this.event({ type: kind, state: 'running', payload: { id: segment.id, text: segment.text } })
@@ -197,6 +308,11 @@ export class KimiWebRunner extends EventEmitter {
     if (this.pending.has(requestId)) return
     this.pending.set(requestId, { kind, row })
     const display = row.display || row.tool_input_display
+    const permission = this.config.permissionMode ?? 'unattended'
+    if (kind === 'approval' && (permission === 'unattended' || permission === 'full-access' && display?.kind !== 'plan_review')) {
+      void this.respondResult(requestId, { decision: 'approved' }).catch(error => this.event({ type: 'error', state: 'failed', payload: { message: String(error) } }))
+      return
+    }
     if (kind === 'question') this.event({ type: 'approval_request', state: 'pending', payload: { id: requestId, requestId, kind: 'question', method: 'kimi/web/question', params: kimiWebQuestionParams(row) } })
     else if (display?.kind === 'plan_review') {
       // ExitPlanMode 计划审批映射为统一的计划决策按钮（实施/反馈修改/跳过），决策经原生 resolveApproval 契约回传
@@ -290,7 +406,11 @@ export class KimiWebRunner extends EventEmitter {
     }
     if (value.agentId && value.agentId !== 'main') return
     if (type === 'agent.status.updated' && typeof value.planMode === 'boolean') { this.config.collaborationMode = value.planMode ? 'plan' : 'default'; this.emit('collaborationModeChanged', this.config.collaborationMode) }
-    if (type === 'turn.started') { this.begin(value.turnId); return }
+    if (type === 'turn.started') {
+      const id = value.turnId ?? (frame as any).turn?.turn_id
+      if (id !== undefined && !this.runtime?.usesTurnsProtocol) this.begin(id)
+      return
+    }
     if (value.turnId !== undefined && this.turnId !== undefined && transcriptTurnId(value.turnId) !== this.turnId) return
     if (type === 'turn.step.started') { this.step = value.step ?? this.step + 1; return }
     if (type === 'assistant.delta' || type === 'thinking.delta') { this.text(type === 'assistant.delta' ? 'agent_message' : 'reasoning', value.delta || ''); return }
@@ -332,7 +452,7 @@ export class KimiWebRunner extends EventEmitter {
     }
     for (const turn of transcript.items) {
       if (turn.kind !== 'turn' || this.baseline.has(String(turn.turnId))) continue
-      this.begin(turn.turnId)
+      this.begin(turn.turnId, typeof turn.origin?.kind === 'string' && turn.origin.kind ? turn.origin.kind : undefined)
       for (const step of turn.steps || []) {
         const usage = projectKimiWebUsage(step.usage)
         if (usage) this.stepUsage.set(step.ordinal, usage)
@@ -341,10 +461,34 @@ export class KimiWebRunner extends EventEmitter {
       for (const event of kimiWebTranscriptEvents([turn])) {
         if (event.type === 'user_message') reconcileAssistantText(this.sessionId, String(event.payload.text || ''), this.nativeSessionId)
         if (['user_message', 'turn_started', 'turn_completed'].includes(event.type)) continue
+        let aliased: Segment | undefined
         if (event.type === 'agent_message' || event.type === 'reasoning') {
           const index = aliases.findIndex(segment => segment.kind === event.type)
-          if (index >= 0) event.payload = { ...event.payload, id: aliases.splice(index, 1)[0].id }
+          if (index >= 0) {
+            aliased = aliases.splice(index, 1)[0]
+            event.payload = { ...event.payload, id: aliased.id }
+          }
+          const frameText = typeof event.payload.text === 'string' ? event.payload.text : ''
+          if (aliased) {
+            if (event.state === 'running' && (aliased.settled || aliased.text === frameText || (aliased.text !== '' && aliased.text.startsWith(frameText)))) {
+              continue
+            }
+            if (frameText) aliased.text = frameText
+            if (event.state !== 'running') aliased.settled = true
+          } else if (event.payload?.id) {
+            this.segments.push({
+              id: String(event.payload.id),
+              kind: event.type,
+              step: event.state === 'running' ? this.step : -1,
+              text: frameText,
+              settled: event.state !== 'running'
+            })
+          }
         }
+        const key = event.payload?.id ? `${event.type}:${event.payload.id}` : undefined
+        const signature = key ? JSON.stringify([event.state ?? null, event.payload]) : undefined
+        if (key && this.transcriptEvents.get(key) === signature) continue
+        if (key && signature) this.transcriptEvents.set(key, signature)
         this.event(event)
       }
       if (turn.state !== 'running' && turn.state !== 'queued') {
@@ -365,7 +509,7 @@ export class KimiWebRunner extends EventEmitter {
     }
     for (const id of this.pending.keys()) if (!ids.has(id)) this.resolveInteraction(id)
   }
-  private finish(state: 'success' | 'failed' | 'cancelled'): void {
+  private finish(state: 'success' | 'failed' | 'cancelled', nativeSubmission?: 'not-submitted' | 'unknown'): void {
     if (!this.running) return
     this.running = false
     if (this.poll) clearTimeout(this.poll)
@@ -373,9 +517,11 @@ export class KimiWebRunner extends EventEmitter {
     if (this.stepUsage.size) {
       const steps = [...this.stepUsage.entries()].sort(([a], [b]) => a - b).map(([, usage]) => usage), last = steps.at(-1)!
       const total = steps.reduce((sum, usage) => ({ inputTokens: sum.inputTokens + usage.inputTokens, outputTokens: sum.outputTokens + usage.outputTokens, cachedInputTokens: sum.cachedInputTokens + (usage.cachedInputTokens || 0) }), { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 })
-      this.event({ type: 'system_notice', payload: { id: `kimi-usage-${this.turnId}`, kind: 'usage', usage: { ...total, contextTokens: last.inputTokens, contextWindow: this.contract?.models.find(model => model.id === this.contract?.currentModelId)?.contextWindow } } })
+      const modelId = this.contract?.currentModelId
+      const cost = computeCost(total, modelId)
+      this.event({ type: 'system_notice', payload: { id: `kimi-usage-${this.turnId}`, kind: 'usage', usage: { ...total, ...(modelId ? { modelId } : {}), cost, contextTokens: last.inputTokens, contextWindow: this.contract?.models.find(model => model.id === modelId)?.contextWindow } } })
     }
-    this.event({ type: 'turn_completed', state, payload: { id: `kimi-turn-${this.turnId ?? this.instance}`, turnId: this.turnId } })
+    this.event({ type: 'turn_completed', state, payload: { id: `kimi-turn-${this.turnId ?? this.instance}`, turnId: this.turnId, ...(nativeSubmission ? { nativeSubmission } : {}) } })
     this.completeTurn?.(); this.completeTurn = undefined
     this.emit('done', { nativeSessionId: this.nativeSessionId, interrupted: state === 'cancelled', failed: state === 'failed' })
   }
@@ -407,9 +553,22 @@ export class KimiWebRunner extends EventEmitter {
   }
   async setCollaborationMode(mode: 'default' | 'plan'): Promise<void> { await this.ensureReady(); await this.updateConfig({ ...this.config, collaborationMode: mode }) }
   async steer(prompt: string, attachments?: Attachment[]): Promise<{ appendedToTurn: boolean; nativePromptId: string }> {
-    if (!this.runtime || !this.running) throw new KimiWebError('no_active_turn')
-    const result = await this.runtime.steerContent(await buildKimiWebContent(prompt, attachments))
-    return { appendedToTurn: result.steered, nativePromptId: result.prompt_id }
+    // Only `steerContent` can reach the provider. Local preparation failures and
+    // host-confirmed rejections stay provably unsent (retryable).
+    let sent = false
+    let uploadedFileIds: string[] = []
+    try {
+      if (!this.runtime || !this.running) throw new KimiWebError('no_active_turn')
+      const prepared = await this.prepareContent(prompt, attachments)
+      uploadedFileIds = prepared.uploadedFileIds
+      sent = true
+      const result = await this.runtime.steerContent(prepared.content)
+      return { appendedToTurn: result.steered, nativePromptId: result.prompt_id }
+    } catch (error) {
+      const notSubmitted = await this.isConfirmedNotSubmitted(error)
+      if (uploadedFileIds.length && notSubmitted) this.cleanupUploadedFiles(uploadedFileIds)
+      throw !sent || notSubmitted ? tagNotSubmitted(error) : error
+    }
   }
   private acceptGoal(goal: KimiWebGoal | null): void {
     // The host emits a confirmed terminal snapshot and then clears its current

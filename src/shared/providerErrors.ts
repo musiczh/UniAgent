@@ -1,7 +1,8 @@
 /** Match an explicit exhausted allowance, never a bare HTTP status or "quota" mention. */
 export function isProviderQuotaExceeded(message: string): boolean {
   return /\b(?:you(?:['’]ve| have) (?:hit|reached)|you exceeded) your (?:[\w-]+ )?usage limit\b/i.test(message) ||
-    /\b(?:insufficient_quota|usage_limit_exceeded|usageLimitExceeded|quota_exceeded)\b/.test(message) ||
+    /\b(?:insufficient_quota|usage_limit_exceeded|usageLimitExceeded|quota_exceeded|insufficient[ _-](?:(?:g1|ai)[ _-])?credits?(?:[ _-]balance)?)\b/i.test(message) ||
+    /\b(?:(?:ai )?credits? balance is (?:too low|insufficient|exhausted|depleted|empty)|out of (?:ai )?credits)\b/i.test(message) ||
     /\b(?:quota|usage limit) (?:has been |is )?(?:exceeded|exhausted|reached)\b/i.test(message) ||
     /(?:额度|用量|配额)(?:或用量)?(?:已达上限|已耗尽|已用尽|不足)/.test(message)
 }

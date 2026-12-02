@@ -9,16 +9,18 @@ const port = parentPort!
 const launch = workerData as ClaudeSdkLaunch
 const queue: SDKUserMessage[] = []
 let wake: (() => void) | undefined
+let inputGeneration = 0
 let closing = false
 let inputWrites = Promise.resolve()
 let child: ChildProcessWithoutNullStreams | undefined
+let stderrTail = ''
 const approvals = new Map<string, (value: any) => void>()
 const replays = new Map<string, { resolve: () => void; reject: (error: Error) => void }>()
 const commands = new Map<string, { resolve: (result: unknown) => void; reject: (error: Error) => void }>()
 const post = (type: string, value: unknown): void => port.postMessage({ type, value })
 
-async function* input(): AsyncGenerator<SDKUserMessage> {
-  while (!closing) {
+async function* input(generation = inputGeneration): AsyncGenerator<SDKUserMessage> {
+  while (!closing && generation === inputGeneration) {
     if (queue.length) yield queue.shift()!
     else await new Promise<void>(resolve => { wake = resolve })
   }
@@ -51,18 +53,30 @@ function deniedTool(name: string, input: Record<string, unknown>): boolean {
   )
 }
 
+let permissionMode = launch.options.permissionMode ?? 'bypassPermissions'
 const options: Options = {
   ...launch.options,
-  canUseTool: (toolName, input, context) => ask({ kind: 'tool', toolName, input, suggestions: context.suggestions }, context.signal),
+  permissionMode, allowDangerouslySkipPermissions: permissionMode === 'bypassPermissions' || launch.options.allowDangerouslySkipPermissions,
+  canUseTool: (toolName, input, context) => deniedTool(toolName, input)
+    ? Promise.resolve({ behavior: 'deny', message: '此工具或技能不在当前角色允许范围内' })
+    : permissionMode === 'bypassPermissions' && !['AskUserQuestion', 'ExitPlanMode'].includes(toolName)
+      ? Promise.resolve({ behavior: 'allow', updatedInput: input })
+      : ask({ kind: 'tool', toolName, input, suggestions: context.suggestions }, context.signal),
   onElicitation: (request, context) => ask({ kind: 'elicitation', input: request }, context.signal),
   spawnClaudeCodeProcess: spec => {
-    child = spawn(spec.command, spec.args, { cwd: spec.cwd, env: spec.env, stdio: ['pipe', 'pipe', 'pipe'] })
-    post('process', child.pid)
-    child.stderr.on('data', data => post('stderr', String(data)))
+    const proc = spawn(spec.command, spec.args, { cwd: spec.cwd, env: spec.env, stdio: ['pipe', 'pipe', 'pipe'] })
+    child = proc
+    stderrTail = ''
+    post('process', proc.pid)
+    proc.stderr.on('data', data => {
+      const text = String(data)
+      stderrTail = (stderrTail + text).slice(-8_192)
+      post('stderr', text)
+    })
     spec.signal.addEventListener('abort', () => {
-      if (child?.exitCode === null && child.signalCode === null) child.kill('SIGTERM')
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGTERM')
     }, { once: true })
-    return child
+    return proc
   },
   ...(launch.role?.skills !== undefined || launch.role?.toolPolicy ? { hooks: {
     PreToolUse: [{ hooks: [async event => {
@@ -85,7 +99,8 @@ const options: Options = {
     }] }] })
   } } : {})
 }
-const session = query({ prompt: input(), options })
+const hasMcpServers = Boolean(options.mcpServers && Object.keys(options.mcpServers).length)
+let session = query({ prompt: input(), options })
 function validateCommands(commands: Array<{name:string;builtin?:boolean;aliases?:string[]}>): void {
   for (const skill of launch.role?.skills || []) {
     const matches = commands.filter(command => command.builtin !== true && [command.name, ...(command.aliases || [])]
@@ -95,11 +110,47 @@ function validateCommands(commands: Array<{name:string;builtin?:boolean;aliases?
     }
   }
 }
-const initialized = session.initializationResult().then(result => {
+async function stopChild(owned: ChildProcessWithoutNullStreams | undefined): Promise<void> {
+  if (!owned || owned.exitCode !== null || owned.signalCode !== null) return
+  await new Promise<void>(resolveExit => {
+    const timer = setTimeout(() => { if (owned.exitCode === null && owned.signalCode === null) owned.kill('SIGKILL') }, 2_500)
+    owned.once('close', () => { clearTimeout(timer); resolveExit() })
+  })
+}
+const MCP_INITIALIZE_FALLBACK_RE = /too old to read MCP servers|unknown option '--await-initialize'/i
+async function initializeSession() {
+  let result
+  try {
+    result = await session.initializationResult()
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    const previous = child
+    if (previous && !MCP_INITIALIZE_FALLBACK_RE.test(message) && !MCP_INITIALIZE_FALLBACK_RE.test(stderrTail) && (previous.exitCode !== null || previous.signalCode !== null)) {
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(resolve, 50)
+        previous.once('close', () => { clearTimeout(timer); resolve() })
+      })
+    }
+    if (closing || !hasMcpServers || options.mcpServersDelivery === 'argv' || !MCP_INITIALIZE_FALLBACK_RE.test(`${message}\n${stderrTail}`)) {
+      throw error
+    }
+    inputGeneration += 1
+    wake?.(); wake = undefined
+    session.close()
+    await stopChild(previous)
+    if (closing) throw error
+    options.mcpServersDelivery = 'argv'
+    session = query({ prompt: input(), options })
+    result = await session.initializationResult()
+  }
   if (options.hooks && result.hooks_applied !== true) throw new Error('Claude 初始化未确认角色限制生效')
+  if (hasMcpServers && options.mcpServersDelivery !== 'argv' && result.mcp_servers_applied === false) {
+    throw new Error('Claude 初始化未确认 MCP 配置生效')
+  }
   validateCommands(result.commands)
   return result
-})
+}
+const initialized = initializeSession()
 void initialized.catch(error => { port.postMessage({ type: 'fatal', error: String(error.message || error) }); void close() })
 
 async function close(): Promise<void> {
@@ -114,13 +165,7 @@ async function close(): Promise<void> {
   for (const pending of commands.values()) pending.reject(new Error('Claude SDK 会话已关闭'))
   commands.clear()
   session.close()
-  if (child && child.exitCode === null && child.signalCode === null) {
-    const owned = child
-    await new Promise<void>(resolveExit => {
-      const timer = setTimeout(() => { if (owned.exitCode === null && owned.signalCode === null) owned.kill('SIGKILL') }, 2_500)
-      owned.once('close', () => { clearTimeout(timer); resolveExit() })
-    })
-  }
+  await stopChild(child)
   port.close()
 }
 
@@ -169,7 +214,7 @@ port.on('message', async ({ id, method, args }) => {
       await write
       await replay
     } else if (method === 'interrupt') value = await session.interrupt()
-    else if (method === 'setPermissionMode') value = await session.setPermissionMode(args)
+    else if (method === 'setPermissionMode') { value = await session.setPermissionMode(args); permissionMode = args }
     else if (method === 'setModel') value = await session.setModel(args)
     else if (method === 'context') value = await session.getContextUsage({ detail: 'summary' })
     else if (method === 'usage') value = await session.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true })
@@ -195,6 +240,7 @@ port.on('message', async ({ id, method, args }) => {
 
 void (async () => {
   try {
+    try { await initialized } catch { return }
     for await (const message of session) {
       if ((message as {type:string}).type === 'active_goal' && commands.size) continue
       if (message.type === 'result') {

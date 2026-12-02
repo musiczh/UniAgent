@@ -34,7 +34,7 @@ try {
      await runner.setCollaborationMode('plan')
      await runner.startTurn('report-mode')
      assert.deepEqual(await lastPrompt(), [{ type: 'text', text: scenario.openingUpdates ? '<uniagent_channel_context>\n当前消息通道：UniAgent App\n</uniagent_channel_context>\n\nreport-mode' : 'report-mode' }], 'mode updates preserve the user input and carry only a pending host channel marker')
-     assert.equal(events.filter(e => e.type === 'agent_message').at(-1)?.payload.text, 'MODE_plan')
+     assert.equal(events.filter(e => e.type === 'agent_message').at(-1)?.payload.text, 'MODE_plan', JSON.stringify({provider,scenario}))
      await runner.setCollaborationMode('default')
      await runner.startTurn('report-mode')
      assert.deepEqual(await lastPrompt(), [{ type: 'text', text: 'report-mode' }], 'the next mode query does not repeat the channel marker')
@@ -44,7 +44,8 @@ try {
     const before = done.length; await runner.startTurn('image',[{kind:'image',path:image,name:'image.png',mime:'image/png'}]); assert.equal(done.length,before+1); assert.equal(done.at(-1)?.failed,!!scenario.noAttachments)
     await assert.rejects(runner.getGoal(), /稳定 ACP/); await assert.rejects(runner.steer('never'), /稳定 ACP/)
     await assert.rejects(runner.updateConfig({ agentId:provider,workdir:root,permissionMode:'read-only' }), /权限|permission/)
-    assert.match(agentRoleUnavailableReason({ id:'role',name:'Role',agentId:provider,permissionMode:'ask',instructions:'system rule' },[agent]) || '', provider === 'kimi' ? /Kimi Web/ : /稳定 ACP/)
+    if (provider === 'deepseek') assert.equal(agentRoleUnavailableReason({ id:'role',name:'Role',agentId:provider,permissionMode:'ask',instructions:'system rule' },[agent]), undefined, 'the owned DeepSeek Host supports role instructions')
+    else assert.match(agentRoleUnavailableReason({ id:'role',name:'Role',agentId:provider,permissionMode:'ask',instructions:'system rule' },[agent]) || '', provider === 'kimi' ? /Kimi Web/ : /稳定 ACP/)
     if (provider==='deepseek') { const loaded=await loadDeepSeekSessionEvents('stable-id',bin,root,{UA_STABLE_LOG:log,UA_STABLE_SCENARIO:JSON.stringify(scenario)}); assert.equal(loaded.model,scenario.noOptions ? undefined : 'new-model') }
     const records = (await readFile(log,'utf8')).trim().split('\n').map(JSON.parse)
     assert.equal(records.some(x => /^_|web/.test(x.method || '') || x.argv?.includes('web')),false)

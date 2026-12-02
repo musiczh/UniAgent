@@ -1,6 +1,7 @@
 import { isAbsolute } from 'node:path'
 import type { TurnUsage, UAEvent, UAEState } from '../shared/types.ts'
-import { deepseekCost } from './deepseekPricing.ts'
+import { deepseekRouteCost } from './deepseekUsageCost.ts'
+import type { DeepSeekTokenUsage } from './deepseekPricing.ts'
 
 export interface DeepSeekNativeEvent {
   type: string
@@ -20,6 +21,8 @@ export interface DeepSeekProjectionContext {
   lastContextTokens?: number
   tools?: Map<string, Record<string, any>>
   compactions?: Map<string, Record<string, any>>
+  /** Override for pricing a usage sample (tests inject a stub). */
+  cost?: (usage: DeepSeekTokenUsage, model: string | undefined, at: number) => number | null
 }
 
 export interface DeepSeekHistoryProjection {
@@ -117,7 +120,7 @@ export function projectDeepSeekNativeEvent(value: unknown, context: DeepSeekProj
     // DeepSeek reports only token buckets. Price each provider sample at the
     // time it settled so a turn that straddles a peak boundary is summed from
     // the tier that actually applied to each attempt.
-    const cost = deepseekCost({
+    const cost = (context.cost ?? deepseekRouteCost)({
       uncachedInputTokens: source.inputTokens,
       cacheReadTokens: source.cacheReadTokens,
       cacheWriteTokens: source.cacheWriteTokens,

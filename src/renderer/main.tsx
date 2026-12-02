@@ -2,6 +2,7 @@ import React from 'react'
 import { createRoot } from 'react-dom/client'
 import { App } from './App'
 import { CommentProvider } from './comments'
+import { AppErrorBoundary } from './components/ErrorBoundary'
 import { recoverFromPreloadError } from './preloadRecovery'
 import './styles.css'
 import './commentStyles.css'
@@ -34,6 +35,8 @@ window.addEventListener('unhandledrejection', (event) => {
 
 createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <CommentProvider><App /></CommentProvider>
+    <AppErrorBoundary>
+      <CommentProvider><App /></CommentProvider>
+    </AppErrorBoundary>
   </React.StrictMode>
 )

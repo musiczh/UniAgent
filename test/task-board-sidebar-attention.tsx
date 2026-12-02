@@ -4,7 +4,7 @@ import { renderEventStream } from './regression/render-event-stream.mjs'
 const result = await renderEventStream([], 'idle', 'task-board-sidebar-attention', {
   setup: `
     import { App } from './src/renderer/App';
-    import { projectTaskBoard } from './src/shared/taskBoard';
+    import { projectTaskBoard, projectTaskBoardQuestion } from './src/shared/taskBoard';
     import { projectTaskDecisions } from './src/shared/taskDecisions';
     import { sessionAttentionFixture } from './test/regression/session-attention-fixture';
     const listeners = new Map();
@@ -27,7 +27,7 @@ const result = await renderEventStream([], 'idle', 'task-board-sidebar-attention
     const attention = sessionAttentionFixture(() => sessions, (id, source) => source === 'main' ? logs[id] || [] : []);
     const decisions = id => projectTaskDecisions(sessions.find(s => s.id === id), logs[id]);
     const runtimeLoads = [], calls = [], deleted = [];
-    let fail = true, sessionSnapshotGate;
+    let fail = true, sessionSnapshotGate, boardReadFailure = false, boardReadErrors = 0, boardReadGate;
     const methods = {
       ...attention.methods,
       getWorktreeArchiveReviews: async () => [],
@@ -41,6 +41,12 @@ const result = await renderEventStream([], 'idle', 'task-board-sidebar-attention
       listPresets: async () => [], listForkJobs: async () => [], getPrefs: async () => ({ lastByAgent: {} }), e2eEnabled: async () => false,
       getEvents: async id => logs[id], getTaskDecisions: async id => decisions(id),
       getTaskBoard: async query => projectTaskBoard(sessions, decisions, query),
+      getTaskBoardQuestion: async () => {
+        if(boardReadFailure){boardReadErrors++;throw Error('board query failed')}
+        const snapshot=projectTaskBoardQuestion(sessions,decisions);
+        if(boardReadGate)await boardReadGate;
+        return snapshot;
+      },
       previewSessionDeletion: async id => ({ confirmationId: 'checked-' + id, title: sessions.find(session => session.id === id).title, team: false, worktrees: [] }),
       deleteSession: async (id, confirmationId) => { if (confirmationId !== 'checked-' + id) throw Error('deletion preview required'); deleted.push(id); attention.badge.removeSession(id); sessions.splice(sessions.findIndex(session => session.id === id), 1); emit('board'); },
       getSessionRuntimeState: async id => { runtimeLoads.push(id); return { events: logs[id], hasLiveStreamer: false, nativeSessionOccupancy: { state: 'unknown' } }; },
@@ -65,6 +71,8 @@ const result = await renderEventStream([], 'idle', 'task-board-sidebar-attention
     const mount = () => { root = createRoot(host); root.render(React.createElement(App)); };
     mount();
     window.fixture = { host, emit, logs, questions, calls, runtimeLoads, deleted, attention, allow: () => fail = false, restart: (legacy = false) => { root.unmount(); attention.restart(legacy); mount(); }, deferSnapshot: () => { let release; sessionSnapshotGate = new Promise(resolve => release = resolve); return () => { sessionSnapshotGate = undefined; release(); }; }, update: (id, patch) => { const index = sessions.findIndex(s => s.id === id); sessions[index] = { ...sessions[index], ...patch }; emit('updated', { session: sessions[index] }); }, publishSnapshot: session => { sessions.push(session); logs[session.id] = []; emit('updated', { session }); emit('board'); }, publishCreated: session => { sessions.push(session); logs[session.id] = []; emit('created', structuredClone(session)); emit('status', { sessionId: session.id, status: 'running' }); emit('board'); } };
+    Object.assign(window.fixture,{failBoardRead:value=>boardReadFailure=value,boardReadErrors:()=>boardReadErrors,
+      deferBoardRead:()=>{let release;boardReadGate=new Promise(resolve=>release=resolve);return()=>{boardReadGate=undefined;release()}}});
   `,
   inspect: `(async () => {
     const f = window.fixture, tick = () => new Promise(r => setTimeout(r, 30));
@@ -73,6 +81,7 @@ const result = await renderEventStream([], 'idle', 'task-board-sidebar-attention
     const requirement = () => f.host.querySelector('.scope-nav-row.requirement');
     const badge = () => { const el = requirement()?.querySelector('.scope-badge'); return el ? { text: el.textContent, waiting: el.classList.contains('waiting') } : null; };
     const boardButton = () => [...f.host.querySelectorAll('.sidebar-nav-item')].find(el => el.textContent.includes('任务看板'));
+    const boardQuestion = () => !!boardButton()?.querySelector('.sidebar-board-question');
     const panel = () => [...f.host.querySelectorAll('.task-focus-panel')].find(el => !el.hidden);
     const radio = () => panel()?.querySelector('input[type=radio]');
     const submit = () => panel()?.querySelector('.approval-actions .btn-send');
@@ -81,8 +90,13 @@ const result = await renderEventStream([], 'idle', 'task-board-sidebar-attention
     const chooseSidebarView = async value => { f.host.querySelector('[aria-label="切换侧栏视图"]').click();await tick();f.host.querySelector('[data-sidebar-view='+value+']').click();await tick(); };
     await chooseSidebarView('task');const agentAdapterFromApp = !!f.host.querySelector('[data-task-id=a] .agent-icon-codex');await chooseSidebarView('space');
     for (const id of ['a', 'b']) { f.logs[id].push(f.questions[id]); f.emit('event', f.questions[id]); }
+    f.emit('board');
     f.emit('status', { sessionId: 'a', status: 'awaiting-approval' });
     await wait(() => badge()?.text === '2', 'both tasks require handling');
+    await wait(boardQuestion, 'global navigation marks pending questions outside the board');
+    f.failBoardRead(true);f.emit('board');await wait(()=>f.boardReadErrors()>0,'failed board query');
+    if(!boardQuestion())throw Error('query failure cleared the last known question icon');
+    f.failBoardRead(false);
     const before = badge();
     boardButton().click();
     await wait(() => radio() && !radio().disabled, 'board native question');
@@ -92,12 +106,17 @@ const result = await renderEventStream([], 'idle', 'task-board-sidebar-attention
     await wait(() => panel()?.textContent.includes('发送失败'), 'failed response');
     const afterFailure = badge(), dockAfterFailure = f.attention.text();
     const failureMarkers = markers();
+    if (!boardQuestion()) throw Error('failed answer cleared the navigation icon');
     f.allow(); submit().click();
     await wait(() => panel()?.dataset.focusTaskId === 'b' && radio() && !radio().disabled, 'next async question');
     const afterNative = badge();
     const nativeMarkers = markers();
+    if (!boardQuestion()) throw Error('partial answer cleared the navigation icon');
+    const releaseBoardRead=f.deferBoardRead();f.emit('board');for(let i=0;i<6;i++)await tick();
     radio().click(); submit().click();
     await wait(() => !f.host.querySelector('.task-focus-queue'), 'all questions resolved');
+    releaseBoardRead();
+    await wait(() => !boardQuestion(), 'navigation icon clears after the last answer succeeds');
     const afterAll = badge(), persisted = storedUnread(), dockAfterAll = f.attention.text();
     const settledMarkers = markers();
     f.restart();
@@ -117,7 +136,7 @@ const result = await renderEventStream([], 'idle', 'task-board-sidebar-attention
     await tick();
     f.emit('event', f.logs.b[1]); await tick();
     const afterMainAnswerWithSideUnread = badge();
-    const icons = () => [...requirement().querySelectorAll('.requirement-count')].map(el => [el.dataset.taskCount, el.textContent.trim()]);
+    const icons = () => [...requirement().querySelectorAll('[data-task-count]')].map(el => [el.dataset.taskCount, el.textContent.trim()]);
     const reply = { sessionId: 'b', seq: 5, ts: 5, type: 'agent_message', state: 'success', payload: { text: '本轮任务结果' } };
     f.logs.b.push(reply);f.emit('event', reply);
     f.emit('event', { sessionId: 'b', seq: 6, ts: 6, type: 'turn_completed', state: 'success', payload: {} });
@@ -130,7 +149,7 @@ const result = await renderEventStream([], 'idle', 'task-board-sidebar-attention
     const boardUnreadBeforeOpen=!!f.host.querySelector('.requirement-detail [data-task-id=b] .task-board-unread');
     const afterRequirementOpen = icons(), loadsBeforeViewing = [...f.runtimeLoads];
     f.host.querySelector('[data-task-id=b] .task-board-card-open').click();
-    await wait(() => !requirement().querySelector('[data-task-count=acceptance]') && f.runtimeLoads.includes('b'), 'view task result');
+    await wait(() => !requirement().querySelector('[data-task-count=result]') && f.runtimeLoads.includes('b'), 'view task result');
     const afterReadingResult = icons(), viewedPersisted = storedUnread();
     await chooseSidebarView('task');const sidebarUnreadAfterOpen=!!f.host.querySelector('.scope-nav-row.task[data-task-id=b] .si-unread');await chooseSidebarView('space');
     f.update('b', { status: 'completed' });await tick();const afterSnapshotReplay = icons();
@@ -201,7 +220,19 @@ const result = await renderEventStream([], 'idle', 'task-board-sidebar-attention
     f.update('b', {status:'completed'});await tick();
     f.emit('event', {sessionId:'b',seq:105,ts:105,type:'agent_message',state:'success',payload:{id:'resume-q',delivery:'async',questions:[{id:'q',question:'请选择范围'}]}});await tick();
     f.update('b', {status:'running'});await tick();
-    const pendingQuestionAfterResume = {badge:badge(),dot:dot('b')};
+    const pendingQuestionAfterResume = {badge:badge(),dot:dot('b'),markers:markers()};
+    // P1-1: one running card can hold an unanswered main question and a side reply at once.
+    f.emit('side', {event:{sessionId:'b',seq:106,ts:106,type:'turn_completed',state:'success',payload:{}}});await tick();
+    const runningQuestionWithSideReply = {badge:badge(),dot:dot('b'),markers:markers()};
+    f.emit('side', {event:{sessionId:'b',seq:107,ts:107,type:'user_message',payload:{text:'继续侧边对话'}}});await tick();
+    const afterSideRead = {badge:badge(),dot:dot('b')};
+    f.emit('side', {event:{sessionId:'b',seq:108,ts:108,type:'turn_completed',state:'success',payload:{}}});await tick();
+    const reopenedSideReply = dot('b');
+    f.host.querySelector('[data-task-id=b] .task-board-card-open').click();
+    await wait(() => !f.host.querySelector('.task-board-workspace'), 'open running task with both reminders');
+    boardButton().click();
+    await wait(() => f.host.querySelector('.task-board [data-task-id=b]'), 'back to board after reading');
+    const afterReadingTask = {dot:dot('b')};
     f.update('a', {archived:true});f.update('b', {archived:true});await tick();
     const routed = {id:'routed',title:'RouterAgent 创建的任务',status:'queued',createdAt:200,config:{agentId:'codex',workdir:'/fixture',projectId:'p',requirementId:'r'}};
     f.publishSnapshot(routed);
@@ -266,7 +297,7 @@ const result = await renderEventStream([], 'idle', 'task-board-sidebar-attention
     const nextQuestion={...unreadQuestion,seq:503,ts:503,payload:{...unreadQuestion.payload,requestId:'reading-next'}};
     f.logs.reading.push(nextQuestion);f.emit('event',nextQuestion);await wait(() => badge()?.text === '1', 'new unread question returns reminder');
     const newQuestionAfterReading=badge();
-    return { ...result, beforeReadingQuestion, afterBrowsingQuestion, afterReadingQuestion, persistedAfterReadingQuestion, pendingAfterReading, answeredWhileReading, replayedReadQuestion, restoredReadQuestion, newQuestionAfterReading, restoredActiveCompletion, afterRecoveryInput, afterHiddenInput, afterChannelInput, channelPersisted, afterMainInputWithSideUnread, afterSideInput, afterSideResumeWithMainUnread, afterGoalInput, afterSideResume, afterBackgroundCreation, restoredRunning, restoredRunningPersisted, restoredQuestion, restoredQuestionPersisted, freshQuestion, freshQuestionPersisted, beforeSnapshotResume, afterSnapshotResume, snapshotResumePersisted, cleanRunningCard, runningSideReply, afterMainContinue, afterSideContinue, pendingQuestionAfterResume, routedQueued, stayedOnBoard, routedRunning, routedRepeated, routedCompleted, routedArchived, deletion, scheduledRunning, scheduledStayedOnBoard, scheduledRepeated, scheduledCompleted, scheduledResultArchived, scheduledArchived };
+    return { ...result, beforeReadingQuestion, afterBrowsingQuestion, afterReadingQuestion, persistedAfterReadingQuestion, pendingAfterReading, answeredWhileReading, replayedReadQuestion, restoredReadQuestion, newQuestionAfterReading, restoredActiveCompletion, afterRecoveryInput, afterHiddenInput, afterChannelInput, channelPersisted, afterMainInputWithSideUnread, afterSideInput, afterSideResumeWithMainUnread, afterGoalInput, afterSideResume, afterBackgroundCreation, restoredRunning, restoredRunningPersisted, restoredQuestion, restoredQuestionPersisted, freshQuestion, freshQuestionPersisted, beforeSnapshotResume, afterSnapshotResume, snapshotResumePersisted, cleanRunningCard, runningSideReply, afterMainContinue, afterSideContinue, pendingQuestionAfterResume, runningQuestionWithSideReply, afterSideRead, reopenedSideReply, afterReadingTask, routedQueued, stayedOnBoard, routedRunning, routedRepeated, routedCompleted, routedArchived, deletion, scheduledRunning, scheduledStayedOnBoard, scheduledRepeated, scheduledCompleted, scheduledResultArchived, scheduledArchived };
   })()`
 })
 
@@ -292,16 +323,16 @@ assert.equal(result.afterBackgroundResume, null, 'background execution clears th
 assert.equal(result.resumedPersisted.b, undefined, 'resuming execution also clears the persisted old result')
 assert.deepEqual(result.afterStatusReplay, result.afterCompletion, 'replayed answers cannot erase later status-only completion')
 assert.deepEqual(result.afterMainAnswerWithSideUnread, result.afterCompletion, 'handling a main question preserves unread side progress')
-assert.deepEqual(result.afterReply, [['running', '1'], ['acceptance', '1']], 'App snapshot updates show a normally answered task alongside running work')
+assert.deepEqual(result.afterReply, [['running', '1'], ['result', '1']], 'App snapshot updates show a normally answered task alongside running work')
 assert.deepEqual(result.afterRequirementOpen, result.afterReply, 'opening a requirement does not mark its task results viewed')
-assert.deepEqual(result.afterReadingResult, [['running', '1']], 'opening the task result clears only its orange reminder')
+assert.deepEqual(result.afterReadingResult, [['running', '1']], 'opening the task result clears only its green result number')
 assert.equal(result.viewedPersisted.b, undefined, 'the viewed result marker is removed from persistent sidebar state')
 assert.deepEqual(result.afterSnapshotReplay, result.afterReadingResult, 'replayed terminal snapshots cannot recreate a viewed result reminder')
 assert.deepEqual(result.restoredResult, result.afterReadingResult, 'viewed results stay cleared after remount')
 assert.deepEqual(result.afterNewInput, [['running', '2']], 'App status events resume the same task and remove the old result count')
 assert.deepEqual(result.afterSnapshotCompletion, result.afterReply, 'terminal snapshots repair missed status pushes and mark a new unviewed result')
-assert.deepEqual(result.restoredActiveCompletion, [['acceptance', '1']], 'restored running sessions also receive unread results without a prior live status event')
-assert.deepEqual(result.afterRecoveryInput, { badge: null, icons: result.restoredActiveCompletion }, 'automatic recovery input does not read a user result')
+assert.deepEqual(result.restoredActiveCompletion, [['result', '1']], 'restored running sessions also receive unread results without a prior live status event')
+assert.deepEqual(result.afterRecoveryInput, { badge: { text: '1', waiting: false }, icons: result.restoredActiveCompletion }, 'automatic recovery input does not read a user result')
 assert.deepEqual(result.afterHiddenInput, result.afterRecoveryInput, 'internal hidden input does not read a user result')
 assert.deepEqual(result.afterChannelInput, { badge: null, icons: [] }, 'accepted channel input clears the old result without navigating into the task')
 assert.equal(result.channelPersisted.a, undefined, 'channel input clears the persisted old result')
@@ -311,35 +342,39 @@ assert.deepEqual(result.afterSideResumeWithMainUnread, result.afterRecoveryInput
 assert.deepEqual(result.afterGoalInput, { badge: null, icons: [] }, 'accepted goal input clears its own unread result')
 assert.equal(result.afterSideResume, null, 'resuming side execution clears its old unread reply')
 assert.deepEqual(result.afterBackgroundCreation, { badge: null, icons: [['running','1']] }, 'a newly running background task does not fabricate an unread reply')
-assert.deepEqual(result.restoredRunning, { badge: { text: '1', waiting: false }, icons: [['running', '2']] }, 'restoring running tasks clears stale main results while keeping side progress')
+assert.deepEqual(result.restoredRunning, { badge: { text: '1', waiting: false }, icons: [['running', '2'], ['result', '1']] }, 'restoring running tasks clears stale main results while keeping side progress')
 assert.deepEqual(result.restoredRunningPersisted, { b: 'side' }, 'restored stale main markers are removed from storage')
 assert.deepEqual(result.restoredQuestion, { text: '1', waiting: true }, 'restoration preserves an unanswered async question during execution')
 assert.deepEqual(result.restoredQuestionPersisted, { a: 'main' }, 'restoration keeps the unread marker for a real pending question')
 assert.deepEqual(result.freshQuestion, { text: '1', waiting: true }, 'a live question that arrives during startup is not mistaken for a stale result')
 assert.deepEqual(result.freshQuestionPersisted, { a: 'main' }, 'startup reconciliation preserves newly pushed attention in storage')
-assert.deepEqual(result.afterDeferral, [['running', '1']], 'user deferral snapshots remove the acceptance counter')
-assert.deepEqual(result.afterArchive, [], 'archiving the remaining running task removes its counter')
+assert.deepEqual(result.afterDeferral, [['running', '1'], ['result', '1']], 'user deferral snapshots remove the acceptance counter while the unread progress keeps the same green number')
+assert.deepEqual(result.afterArchive, [['result', '1']], 'archiving the running task removes only its counter')
 assert.deepEqual(result.loadsBeforeViewing, [], 'board answers and requirement browsing do not hydrate tasks')
 assert.deepEqual(result.runtimeLoads, ['b', 'b'], 'viewing and remounting restore the same original task')
 assert.deepEqual(result.calls, ['a', 'a', 'b'])
-assert.deepEqual(result.beforeSnapshotResume, {badge:null,icons:[['running','1'],['acceptance','1']]}, 'the previous result is initially unread')
+assert.deepEqual(result.beforeSnapshotResume, {badge:{text:'1',waiting:false},icons:[['running','1'],['result','1']]}, 'the previous result is initially unread')
 assert.deepEqual(result.afterSnapshotResume, {badge:null,icons:[['running','2']]}, 'a running snapshot repairs a missed status push and clears the old result')
 assert.equal(result.snapshotResumePersisted.b, undefined, 'snapshot resume also clears the persisted unread result')
 assert.equal(result.cleanRunningCard, null, 'ordinary ongoing work has no unread dot')
-assert.deepEqual(result.runningSideReply, {attention:{badge:{text:'1',waiting:false},icons:[['running','2']]},dot:{label:'侧边对话有新回复',color:'rgb(91, 157, 255)'},other:null}, 'the requirement unread count identifies the running task with a blue side reply dot')
+assert.deepEqual(result.runningSideReply, {attention:{badge:{text:'1',waiting:false},icons:[['running','2'],['result','1']]},dot:{label:'侧边对话有新回复',color:'rgb(91, 157, 255)'},other:null}, 'the requirement unread count identifies the running task with a blue side reply dot')
 assert.deepEqual(result.afterMainContinue, {attention:result.runningSideReply.attention,dot:result.runningSideReply.dot}, 'continuing the main task preserves a real unread side reply')
 assert.deepEqual(result.afterSideContinue, {attention:result.afterSnapshotResume,dot:null}, 'continuing the side conversation clears its count and card dot together')
-assert.deepEqual(result.pendingQuestionAfterResume, {badge:{text:'1',waiting:true},dot:{label:'有新回复',color:'rgb(91, 157, 255)'}}, 'a fresh unanswered question is preserved when a running snapshot repairs a missed status push')
+assert.deepEqual(result.pendingQuestionAfterResume, {badge:{text:'1',waiting:true},dot:null,markers:['b']}, 'a running task keeps its unanswered-question reminders but no main reply dot')
+assert.deepEqual(result.runningQuestionWithSideReply, {badge:{text:'1',waiting:true},dot:{label:'侧边对话有新回复',color:'rgb(91, 157, 255)'},markers:['b']}, 'a running card keeps its side reply dot next to the unanswered-question reminder')
+assert.deepEqual(result.afterSideRead, {badge:{text:'1',waiting:true},dot:null}, 'continuing the side conversation clears only the side dot')
+assert.equal(result.reopenedSideReply?.label,'侧边对话有新回复','a fresh side reply returns its dot on the running card')
+assert.equal(result.afterReadingTask.dot,null,'reading the task clears the side reply dot as well')
 assert.deepEqual(result.routedQueued, {badge:null,icons:[['running','1']]}, 'a RouterAgent task first delivered as a queued snapshot contributes to sidebar execution without a creation push')
 assert.equal(result.stayedOnBoard, true, 'discovering a background task keeps the current board open')
 assert.deepEqual(result.routedRunning, result.routedQueued, 'the same snapshot-discovered task remains visible while running')
 assert.deepEqual(result.routedRepeated, result.routedRunning, 'repeated snapshots and a late creation push do not count the task twice')
-assert.deepEqual(result.routedCompleted, {badge:null,icons:[['acceptance','1']]}, 'completion of the discovered task replaces execution with the unread result reminder')
+assert.deepEqual(result.routedCompleted, {badge:{text:'1',waiting:false},icons:[['result','1']]}, 'completion of the discovered task replaces execution with the unread result reminder')
 assert.deepEqual(result.routedArchived, {badge:null,icons:[]}, 'archiving the discovered task removes its sidebar indicators')
 assert.deepEqual(result.scheduledRunning, {badge:null,icons:[['running','2']]}, 'two scheduled creations followed only by status pushes display the same running count as the board')
 assert.equal(result.scheduledStayedOnBoard, true, 'scheduled creations keep the current board open')
 assert.deepEqual(result.scheduledRepeated, result.scheduledRunning, 'repeated scheduled creation notifications do not duplicate the task count')
-assert.deepEqual(result.scheduledCompleted, {badge:null,icons:[['running','1'],['acceptance','1']]}, 'one scheduled completion replaces only its running count with a result reminder')
+assert.deepEqual(result.scheduledCompleted, {badge:{text:'1',waiting:false},icons:[['running','1'],['result','1']]}, 'one scheduled completion replaces only its running count with a result reminder')
 assert.deepEqual(result.scheduledResultArchived, {badge:null,icons:[['running','1']]}, 'archiving the completed scheduled task clears its result without changing the other execution count')
 assert.deepEqual(result.scheduledArchived, {badge:null,icons:[]}, 'archiving the other scheduled task clears the remaining execution count')
 assert.deepEqual(result.beforeReadingQuestion,{text:'1',waiting:true},'an unread question keeps the yellow requirement reminder')
@@ -362,4 +397,4 @@ assert.equal(result.viewedFailure,null,'reading an execution failure clears its 
 assert.deepEqual(result.globalFailureMarkers,['failed'],'the global board uses the same failure marker')
 assert.deepEqual(result.resumedFailure,{badge:null,markers:[]},'continuing clears the old exception marker and sidebar count')
 assert.deepEqual(result.archivedFailure,{badge:null,markers:[]},'archived tasks do not retain orphan reminders')
-console.log('PASS task board answers clear sidebar reminders; failed answers, other pending tasks, persistence and later unread progress remain correct')
+console.log('PASS task board answers clear sidebar reminders; failed answers, other pending tasks, persistence and later unread progress remain correct, and pending acceptance shares the green result number with progress')

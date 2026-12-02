@@ -93,7 +93,12 @@ export function appendEventSnapshot(events: UAEvent[], event: UAEvent, preserveT
       if (prior.type === 'turn_completed' || prior.type === 'turn_started' ||
           prior.type === 'user_message' || prior.type === 'goal_message') break
       if (prior.type !== event.type || prior.payload?.id !== id) continue
-      if (prior.state === 'running' && prior.payload?.turnId === event.payload?.turnId) {
+      if (prior.payload?.turnId === event.payload?.turnId) {
+        if (event.state === 'running' &&
+            (prior.state === 'success' || prior.state === 'failed' || prior.state === 'cancelled') &&
+            (event.type === 'agent_message' || event.type === 'reasoning')) {
+          return i
+        }
         events[i] = { ...event, ...(preserveTimeline ? { seq: prior.seq, ts: prior.ts } : {}),
           payload: { ...prior.payload, ...event.payload } }
         return i

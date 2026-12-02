@@ -79,7 +79,7 @@ export class ClaudeSdkSideRunner extends EventEmitter {
       this.config = { ...this.config, collaborationMode: mode }; this.emit('collaborationModeChanged', mode); return
     }
     await this.runner.setClaudePermissionMode(mode === 'plan' ? 'plan' : 'default')
-    this.config = { ...this.config, collaborationMode: mode, permissionMode: mode === 'plan' ? 'plan' : 'ask' }
+    this.config = { ...this.config, collaborationMode: mode, permissionMode: mode === 'plan' ? 'plan' : 'full-access' }
     this.emit('collaborationModeChanged', mode)
   }
   respond(requestId: string, answer: any): { handled: boolean; hasPendingRequests: boolean } { return this.runner.respond(requestId, answer) }

@@ -7,7 +7,7 @@ import { assertKimiWebConfig, kimiSessionRuntimeEnv, KIMI_PERMISSION_VALUES } fr
 import type { KimiWebMcpServer } from './kimiWebRuntimeHome.ts'
 import { kimiWebTranscriptEvents } from './kimiWebEventProjection.ts'
 import { readKimiTranscript } from './kimiHistory.ts'
-import { KimiWebError, type KimiWebTransport, type KimiWebSnapshot, type KimiWebStreamHandlers, type KimiWebSubscription } from './kimiWebTransport.ts'
+import { assertKimiWebOpenApi, KimiWebError, type KimiWebTransport, type KimiWebSnapshot, type KimiWebStreamHandlers, type KimiWebSubscription } from './kimiWebTransport.ts'
 import { acquireKimiWebService, type KimiWebLease } from './kimiWebService.ts'
 
 /** Kimi Code 2.2.0 official REST surface; budgets remain model-controlled. */
@@ -67,7 +67,7 @@ export interface KimiWebAgentProfile {
   plan_mode?: boolean
   swarm_mode?: boolean
 }
-export type KimiWebContent = { type: 'text'; text: string } | { type: 'image'; source: { kind: 'base64'; media_type: string; data: string } } | { type: 'file'; path: string; name?: string; media_type?: string; size?: number }
+export type KimiWebContent = { type: 'text'; text: string } | { type: 'image'; source: { kind: 'base64'; media_type: string; data: string } | { kind: 'file'; file_id: string }; name?: string } | { type: 'file'; path: string; name?: string; media_type?: string; size?: number }
 export type KimiWebQuestionAnswer =
   | { kind: 'single'; option_id: string }
   | { kind: 'multi'; option_ids: string[] }
@@ -130,12 +130,7 @@ export class KimiWebRuntime {
       }
       runtime.transport = runtime.lease.transport
       const openapi = await runtime.transport.specification('/openapi.json')
-      for (const [path, method] of [
-        ['/api/v1/sessions/{session_id}/goal', 'get'],
-        ['/api/v1/sessions/{session_id}/profile', 'post'],
-        ['/api/v1/sessions/{session_id}/prompts', 'post'],
-        ['/api/v1/sessions/{session_id}/prompts/{tail}', 'post']
-      ]) if (!openapi.paths?.[path]?.[method]) throw new KimiWebError('official_api_unsupported')
+      assertKimiWebOpenApi(openapi)
       const asyncapi = await runtime.transport.specification('/asyncapi.json')
       if (typeof asyncapi.asyncapi !== 'string') throw new KimiWebError('official_events_unsupported')
       if (options.nativeSessionId) runtime.nativeSessionId = options.nativeSessionId
@@ -164,6 +159,11 @@ export class KimiWebRuntime {
   private path(resource: string): string { return `/api/v1/sessions/${encodeURIComponent(this.nativeSessionId)}/${resource}` }
   private api(): KimiWebTransport { if (this.closed || !this.transport) throw new KimiWebError('runtime_closed'); return this.transport }
   get usesTurnsProtocol(): boolean { return this.api().turnsProtocol }
+  get supportsFileUpload(): boolean { return this.api().fileUpload }
+  uploadFile(data: Uint8Array, options: { name: string; mediaType: string }): Promise<{ id: string; name: string; media_type: string; size: number }> {
+    return this.api().uploadFile(data, options)
+  }
+  deleteFile(fileId: string): Promise<void> { return this.api().deleteFile(fileId) }
   private serialize<T>(operation: () => Promise<T>): Promise<T> {
     const task = this.operations.then(operation)
     this.operations = task.then(() => {}, () => {})
@@ -241,7 +241,9 @@ export class KimiWebRuntime {
       return { kind: 'notice', text: name === 'status' ? `Session: ${this.nativeSessionId}\nModel: ${state.model || '(unbound)'}\nMode: ${state.plan_mode ? 'plan' : state.permission || 'manual'}\nWorking directory: ${this.options.config.workdir}` : `Context: ${state.context_tokens || 0} / ${state.max_context_tokens || '?'} tokens\nSession total: ${(total.input_tokens || 0) + (total.cache_read_tokens || 0) + (total.cache_creation_tokens || 0)} input, ${total.output_tokens || 0} output` }
     }
     if (name === 'mcp' || name === 'tasks') {
-      const rows = name === 'mcp' ? (await this.api().request<any>('GET', '/api/v1/mcp/servers')).servers : (await this.tasks()).items.filter(task => task.status === 'running')
+      const mcp = name === 'mcp' ? await this.api().request<any>('GET', '/api/v1/mcp/servers') : undefined
+      // KAP 1.0.0 returns the server list directly; older builds wrapped it in { servers }.
+      const rows = name === 'mcp' ? (Array.isArray(mcp) ? mcp : mcp?.servers) : (await this.tasks()).items.filter(task => task.status === 'running')
       return { kind: 'notice', text: rows?.length ? rows.map((row: any) => `- ${row.name || row.id}: ${row.description || row.transport || ''} (${row.status})`).join('\n') : name === 'mcp' ? 'No MCP servers configured for this session.' : 'No background tasks.' }
     }
     if (name.includes(':')) throw new KimiWebError('plugin_command_unsupported')
@@ -275,24 +277,54 @@ export class KimiWebRuntime {
     })
   }
 
+  /**
+   * KAP 1.0.0 has no REST goal read, so a profile write is confirmed by polling the
+   * stream-backed goal until it reaches the expected state.
+   */
+  private async awaitGoal(matches: (goal: KimiWebGoal | null) => boolean): Promise<KimiWebGoal | null> {
+    const deadline = Date.now() + this.api().timeoutMs
+    let goal = await this.getGoal()
+    while (!matches(goal) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 25))
+      goal = await this.getGoal()
+    }
+    if (!matches(goal)) throw new KimiWebError('goal_not_applied')
+    return goal
+  }
+
   /** Creates the native goal. Subscribe before submitting its first prompt. */
   createGoal(input: { objective: string; tokenBudget?: number; turnBudget?: number; wallClockBudgetMs?: number }): Promise<KimiWebGoal | null> {
     if (input.tokenBudget !== undefined || input.turnBudget !== undefined || input.wallClockBudgetMs !== undefined) return Promise.reject(new KimiWebError('goal_budget_unsupported'))
     if (!input.objective?.trim()) return Promise.reject(new KimiWebError('goal_objective_empty'))
     return this.serialize(async () => {
-      await this.api().request('POST', this.path('profile'), { agent_config: { goal_objective: input.objective } })
-      return this.getGoal()
+      const api = this.api()
+      if (api.goalEndpoint) {
+        await api.request('POST', this.path('profile'), { agent_config: { goal_objective: input.objective } })
+        return this.getGoal()
+      }
+      await api.request('POST', this.path('profile'), { agent_config: { goal_objective: input.objective } })
+      return this.awaitGoal(goal => goal?.objective === input.objective && goal.status === 'active')
     })
   }
 
   controlGoal(action: 'pause' | 'resume' | 'cancel'): Promise<KimiWebGoal | null> {
     if (!['pause', 'resume', 'cancel'].includes(action)) return Promise.reject(new KimiWebError('goal_control_invalid'))
     return this.serialize(async () => {
-      try { await this.api().request('POST', this.path('profile'), { agent_config: { goal_control: action } }) }
-      catch (error) {
-        if (action !== 'cancel' || !(error instanceof KimiWebError) || error.code !== 40914 || await this.getGoal() !== null) throw error
+      const api = this.api()
+      if (api.goalEndpoint) {
+        try { await api.request('POST', this.path('profile'), { agent_config: { goal_control: action } }) }
+        catch (error) {
+          if (action !== 'cancel' || !(error instanceof KimiWebError) || error.code !== 40914 || await this.getGoal() !== null) throw error
+        }
+        return this.getGoal()
       }
-      return this.getGoal()
+      try { await api.request('POST', this.path('profile'), { agent_config: { goal_control: action } }) }
+      catch (error) {
+        if (action !== 'cancel' || !(error instanceof KimiWebError) || error.code !== 40914) throw error
+      }
+      return this.awaitGoal(goal => action === 'pause' ? goal?.status === 'paused'
+        : action === 'cancel' ? goal === null
+        : goal !== null && (goal.status === 'active' || goal.status === 'complete' || goal.status === 'blocked'))
     })
   }
 
@@ -321,7 +353,12 @@ export class KimiWebRuntime {
       // The server accepted a new turn if the previous one ended during enqueue.
       if (prompt.status !== 'queued') return { steered: false, prompt_ids: [prompt.prompt_id], prompt_id: prompt.prompt_id }
       let result: { steered: boolean; prompt_ids: string[] }
-      try { result = await this.api().request('POST', this.path(`prompts/${encodeURIComponent(prompt.prompt_id)}:steer`)) }
+      try {
+        // KAP 1.0.0 replaced the per-prompt steer with one batch endpoint.
+        result = this.api().batchPromptSteer
+          ? await this.api().request('POST', this.path('prompts:steer'), { prompt_ids: [prompt.prompt_id] })
+          : await this.api().request('POST', this.path(`prompts/${encodeURIComponent(prompt.prompt_id)}:steer`))
+      }
       catch {
         // Enqueue already acknowledged delivery; a late steer conflict cannot undo it.
         return { steered: false, prompt_ids: [prompt.prompt_id], prompt_id: prompt.prompt_id }
@@ -330,7 +367,14 @@ export class KimiWebRuntime {
     })
   }
   abortPrompt(promptId: string): Promise<{ aborted: boolean }> { return this.api().request('POST', this.path(`prompts/${encodeURIComponent(promptId)}:abort`)) }
-  abortSession(): Promise<{ aborted: boolean }> { return this.api().request('POST', `/api/v1/sessions/${encodeURIComponent(this.nativeSessionId)}:abort`) }
+  async abortSession(): Promise<{ aborted: boolean }> {
+    if (this.api().sessionCancelAction) {
+      // KAP 1.0.0 replaced :abort with :cancel and answers { cancelled }.
+      const result = await this.api().request<any>('POST', `/api/v1/sessions/${encodeURIComponent(this.nativeSessionId)}:cancel`, {})
+      return { aborted: result?.cancelled === true }
+    }
+    return this.api().request('POST', `/api/v1/sessions/${encodeURIComponent(this.nativeSessionId)}:abort`)
+  }
   async pendingApprovals(): Promise<{ items: any[] }> {
     const rows = (await this.snapshot()).pending_approvals
     if (!Array.isArray(rows)) throw new KimiWebError('snapshot_invalid')
@@ -353,8 +397,8 @@ export class KimiWebRuntime {
   }
   dismissQuestion(questionId: string): Promise<unknown> {
     return this.lease?.interactionResponses
-      ? this.api().request('POST', this.path(`interactions/${encodeURIComponent(questionId)}`), { kind: 'question', dismissed: true }, [0, 40909])
-      : this.api().request('POST', this.path(`questions/${encodeURIComponent(questionId)}:dismiss`), undefined, [0, 40909])
+      ? this.api().request('POST', this.path(`interactions/${encodeURIComponent(questionId)}`), { kind: 'question', dismissed: true }, [0, 40902, 40909])
+      : this.api().request('POST', this.path(`questions/${encodeURIComponent(questionId)}:dismiss`), undefined, [0, 40902, 40909])
   }
 
   closeAndWait(): Promise<void> {
@@ -372,7 +416,7 @@ export class KimiWebRuntime {
 }
 
 export function profileFromConfig(config: SessionConfig): KimiWebAgentProfile {
-  const permission = config.permissionMode || 'ask'
+  const permission = config.permissionMode || 'unattended'
   if (!Object.hasOwn(KIMI_PERMISSION_VALUES, permission)) throw new KimiWebError('permission_mode_unsupported')
   return {
     ...(config.model && config.model !== 'default' ? { model: config.model } : {}),

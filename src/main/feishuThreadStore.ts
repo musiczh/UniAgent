@@ -4,16 +4,13 @@ import type { FeishuThreadLink } from '../shared/types.ts'
 import { resolveUserDataHome } from './userData.ts'
 
 /**
- * 需求4 — persistent session ↔ Feishu 话题(thread) mapping. One session binds one
- * thread; every push replies into that same thread. Survives app restarts so the
- * thread continuity is preserved and the水位(`lastPushedSeq`) still dedupes after
- * a WS reconnect. Best-effort disk I/O (like the other UniAgent stores) — a
- * corrupt/absent file resets to empty rather than throwing.
+ * Persistent Session bindings with one delivery watermark per Feishu topic.
+ * The first binding is the default destination for single-topic operations.
  */
 export class FeishuThreadStore {
   private readonly file: string
   private readonly inboundFile: string
-  private links: Map<string, FeishuThreadLink>
+  private links: Map<string, FeishuThreadLink[]>
   private handledInbound: Set<string>
   private pendingInbound: Set<string>
 
@@ -26,14 +23,16 @@ export class FeishuThreadStore {
     this.pendingInbound = inbound.pending
   }
 
-  private load(): Map<string, FeishuThreadLink> {
+  private load(): Map<string, FeishuThreadLink[]> {
     try {
       const raw = JSON.parse(readFileSync(this.file, 'utf8'))
       if (Array.isArray(raw)) {
-        const map = new Map<string, FeishuThreadLink>()
+        const map = new Map<string, FeishuThreadLink[]>()
         for (const item of raw) {
           if (item && typeof item.sessionId === 'string' && typeof item.chatId === 'string' && typeof item.rootMessageId === 'string') {
-            map.set(item.sessionId, {
+            const links = map.get(item.sessionId) || []
+            if (links.some(link => link.rootMessageId === item.rootMessageId)) continue
+            links.push({
               sessionId: item.sessionId,
               chatId: item.chatId,
               rootMessageId: item.rootMessageId,
@@ -44,10 +43,12 @@ export class FeishuThreadStore {
               rootTitleSyncBlocked: item.rootTitleSyncBlocked === true || undefined,
               rootTitleRetryAt: Number.isFinite(item.rootTitleRetryAt) ? item.rootTitleRetryAt : undefined,
               threadId: typeof item.threadId === 'string' ? item.threadId : undefined,
+              boundAt: Number.isFinite(item.boundAt) ? item.boundAt : undefined,
               lastPushedSeq: Number.isFinite(item.lastPushedSeq) ? item.lastPushedSeq : 0,
               pendingRequestId: typeof item.pendingRequestId === 'string' ? item.pendingRequestId : undefined,
               driver: item.driver === 'feishu' || item.driver === 'app' ? item.driver : undefined
             })
+            map.set(item.sessionId, links)
           }
         }
         return map
@@ -57,10 +58,7 @@ export class FeishuThreadStore {
   }
 
   private persist(): void {
-    try {
-      if (!existsSync(dirname(this.file))) mkdirSync(dirname(this.file), { recursive: true })
-      writeFileSync(this.file, JSON.stringify([...this.links.values()], null, 2), { encoding: 'utf8', mode: 0o600 })
-    } catch { /* best effort */ }
+    try { this.writeAtomically(this.file, this.all()) } catch { /* best effort */ }
   }
 
   private loadInbound(): { handled: Set<string>; pending: Set<string> } {
@@ -80,7 +78,7 @@ export class FeishuThreadStore {
       }
     } catch { /* absent / corrupt → empty */ }
     return {
-      handled: new Set([...this.links.values()].map((link) => link.rootMessageId).slice(-500)),
+      handled: new Set(this.all().map((link) => link.rootMessageId).slice(-500)),
       pending: new Set()
     }
   }
@@ -92,11 +90,15 @@ export class FeishuThreadStore {
   }
 
   private persistInbound(handled: string[], pending: string[]): void {
-    const temporary = `${this.inboundFile}.${process.pid}.tmp`
+    this.writeAtomically(this.inboundFile, { handled, pending })
+  }
+
+  private writeAtomically(file: string, content: unknown): void {
+    const temporary = `${file}.${process.pid}.tmp`
     try {
-      if (!existsSync(dirname(this.inboundFile))) mkdirSync(dirname(this.inboundFile), { recursive: true })
-      writeFileSync(temporary, JSON.stringify({ handled, pending }), { encoding: 'utf8', mode: 0o600 })
-      renameSync(temporary, this.inboundFile)
+      if (!existsSync(dirname(file))) mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(temporary, JSON.stringify(content), { encoding: 'utf8', mode: 0o600 })
+      renameSync(temporary, file)
     } catch (error) {
       try { unlinkSync(temporary) } catch { /* absent */ }
       throw error
@@ -134,35 +136,63 @@ export class FeishuThreadStore {
   }
 
   bySession(sessionId: string): FeishuThreadLink | undefined {
-    return this.links.get(sessionId)
+    return this.links.get(sessionId)?.[0]
+  }
+
+  forSession(sessionId: string): readonly FeishuThreadLink[] {
+    return this.links.get(sessionId) || []
+  }
+
+  topic(sessionId: string, rootMessageId: string): FeishuThreadLink | undefined {
+    return this.forSession(sessionId).find(link => link.rootMessageId === rootMessageId)
   }
 
   byThread(threadId: string): FeishuThreadLink | undefined {
     if (!threadId) return undefined
-    for (const link of this.links.values()) if (link.threadId === threadId) return link
-    return undefined
+    for (const links of this.links.values()) {
+      const found = links.find(link => link.threadId === threadId)
+      if (found) return found
+    }
   }
 
   /** Reverse-lookup by the thread's root message id (parent_id of a reply). */
   byRootMessage(rootMessageId: string): FeishuThreadLink | undefined {
     if (!rootMessageId) return undefined
-    for (const link of this.links.values()) if (link.rootMessageId === rootMessageId) return link
-    return undefined
+    for (const links of this.links.values()) {
+      const found = links.find(link => link.rootMessageId === rootMessageId)
+      if (found) return found
+    }
   }
 
   upsert(link: FeishuThreadLink): FeishuThreadLink {
-    this.links.set(link.sessionId, link)
+    this.links.set(link.sessionId, [link, ...this.forSession(link.sessionId).slice(1).filter(topic => topic.rootMessageId !== link.rootMessageId)])
     this.persist()
     this.onLinksChanged?.()
     return link
   }
 
+  addTopic(link: FeishuThreadLink): FeishuThreadLink {
+    const existing = this.byRootMessage(link.rootMessageId)
+    if (existing) {
+      if (existing.sessionId !== link.sessionId || existing.chatId !== link.chatId || existing.botAppId !== link.botAppId) {
+        throw new Error('当前话题已绑定其他会话')
+      }
+      return existing
+    }
+    this.writeAtomically(this.file, [...this.all(), link])
+    this.links.set(link.sessionId, [...this.forSession(link.sessionId), link])
+    this.onLinksChanged?.()
+    return link
+  }
+
   /** Merge a partial patch onto an existing link (no-op if unknown session). */
-  patch(sessionId: string, patch: Partial<FeishuThreadLink>): FeishuThreadLink | undefined {
-    const current = this.links.get(sessionId)
+  patch(sessionId: string, patch: Partial<FeishuThreadLink>, rootMessageId?: string): FeishuThreadLink | undefined {
+    const links = this.links.get(sessionId)
+    const index = rootMessageId === undefined ? 0 : links?.findIndex(link => link.rootMessageId === rootMessageId) ?? -1
+    const current = links?.[index]
     if (!current) return undefined
     const next = { ...current, ...patch, sessionId: current.sessionId }
-    this.links.set(sessionId, next)
+    links![index] = next
     this.persist()
     return next
   }
@@ -175,6 +205,6 @@ export class FeishuThreadStore {
   }
 
   all(): FeishuThreadLink[] {
-    return [...this.links.values()]
+    return [...this.links.values()].flat()
   }
 }

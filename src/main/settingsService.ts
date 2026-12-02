@@ -1,11 +1,11 @@
 import type { AgentDef, AppSettings, AppSettingsPatch, TaskTitleGenerationConfig } from '../shared/types'
 import type { AssistantDetail, AssistantInput, PersonalAssistant } from '../shared/assistant'
 import { DISTRIBUTION_SETTINGS_CATEGORIES } from '../shared/settingsNavigation'
-import { SETTINGS_SECTIONS, settingsObject, mergeSettingValue, validateSettingsFields, type SettingsSection, type SettingField, type SettingSchema } from '../shared/settingsDefinition'
+import { SETTINGS_SECTIONS, settingProperty, settingsObject, mergeSettingValue, validateSettingsFields, type SettingsSection, type SettingField, type SettingSchema } from '../shared/settingsDefinition'
 import { parseRecoverySettings } from '../shared/sessionRecovery'
 import { resolveTaskTitleConfig } from '../shared/taskTitle'
 import { superAgentModels, superAgentUnavailable } from '../shared/superAgent'
-import { routerModels, type RouterConfig } from '../shared/router'
+import { resolveRouterModel, routerConfig, routerModels, type RouterConfig } from '../shared/router'
 import { manageRevision, publicManagementValue } from './assistant/manageValue'
 
 export interface SettingsServiceDeps {
@@ -24,13 +24,13 @@ function record(value: unknown): Values {
   return value
 }
 function resolvePath(path: unknown): { path: string; section?: SettingsSection; keys: string[]; schema?: SettingSchema } {
-  if (typeof path !== 'string' || !/^\/(?:[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*)?$/.test(path) || path.length > 1000) throw new Error('invalid_settings_path')
+  if (typeof path !== 'string' || !/^\/(?:[a-zA-Z0-9_:-]+(?:\/[a-zA-Z0-9_:-]+)*)?$/.test(path) || path.length > 1000) throw new Error('invalid_settings_path')
   const section = SETTINGS_SECTIONS.find(section => path === section.path || path.startsWith(section.path+'/'))
   const keys = section ? path.slice(section.path.length).split('/').filter(Boolean) : []
   let schema: SettingSchema | undefined = section && { type:'object',properties:section.fields }
   for (const key of keys) {
-    if (!Object.hasOwn(schema?.properties || {},key)) throw new Error('settings_path_not_found: '+path)
-    schema = schema!.properties![key]
+    schema = settingProperty(schema, key)
+    if (!schema) throw new Error('settings_path_not_found: '+path)
   }
   if (!section && path !== '/' && !SETTINGS_SECTIONS.some(section => section.path.startsWith(path+'/')) && !DISTRIBUTION_SETTINGS_CATEGORIES.some(category => '/'+category.id === path)) throw new Error('settings_path_not_found: '+path)
   return { path,section,keys,schema }
@@ -57,7 +57,7 @@ export class SettingsService {
     const models = agent ? section.key === 'router' ? routerModels(agent) : superAgent ? superAgentModels(agent) : agent.models : []
     const model = ['taskTitleGeneration', 'requirementCuration'].includes(section.key || '')
       ? resolveTaskTitleConfig({...values,enabled:true} as unknown as TaskTitleGenerationConfig,agents).modelDef
-      : models.find(model => model.id === (values.model ?? values.defaultModel))
+      : section.key === 'router' ? resolveRouterModel(agent, routerConfig(values)) : models.find(model => model.id === (values.model ?? values.defaultModel))
     switch (schema.options) {
       case 'agents': return agents.map(agent => ({ value:agent.id,label:agent.name }))
       case 'models': return models.map(model => ({ value:model.id,label:model.label,modelSource:model.modelSource }))
@@ -123,12 +123,13 @@ export class SettingsService {
       const current = this.deps.appSettings(), values = sectionValues(section,current as unknown as Values)
       if (typeof expectedRevision !== 'string' || manageRevision(values) !== expectedRevision) throw new Error('revision_conflict: 请重新读取设置')
       const next = mergeSettingValue(values,changes) as Values
+      if (section.key === 'router' && (Object.hasOwn(changes, 'model') || Object.hasOwn(changes, 'agentId')) && !Object.hasOwn(changes, 'modelSource')) delete next.modelSource
       this.validateDomain(section,next,changes)
       if (section.key === 'router') {
         if (!this.deps.saveRouter) throw new Error('Router 设置服务不可用')
         await this.deps.saveRouter(next as unknown as RouterConfig,Number(values.version))
       } else {
-        const partial = Object.fromEntries(Object.keys(changes).map(key => [key,changes[key] === null ? undefined : next[key]]))
+        const partial = Object.fromEntries(Object.keys(changes).map(key => [key,changes[key] === null ? undefined : section.key === 'planQuota' ? changes[key] : next[key]]))
         const appPatch = section.key ? { [section.key]:partial } : changes
         const stored = this.deps.patchSettings(appPatch as AppSettingsPatch)
         this.verify(section,next,stored as unknown as Values)
@@ -136,7 +137,7 @@ export class SettingsService {
     } else {
       const { assistant } = await this.deps.assistant(), values = sectionValues(section,assistant as unknown as Values)
       if (typeof expectedRevision !== 'string' || manageRevision(values) !== expectedRevision) throw new Error('revision_conflict: 请重新读取设置')
-      const { id,createdAt,updatedAt,...config } = assistant
+      const { id,createdAt,updatedAt,permissionDefaultsVersion,...config } = assistant
       const input = mergeSettingValue(config,changes) as AssistantInput
       this.validateDomain(section,input as unknown as Values,changes)
       const saved = await this.deps.saveAssistant(input,[],assistant)
@@ -163,11 +164,12 @@ export class SettingsService {
     const needsAgent = section.store === 'assistant' || checkSelection && !!(next.agentId || next.defaultAgentId)
     if (needsAgent && !agent) throw new Error('invalid_agentId: 所选 Agent 不存在')
     const selectedModel = next.model ?? next.defaultModel
-    if (checkSelection && selectedModel && (!agent || !agent.models.some(model => model.id === selectedModel))) throw new Error('invalid_model: 所选模型不存在')
-    const model = title?.modelDef ?? agent?.models.find(model => model.id === selectedModel)
+    const selected = section.key === 'router' ? resolveRouterModel(agent, routerConfig(next)) : agent?.models.find(model => model.id === selectedModel)
+    if (checkSelection && selectedModel && !selected) throw new Error('invalid_model: 所选模型不存在')
+    const model = title?.modelDef ?? selected
     if (checkSelection && next.effort && model && !model.efforts.some(effort => effort === next.effort)) throw new Error('invalid_effort: 模型不支持此思考强度')
     if (checkSelection && next.defaultEffort && model && !model.efforts.some(effort => effort === next.defaultEffort)) throw new Error('invalid_defaultEffort: 模型不支持此思考强度')
-    if (next.defaultPermissionMode && !agent?.capabilities.permissionModes.some(mode => mode.id === next.defaultPermissionMode)) throw new Error('invalid_defaultPermissionMode')
+    if (next.defaultPermissionMode && (agent || selectionChanged) && !agent?.capabilities.permissionModes.some(mode => mode.id === next.defaultPermissionMode)) throw new Error('invalid_defaultPermissionMode')
     if (section.key === 'feishu' || section.key === 'assistantFeishu') {
       if (next.enabled && (!next.appId || !next.appSecret)) throw new Error('请先在飞书设置中完成机器人授权')
       if (next.idleThresholdSec !== 0 && Number(next.idleThresholdSec) < 10) throw new Error('invalid_idleThresholdSec: 允许 0 或 10～3600 秒')
@@ -200,7 +202,7 @@ export class SettingsService {
       if ('router' in patch) throw new Error('Router 配置请使用 /requirement-tasks/router')
       return this.deps.patchSettings(patch as AppSettingsPatch)
     }
-    const {id,createdAt,updatedAt,...config} = source as PersonalAssistant
+    const {id,createdAt,updatedAt,permissionDefaultsVersion,...config} = source as PersonalAssistant
     return this.deps.saveAssistant(mergeSettingValue(config,patch) as AssistantInput,[],source as PersonalAssistant)
   }
 }

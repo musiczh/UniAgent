@@ -28,7 +28,7 @@ export async function withForkClaude<T>(agent: AgentDef, config: SessionConfig, 
   try {
     const launch = buildCommand(agent, { ...config, ...(runtime ? { model: runtime.model } : {}) }, '', nativeId, undefined, undefined, undefined, true)
     const sdkLaunch = claudeSdkLaunch(agent.bin, config.workdir, [...launch.args, ...(runtime?.args || [])],
-      { ...process.env, ...launch.env, ...nativeCredentialEnv('claude'), ...runtime?.env })
+      { ...process.env, ...launch.env, ...nativeCredentialEnv('claude'), ...runtime?.env }, undefined, agent.version)
     client = new ClaudeSdkClient({ options: { ...sdkLaunch.options,
       ...(restricted ? { tools: [], strictMcpConfig: true, mcpServers: {}, maxTurns: 1 } : {}),
       settings: { ...runtime?.settings, disableAllHooks: true },

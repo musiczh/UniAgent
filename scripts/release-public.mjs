@@ -36,7 +36,7 @@ async function payloadDigest(prepared) {
 }
 
 export function validateCompatibility(report, fingerprint, internal = true, now = Date.now()) {
-  const expected = ['codex', 'claude', 'grok', 'kimi', 'deepseek', 'mcode', 'zcode', 'qoder', ...(internal ? ['nika', 'traex'] : [])]
+  const expected = ['codex', 'claude', 'grok', 'kimi', 'deepseek', 'mcode', 'zcode', 'qoder', 'stepcode', 'antigravity', ...(internal ? ['nika', 'traex'] : [])]
   if (report?.sourceFingerprint !== fingerprint || !Number.isFinite(Date.parse(report.checkedAt)) ||
       now - Date.parse(report.checkedAt) > 24 * 60 * 60 * 1000 || Date.parse(report.checkedAt) > now + 60_000) throw new Error('Missing or stale Agent compatibility report for this source')
   for (const id of expected) {
@@ -313,7 +313,7 @@ export async function publishPublic(version, options = {}) {
   let release = findGithubRelease(tag)
   if (!release) {
     const notes = join(directory, 'release-notes.md')
-    await writeFile(notes, `${PUBLIC_APP_NAME} ${version}\n\n支持八种公开 Agent，包含会话、工具能力、飞书助手、评论、定时任务和本机用量。\n\n官网：${PUBLIC_SITE}\n\nSHA-256：${prepared.manifest.sha256}\n`)
+    await writeFile(notes, `${PUBLIC_APP_NAME} ${version}\n\n支持十种公开 Agent，包含会话、工具能力、飞书助手、评论、定时任务和本机用量。\n\n官网：${PUBLIC_SITE}\n\nSHA-256：${prepared.manifest.sha256}\n`)
     run('gh', ['release', 'create', tag, '--repo', repository, '--verify-tag', '--draft', '--title', `${PUBLIC_APP_NAME} v${version}`, '--notes-file', notes])
     release = findGithubRelease(tag)
     if (!release) throw new Error('Created GitHub release is not visible yet; retry the same release')

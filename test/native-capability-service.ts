@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { NativeCapabilityService } from '../src/main/nativeCapabilityService.ts'
+import { discoverAntigravityNativeSnapshot, formatAntigravityTurnPrompt } from '../src/main/antigravityNativeCapabilities.ts'
 import type { AgentDef } from '../src/shared/types.ts'
-import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, symlink, writeFile, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -398,4 +399,129 @@ test('serializes invalidated discovery and never caches an obsolete generation',
   assert.deepEqual(await joined, await newer)
   assert.deepEqual((await service.discover(codexAgent, '/repo')).candidates.map((candidate) => candidate.id), ['skill:/skills/newer/SKILL.md'])
   assert.equal(attempts, 4, 'the newest cache entry must avoid a fifth provider request')
+})
+
+test('Antigravity discovers workspace, ~/.gemini, ~/.agents/skills, plugin, builtin skills, MCPs and deduplicated commands', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'uniagent-agy-native-cap-'))
+  const home = join(root, 'home')
+  const repo = join(root, 'repo')
+  const nested = join(repo, 'packages/app')
+  const outsideSkillDir = join(root, 'outside-skills/escaped')
+  const linkedSkillTarget = join(home, '.local/share/linked-skill')
+  const makeSkill = async (dir: string, name: string, description: string) => {
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'SKILL.md'), `---\nname: ${name}\ndescription: ${description}\n---\nBody\n`)
+  }
+  const previousHome = process.env.HOME
+  try {
+    await mkdir(join(repo, '.git'), { recursive: true })
+    await mkdir(nested, { recursive: true })
+    await mkdir(join(home, '.gemini/config/plugins/enabled-plug'), { recursive: true })
+    await mkdir(join(home, '.gemini/config/plugins/disabled-plug'), { recursive: true })
+    await mkdir(join(home, '.agents/skills'), { recursive: true })
+
+    await makeSkill(join(repo, '.agents/skills/ws-skill'), 'ws-skill', 'Workspace skill')
+    await makeSkill(join(repo, '.agents/skills/shared-collision'), 'shared-collision', 'Workspace wins')
+    await makeSkill(join(repo, 'extra-skills/manifest-skill'), 'manifest-skill', 'From workspace manifest')
+    await makeSkill(outsideSkillDir, 'escaped-skill', 'Must not load outside repo root')
+    await writeFile(join(repo, '.agents/skills.json'), JSON.stringify({
+      entries: [
+        { path: 'extra-skills' },
+        { path: '../outside-skills' }
+      ]
+    }))
+
+    await makeSkill(join(home, '.gemini/skills/gemini-wins'), 'gemini-wins', 'Gemini priority')
+    await makeSkill(join(home, '.agents/skills/gemini-wins'), 'gemini-wins', 'Lower priority shared')
+    await makeSkill(join(home, '.agents/skills/shared-collision'), 'shared-collision', 'Lower than workspace')
+    await makeSkill(join(home, '.agents/skills/shared-only'), 'shared-only', 'Cross-tool global skill')
+    await makeSkill(linkedSkillTarget, 'linked-skill', 'Symlinked global skill')
+    await symlink(linkedSkillTarget, join(home, '.agents/skills/linked-skill'))
+
+    await writeFile(join(home, '.gemini/config/config.json'), JSON.stringify({
+      plugins: { 'enabled-plug': { enabled: true }, 'disabled-plug': { enabled: false } }
+    }))
+    await makeSkill(join(home, '.gemini/config/plugins/enabled-plug/skills/plug-skill'), 'plug-skill', 'Enabled plugin skill')
+    await makeSkill(join(home, '.gemini/config/plugins/disabled-plug/skills/disabled-skill'), 'disabled-skill', 'Disabled plugin skill')
+    await makeSkill(join(home, '.gemini/antigravity-cli/builtin/skills/builtin-skill'), 'builtin-skill', 'Builtin skill')
+
+    await writeFile(join(home, '.gemini/config/mcp_config.json'), JSON.stringify({
+      mcpServers: {
+        uniagent: { command: 'node' },
+        github: { command: 'npx', description: 'GitHub MCP' },
+        disabledMcp: { command: 'npx', disabled: true }
+      }
+    }))
+
+    const agyAgent: AgentDef = {
+      ...codexAgent,
+      id: 'antigravity',
+      name: 'Antigravity',
+      bin: 'agy',
+      adapter: 'antigravity',
+      defaultModel: 'gemini-4-neon',
+      models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'high'], defaultEffort: 'high' }],
+      capabilities: {
+        modelSelect: true,
+        reasoningEffort: true,
+        permissionModes: [],
+        collaborationModes: ['default', 'plan'],
+        commands: ['plan', 'compact', 'shared-only'],
+        commandDetails: [
+          { name: 'plan', description: 'Plan carefully before executing.' },
+          { name: 'compact', description: 'Compact conversation.' },
+          { name: 'shared-only', description: 'Duplicate skill name from ACP' }
+        ]
+      }
+    }
+
+    const snapshot = await discoverAntigravityNativeSnapshot(agyAgent, nested, { home })
+    const skills = snapshot.candidates.filter(c => c.kind === 'skill')
+    const mcps = snapshot.candidates.filter(c => c.kind === 'mcp')
+    const commands = snapshot.candidates.filter(c => c.kind === 'command')
+
+    assert.deepEqual(
+      skills.map(s => [s.name, s.description]),
+      [
+        ['shared-collision', 'Workspace wins'],
+        ['ws-skill', 'Workspace skill'],
+        ['manifest-skill', 'From workspace manifest'],
+        ['gemini-wins', 'Gemini priority'],
+        ['plug-skill', 'Enabled plugin skill'],
+        ['linked-skill', 'Symlinked global skill'],
+        ['shared-only', 'Cross-tool global skill'],
+        ['builtin-skill', 'Builtin skill']
+      ]
+    )
+    assert.equal(skills.some(s => s.name === 'escaped-skill' || s.name === 'disabled-skill'), false)
+    assert.deepEqual(mcps.map(m => [m.name, m.startupStatus, m.description]), [['github', 'ready', 'GitHub MCP']])
+    assert.deepEqual(commands.map(c => [c.name, c.command, c.description]), [
+      ['plan', '/plan', 'Plan carefully before executing.'],
+      ['compact', '/compact', 'Compact conversation.']
+    ])
+    assert.equal(snapshot.actions.plan?.id, 'plan')
+    assert.equal(snapshot.actions.plan?.reasoningEffort, 'high')
+
+    process.env.HOME = home
+    const service = new NativeCapabilityService()
+    const viaService = await service.discover(agyAgent, nested, true)
+    assert.deepEqual(viaService.candidates.map(c => c.id), snapshot.candidates.map(c => c.id))
+
+    const pickedSkill = viaService.candidates.find(c => c.kind === 'skill' && c.name === 'shared-only')!
+    const pickedMcp = viaService.candidates.find(c => c.kind === 'mcp' && c.name === 'github')!
+    const resolved = await service.resolveSelection(agyAgent, nested, { candidateIds: [pickedSkill.id, pickedMcp.id] })
+    assert.equal(resolved?.skills.length, 1)
+    assert.equal(resolved?.skills[0].name, 'shared-only')
+    assert.deepEqual(resolved?.mcpServers, [{ name: 'github' }])
+
+    const formatted = formatAntigravityTurnPrompt('帮我检查一下', resolved)
+    assert.match(formatted, /^帮我检查一下\n\n用户选择的原生上下文：/)
+    assert.match(formatted, /使用原生技能：shared-only（.*SKILL\.md）/)
+    assert.match(formatted, /使用 MCP Server：github/)
+    assert.equal(formatAntigravityTurnPrompt('无选择', undefined), '无选择')
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME
+    else process.env.HOME = previousHome
+    await rm(root, { recursive: true, force: true })
+  }
 })

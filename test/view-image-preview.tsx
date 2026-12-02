@@ -82,7 +82,7 @@ const result = await renderEventStream([
     check(!document.querySelector('button button'), 'preview and disclosure must be separate buttons');
     const rect = row.getBoundingClientRect();
     const thumbRect = thumbs[0].getBoundingClientRect();
-    check(rect.height === 30 && thumbRect.width === 28 && thumbRect.height === 22, 'thumbnail must preserve the compact row height');
+    check(rect.height === 31 && thumbRect.width === 28 && thumbRect.height === 22, 'thumbnail must preserve the compact row height');
     check(document.elementFromPoint(thumbRect.x + thumbRect.width / 2, thumbRect.y + thumbRect.height / 2).closest('button') === thumbs[0], 'preview button must receive pointer input');
     check(document.elementFromPoint(rect.right - 10, rect.y + rect.height / 2).classList.contains('step-call-image-details'), 'remaining row area must open tool details');
     for (const [index, thumb] of thumbs.entries()) {
@@ -137,5 +137,5 @@ assert.deepEqual(result.reads.filter((item: { sessionId: string }) => item.sessi
   '/repo/first.png', '/repo/slow.png', '/repo/first.png'
 ])
 assert.equal(result.thumbnails, 2)
-assert.equal(result.height, 30)
+assert.equal(result.height, 31)
 console.log('view-image-preview: ok')

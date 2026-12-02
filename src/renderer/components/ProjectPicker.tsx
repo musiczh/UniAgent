@@ -44,14 +44,17 @@ export function ProjectPicker({
   const [query, setQuery] = useState('')
   const [creating, setCreating] = useState(false)
   const [editingRequirement, setEditingRequirement] = useState<Requirement | 'new' | null>(null)
+  const activeProjects = projects.filter((project) => !project.archived)
+  const archivedProjectIds = new Set(projects.filter((project) => project.archived).map((project) => project.id))
   const selected = projects.find((project) => project.id === projectId) || (!projectId ? projects.find((project) => project.isDefault) : undefined)
   const selectedRequirement = requirements?.find(requirement => requirement.id === requirementId)
   const automatic = autoRouting?.selected === true
   const normalizedQuery = query.trim().toLocaleLowerCase()
-  const unbound = requirements?.filter(r => !projects.some(project => project.id === r.projectId) && r.status !== 'archived' && r.name.toLocaleLowerCase().includes(normalizedQuery)) || []
+  const unbound = requirements?.filter(r => r.status !== 'archived' && r.name.toLocaleLowerCase().includes(normalizedQuery) &&
+    (!projects.some(project => project.id === r.projectId) || (!!r.projectId && archivedProjectIds.has(r.projectId)))) || []
   const visible = normalizedQuery
-    ? projects.filter((project) => `${project.name} ${project.primaryDirectory}`.toLocaleLowerCase().includes(normalizedQuery) || requirements?.some(r => r.projectId === project.id && r.status !== 'archived' && r.name.toLocaleLowerCase().includes(normalizedQuery)))
-    : projects
+    ? activeProjects.filter((project) => `${project.name} ${project.primaryDirectory}`.toLocaleLowerCase().includes(normalizedQuery) || requirements?.some(r => r.projectId === project.id && r.status !== 'archived' && r.name.toLocaleLowerCase().includes(normalizedQuery)))
+    : activeProjects
   const useWorktree = workspaceSelection?.mode === 'worktree'
   const worktreeDisabled = disabled || !automatic && !gitInfo?.canCreateWorktree
 
@@ -62,7 +65,7 @@ export function ProjectPicker({
       <details ref={detailsRef} className="project-picker" name="new-task-menu" onToggle={(event) => setOpen(event.currentTarget.open)}>
         <summary className={`cfg-dir project-picker-trigger${!automatic && requirementId ? ' requirement-scope-trigger' : ''}`} title={automatic ? '判断归属后新建或继续已有任务' : requirementId ? selectedRequirement?.name : selected?.primaryDirectory} aria-disabled={disabled} onClick={(event) => { if (disabled) event.preventDefault() }}>
           {automatic ? <UiIcon name="router" size={14} /> : requirementId ? <UiIcon name="file" size={14} /> : <FolderIcon size={14} />}
-          <span>{automatic ? '自动归属' : requirementId ? selectedRequirement?.name || '需求不可用' : selected?.name || '选择项目'}{useWorktree ? ' · 工作树' : ''}</span>
+          <span>{automatic ? '自动归属' : requirementId ? selectedRequirement?.name || '需求不可用' : selected?.name || '选择项目'}{selected?.archived ? ' · 已归档' : ''}{useWorktree ? ' · 工作树' : ''}</span>
           <UiIcon name="chevron-right" size={12} />
         </summary>
         {open && <div ref={menuRef} className="project-picker-pop">
@@ -87,7 +90,7 @@ export function ProjectPicker({
               </button>
               {requirements?.filter(r => r.projectId === project.id && r.status !== 'archived' && (!normalizedQuery || project.name.toLocaleLowerCase().includes(normalizedQuery) || r.name.toLocaleLowerCase().includes(normalizedQuery))).map(r => <button key={r.id} type="button" role="option" aria-selected={!automatic && r.id === requirementId} className={`scope-picker-requirement${!automatic && r.id === requirementId ? ' is-selected' : ''}`} disabled={disabled || requirementsLoading || !!requirementsError} onClick={() => { onRequirementSelect?.(r); detailsRef.current?.removeAttribute('open') }}><UiIcon name="file" size={14} /><span><strong>{r.name}</strong><small>需求{r.status === 'done' ? ' · 已完成' : ''}</small></span>{!automatic && r.id === requirementId && <UiIcon name="check" size={13} />}</button>)}
             </div>)}
-            {unbound.map(r => <button key={r.id} type="button" role="option" aria-selected={!automatic && r.id === requirementId} disabled={disabled || requirementsLoading || !!requirementsError} onClick={() => { detailsRef.current?.removeAttribute('open'); setEditingRequirement(r) }}><UiIcon name="file" size={14} /><span><strong>{r.name}</strong><small>未绑定有效项目 · 点击设置</small></span></button>)}
+            {unbound.map(r => <button key={r.id} type="button" role="option" aria-selected={!automatic && r.id === requirementId} disabled={disabled || requirementsLoading || !!requirementsError} onClick={() => { detailsRef.current?.removeAttribute('open'); setEditingRequirement(r) }}><UiIcon name="file" size={14} /><span><strong>{r.name}</strong><small>{r.projectId && archivedProjectIds.has(r.projectId) ? '主项目已归档 · 点击设置' : '未绑定有效项目 · 点击设置'}</small></span></button>)}
             {requirementsLoading && <div className="project-picker-empty">正在读取需求…</div>}
             {requirementsError && <div className="project-picker-empty" role="alert">{requirementsError}</div>}
             {!visible.length && !unbound.length && !requirementsLoading && !requirementsError && <div className="project-picker-empty">{requirements ? '没有匹配的项目或需求' : '没有匹配的项目'}</div>}

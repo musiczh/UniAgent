@@ -23,6 +23,7 @@ export async function requirementContextForCaller(sessionId: string, request: Re
   return contextProvider(sessionId, request)
 }
 export function cancelRequirementPreparation(sessionId: string): boolean { return preparations.delete(sessionId) }
+export function isRequirementPreparationPending(sessionId: string): boolean { return preparations.has(sessionId) }
 export function stripRequirementContext(text: string): string {
   return text.startsWith(REQUIREMENT_CONTEXT_PREFIX) && text.includes(INPUT_MARKER) ? text.slice(text.indexOf(INPUT_MARKER) + INPUT_MARKER.length) : text
 }

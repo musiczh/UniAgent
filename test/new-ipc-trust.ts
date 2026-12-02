@@ -19,7 +19,7 @@ test('new privileged IPC handlers reuse the main-frame trust guard', async () =>
     'getPrefs', 'setPrefs', 'getAppSettings', 'setAppSettings',
     'getAppVersion', 'checkAppUpdate', ...(INTERNAL_DISTRIBUTION ? ['getTokenUsage', 'refreshTokenUsage'] : []),
     'getNativeTokenUsage', 'refreshNativeTokenUsage', 'logTokenUsage', 'getCodexRateLimits',
-    'getClaudeRateLimits',
+    'getClaudeRateLimits', 'getAgentQuota', 'getCachedAgentQuotas',
     'getQueueWaitQuality', 'copyQueueWaitQuality', 'openQueueWaitQualityLogs'
   ]) {
     const start = source.indexOf(`IPC.${channel}`)

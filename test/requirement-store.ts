@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { RequirementStore } from '../src/main/requirementStore'
+import { RequirementStore, shouldRecoverRequirementSession } from '../src/main/requirementStore'
 import { setRequirementsEnabled } from '../src/main/requirementRuntime'
 import type { RequirementDocumentInput, RequirementContextRequest } from '../src/shared/requirementTypes'
 import type { UAEvent } from '../src/shared/types'
@@ -318,6 +318,48 @@ try {
     const cursor=(await read()).sync.pending.find((p:any)=>p.sessionId==='after-crash')
     assert.equal(cursor.throughSeq,201);assert.equal(cursor.status,'interrupted')
     assert.ok(!readFileSync(a.docPath,'utf8').includes('持久化会话中的新输入'))
+  })
+  await check('startup recovery skips archived sessions/requirements and unchanged sessions without loading history', async () => {
+    assert.equal(shouldRecoverRequirementSession({ archived: true, config: { requirementId: a.id } }, a), false)
+    assert.equal(shouldRecoverRequirementSession({ archived: false, config: { requirementId: a.id } }, { status: 'archived' }), false)
+    assert.equal(shouldRecoverRequirementSession({ archived: false, config: { requirementId: a.id } }, undefined), false)
+    assert.equal(shouldRecoverRequirementSession({ archived: false, config: { requirementId: a.id } }, { status: 'active' }), true)
+
+    let eventReads = 0
+    const sid = 'incremental-skip'
+    let transcript: UAEvent[] = [
+      event(sid, 0, '第一轮问题'),
+      { ...event(sid, 1, ''), type: 'turn_completed', state: 'success' }
+    ]
+    const incremental = new RequirementStore(home)
+    incremental.configureContext({
+      events: async () => { eventReads++; return transcript },
+      requirementId: id => id === sid ? a.id : undefined
+    })
+    assert.equal(await incremental.recoverSession(a.id, sid, { sessionUpdatedAt: 1000 }), true)
+    assert.equal(eventReads, 1)
+    assert.equal(await incremental.recoverSession(a.id, sid, { sessionUpdatedAt: 1000 }), false)
+    assert.equal(eventReads, 1, 'settled session with unchanged updatedAt must not reload history')
+
+    // Unfinished turn (completedSeq < throughSeq) still reloads even with the same updatedAt.
+    transcript = [
+      event(sid, 0, '第一轮问题'),
+      { ...event(sid, 1, ''), type: 'turn_completed', state: 'success' },
+      event(sid, 2, '未完成的新问题')
+    ]
+    assert.equal(await incremental.recoverSession(a.id, sid, { sessionUpdatedAt: 2000 }), true)
+    assert.equal(eventReads, 2)
+    assert.equal(await incremental.recoverSession(a.id, sid, { sessionUpdatedAt: 2000 }), false)
+    assert.equal(eventReads, 3, 'unfinished turn cannot be skipped even when updatedAt has not changed')
+
+    transcript = [
+      ...transcript,
+      { ...event(sid, 3, ''), type: 'turn_completed', state: 'success' }
+    ]
+    assert.equal(await incremental.recoverSession(a.id, sid, { sessionUpdatedAt: 2000 }), true)
+    assert.equal(eventReads, 4)
+    assert.equal(await incremental.recoverSession(a.id, sid, { sessionUpdatedAt: 2000 }), false)
+    assert.equal(eventReads, 4, 'settled turn skips history load once completedSeq catches up')
   })
   await check('sequence zero is retained; steering cannot acknowledge unfinished streamed replies', async () => {
     const zero=await store.create({name:'从零开始'})

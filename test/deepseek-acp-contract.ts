@@ -36,7 +36,7 @@ try {
   assert.deepEqual(contract.collaborationModes, ['default'])
   await runner.startTurn('hello')
   assert.equal(done.at(-1)?.failed, false)
-  assert.deepEqual(events.filter(e => e.type === 'agent_message' && e.state === 'success').map(e => e.payload.text), ['FirstSecond'])
+  assert.deepEqual(events.filter(e => e.type === 'agent_message' && e.state === 'success').map(e => e.payload.text), ['First','Second'], 'standard ACP messageId separates independent messages')
   assert.equal(events.find(e => e.type === 'command_exec' && e.state === 'success')?.payload.output, '/work')
   assert.equal(events.find(e => e.type === 'system_notice' && e.payload.kind === 'context')?.payload.usage.contextTokens, 128)
   await runner.updateConfig({ agentId: 'deepseek', workdir: dir, model: 'deepseek-official/pro', effort: 'off', permissionMode: 'ask' })

@@ -11,7 +11,7 @@ import { assistantIndexedMessage, assistantIndexedSession } from './transcript'
 import { bindAssistantScope, revokeAssistantScope, setAssistantScopeActive, watchAssistantInbox, type AssistantScope } from './mcp'
 import { AssistantReview } from './review'
 import { AssistantCommands } from './commands'
-import type { AssistantConversationSelection } from '../../shared/assistantConversation'
+import type { AssistantAppStartInput, AssistantAppStartSelection, AssistantConversationSelection } from '../../shared/assistantConversation'
 
 export class PersonalAssistantService {
   private management?: (scope: AssistantScope, args: unknown) => Promise<unknown>
@@ -28,8 +28,11 @@ export class PersonalAssistantService {
   private projections = new Map<string, { session: Session; message: import('../../shared/assistant').IndexedMessage }>()
   private projectionTimer?: ReturnType<typeof setTimeout>
   constructor(private orchestrator: Orchestrator, private getAgent: (id: string) => AgentDef | undefined, private changed: () => void,
-    private onError: (error: unknown) => void, private resolveWorkspace: (workdir: string) => Project, defaultConfig: (selection?: AssistantConversationSelection) => Promise<SessionConfig>) {
-    this.commands = new AssistantCommands(orchestrator, () => this.snapshot(), () => this.invalidate(), defaultConfig)
+    private onError: (error: unknown) => void, private resolveWorkspace: (workdir: string) => Project,
+    defaultConfig: (selection?: AssistantConversationSelection) => Promise<SessionConfig>,
+    appTabConfig?: (selection?: AssistantAppStartSelection) => Promise<SessionConfig>,
+    createStartedAppSession?: (config: SessionConfig, input: AssistantAppStartInput) => Promise<Session>) {
+    this.commands = new AssistantCommands(orchestrator, () => this.snapshot(), () => this.invalidate(), defaultConfig, appTabConfig, createStartedAppSession)
     this.review = new AssistantReview(this.store, id => orchestrator.getSessionById(id), getAgent,
       () => orchestrator.listSessions().some(s => !!s.config.assistantSnapshot && isSessionBusy(s.status)), (scope,tool,args) => this.call(scope,tool,args), changed)
     this.inboxReady = watchAssistantInbox((scope,tool,args) => this.call(scope,tool,args), onError)

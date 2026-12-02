@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path'
 import { Orchestrator } from '../src/main/orchestrator.ts'
 import { SessionStore } from '../src/main/sessionStore.ts'
 import { GROK_PERMISSION_MODES } from '../src/main/grokACPRunner.ts'
-import type { AgentDef, Session, SessionConfig, UAEvent } from '../src/shared/types.ts'
+import type { AgentDef, ModelDef, Session, SessionConfig, UAEvent } from '../src/shared/types.ts'
 
 type JsonRecord = Record<string, any>
 
@@ -105,12 +105,37 @@ function makeConfig(workdir: string, overrides: Partial<SessionConfig> = {}): Se
   }
 }
 
-function makeOrchestrator(fake: FakeGrok): Orchestrator {
-  const agent = makeAgent(fake.bin)
+function makeOrchestrator(fake: FakeGrok, agent = makeAgent(fake.bin)): Orchestrator {
   return new Orchestrator(
     (agentId) => agentId === agent.id ? agent : undefined,
     new SessionStore(fake.storePath)
   )
+}
+
+/** A persisted Grok session as it looks after a restart: grokNative is not stored. */
+function persistedGrokSession(id: string, workdir: string, model: string, models: ModelDef[], imageAttachments: boolean): JsonRecord {
+  return {
+    id,
+    title: id,
+    config: makeConfig(workdir, { model }),
+    status: 'idle',
+    createdAt: 1,
+    updatedAt: 1,
+    nativeSessionId: `${id}-native`,
+    agentContract: {
+      models: models.map((entry) => ({ ...entry, efforts: [...entry.efforts] })),
+      currentModelId: model,
+      permissionModes: GROK_PERMISSION_MODES.map((mode) => ({ ...mode })),
+      imageAttachments,
+      fileAttachments: true,
+      sessionList: true,
+      sessionLoad: true,
+      sessionResume: true,
+      sessionFork: false,
+      commands: [],
+      collaborationModes: ['default']
+    }
+  }
 }
 
 async function readLog(fake: FakeGrok): Promise<JsonRecord[]> {
@@ -354,11 +379,157 @@ async function nativeFirstDeletionContract(): Promise<void> {
   }
 }
 
+// Break caught: a cold-restored Grok session kept its pre-upgrade capability
+// snapshot, so every model stayed image-blind even though the current CLI
+// declares image input for all of them.
+async function coldRestoreHealsGrokImageContract(): Promise<void> {
+  const fake = await createFakeGrok()
+  try {
+    const imageModels: ModelDef[] = [
+      { id: 'grok-4.7', label: 'Grok 4.7', efforts: ['high'], defaultEffort: 'high', imageInput: true },
+      { id: 'grok-4.7-build-fast', label: 'Grok 4.7 Build Fast', efforts: ['high'], defaultEffort: 'high', imageInput: true },
+      { id: 'grok-4.5', label: 'Grok 4.5', efforts: ['high'], defaultEffort: 'high', imageInput: true }
+    ]
+    const legacyModels: ModelDef[] = [
+      { id: 'grok-4.7', label: 'Grok 4.7', efforts: ['high'], imageInput: false },
+      { id: 'grok-4.6', label: 'Grok 4.6', efforts: ['high'], imageInput: false },
+      { id: 'grok-4.5', label: 'Grok 4.5', efforts: ['high'], imageInput: false }
+    ]
+    await writeFile(fake.storePath, JSON.stringify([
+      persistedGrokSession('grok-heal', fake.workdir, 'grok-4.5', legacyModels, false),
+      persistedGrokSession('grok-legacy', fake.workdir, 'grok-4.6', legacyModels, false)
+    ]), 'utf8')
+    const baseAgent = makeAgent(fake.bin)
+    const orchestrator = makeOrchestrator(fake, {
+      ...baseAgent,
+      models: imageModels,
+      capabilities: { ...baseAgent.capabilities, imageAttachments: true }
+    })
+    const updates: Array<{ sessionId: string; contract: JsonRecord }> = []
+    orchestrator.on('agentUpdate', (update: any) => updates.push(update))
+    try {
+      await orchestrator.loadPersisted()
+      assert.equal(orchestrator.reconcileAgentConfigs(), true)
+
+      const healed = orchestrator.getSessionById('grok-heal')?.agentContract
+      assert.deepEqual(healed?.models.map((model) => model.id), ['grok-4.7', 'grok-4.7-build-fast', 'grok-4.5'])
+      assert.ok(healed?.models.every((model) => model.imageInput === true), 'the declared image input is restored for every model')
+      assert.equal(healed?.currentModelId, 'grok-4.5')
+      assert.equal(healed?.imageAttachments, true)
+
+      const legacy = orchestrator.getSessionById('grok-legacy')?.agentContract
+      assert.equal(legacy?.currentModelId, 'grok-4.6')
+      assert.equal(legacy?.models.some((model) => model.id === 'grok-4.6'), true, 'a selected model missing from the new catalog keeps its recorded entry')
+      assert.equal(legacy?.imageAttachments, false, 'an unknown legacy model never gains unverified image input')
+
+      assert.ok(updates.some((update) => update.sessionId === 'grok-heal' && update.contract.imageAttachments === true))
+      assert.ok(updates.some((update) => update.sessionId === 'grok-legacy' &&
+        update.contract.models.some((model: JsonRecord) => model.id === 'grok-4.6')))
+      const persisted = JSON.parse(await readFile(fake.storePath, 'utf8'))
+      assert.equal(persisted.find((row: JsonRecord) => row.id === 'grok-heal').agentContract.imageAttachments, true)
+    } finally {
+      orchestrator.disposeAll()
+    }
+
+    const downgradedFake = await createFakeGrok()
+    try {
+      const priorModels: ModelDef[] = [
+        { id: 'grok-4.7-build-fast', label: 'Grok 4.7 Fast', efforts: ['high'], imageInput: true },
+        { id: 'grok-4.6', label: 'Grok 4.6', efforts: ['high'], imageInput: false }
+      ]
+      const downgradedModels: ModelDef[] = [
+        { id: 'grok-4.6', label: 'Grok 4.6', efforts: ['high'], imageInput: false }
+      ]
+      await writeFile(downgradedFake.storePath, JSON.stringify([
+        persistedGrokSession('grok-downgraded', downgradedFake.workdir, 'grok-4.7-build-fast', priorModels, true)
+      ]), 'utf8')
+      const downgradedBase = makeAgent(downgradedFake.bin)
+      const downgradedOrchestrator = makeOrchestrator(downgradedFake, {
+        ...downgradedBase,
+        models: downgradedModels,
+        capabilities: { ...downgradedBase.capabilities, imageAttachments: false }
+      })
+      try {
+        await downgradedOrchestrator.loadPersisted()
+        assert.equal(downgradedOrchestrator.reconcileAgentConfigs(), true)
+        const downgraded = downgradedOrchestrator.getSessionById('grok-downgraded')?.agentContract
+        const retained = downgraded?.models.find((model) => model.id === 'grok-4.7-build-fast')
+        assert.equal(downgraded?.currentModelId, 'grok-4.7-build-fast')
+        assert.equal(retained?.imageInput, false, 'a model dropped from the current catalog must not retain stale imageInput=true')
+        assert.equal(downgraded?.imageAttachments, false, 'downgraded catalog must disable imageAttachments for removed models')
+      } finally {
+        downgradedOrchestrator.disposeAll()
+      }
+    } finally {
+      await downgradedFake.cleanup()
+    }
+  } finally {
+    await fake.cleanup()
+  }
+}
+
+// Break caught: switching models without a live Grok process persisted the new
+// model but left the old image gate, so the next turn admitted images the
+// selected model does not accept (or rejected declared images).
+async function offlineGrokModelSwitchSyncsImageCapability(): Promise<void> {
+  const fake = await createFakeGrok()
+  try {
+    const switchModels: ModelDef[] = [
+      { id: 'grok-4.7', label: 'Grok 4.7', efforts: ['high'], defaultEffort: 'high', imageInput: true },
+      { id: 'grok-4.6', label: 'Grok 4.6', efforts: ['high'], defaultEffort: 'high', imageInput: false }
+    ]
+    await writeFile(fake.storePath, JSON.stringify([
+      persistedGrokSession('grok-offline', fake.workdir, 'grok-4.7', switchModels, true)
+    ]), 'utf8')
+    const baseAgent = makeAgent(fake.bin)
+    const orchestrator = makeOrchestrator(fake, {
+      ...baseAgent,
+      models: switchModels,
+      capabilities: { ...baseAgent.capabilities, imageAttachments: true }
+    })
+    const updates: Array<{ sessionId: string; contract: JsonRecord }> = []
+    orchestrator.on('agentUpdate', (update: any) => updates.push(update))
+    try {
+      await orchestrator.loadPersisted()
+      assert.equal(orchestrator.getSessionById('grok-offline')?.agentContract?.imageAttachments, true)
+
+      await orchestrator.updateSessionConfig('grok-offline', { model: 'grok-4.6' })
+      const disabled = orchestrator.getSessionById('grok-offline')
+      assert.equal(disabled?.config.model, 'grok-4.6')
+      assert.equal(disabled?.agentContract?.currentModelId, 'grok-4.6')
+      assert.equal(disabled?.agentContract?.imageAttachments, false)
+
+      await orchestrator.updateSessionConfig('grok-offline', { model: 'grok-4.7' })
+      const enabled = orchestrator.getSessionById('grok-offline')
+      assert.equal(enabled?.agentContract?.currentModelId, 'grok-4.7')
+      assert.equal(enabled?.agentContract?.imageAttachments, true)
+
+      await orchestrator.updateSessionConfig('grok-offline', { model: 'grok-unknown' })
+      const unknown = orchestrator.getSessionById('grok-offline')
+      assert.equal(unknown?.agentContract?.currentModelId, 'grok-unknown')
+      assert.equal(unknown?.agentContract?.imageAttachments, false, 'unknown models must not inherit the previous model image capability')
+
+      assert.deepEqual(
+        updates.filter((update) => update.sessionId === 'grok-offline').map((update) => update.contract.imageAttachments),
+        [false, true, false],
+        'each offline switch must publish the refreshed image capability'
+      )
+      assert.equal((await readLog(fake)).length, 0, 'offline switching must not launch a Grok process')
+    } finally {
+      orchestrator.disposeAll()
+    }
+  } finally {
+    await fake.cleanup()
+  }
+}
+
 await routeAndPersistContract()
 await planAndConfigContract()
 await approvalQuestionAndFifoContract()
 await interruptContract()
 
 await nativeFirstDeletionContract()
+await coldRestoreHealsGrokImageContract()
+await offlineGrokModelSwitchSyncsImageCapability()
 
 console.log('grok-orchestrator: ACP routing and lifecycle contracts ok')

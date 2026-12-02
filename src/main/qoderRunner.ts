@@ -9,6 +9,7 @@ import { QoderSdkClient, qoderLaunch, qoderRegionForBin, qoderToolCall } from '.
 import { handoffMcpArgs } from './handoff.ts'
 import { prepareAssistantMessage, prepareAssistantInitializationForSession, assistantInitialization, serializeAssistantInput } from './assistant/context.ts'
 import { filesFromTurnChanges } from './turnFileChanges.ts'
+import { tagNotSubmitted } from './teamRuntime'
 
 const qoderAgentCompletionStatuses = new Map([
   ['running', 'running'], ['completed', 'completed'], ['error', 'failed'], ['cancelled', 'stopped']
@@ -141,8 +142,9 @@ export class QoderRunner extends TurnRunner {
   }
 
   override start(agent: AgentDef, config: SessionConfig, prompt: string, resumeId?: string, attachments?: Attachment[], fork?: ClaudeForkOrigin): void {
-    if (this.active) throw new Error('Qoder 当前已有回合正在运行')
-    if (fork) throw new Error('Qoder 分叉必须先通过原生 forkSession 创建独立会话')
+    if (this.active) throw tagNotSubmitted(new Error('Qoder 当前已有回合正在运行'))
+    if (fork) throw tagNotSubmitted(new Error('Qoder 分叉必须先通过原生 forkSession 创建独立会话'))
+    this.sdkSent = false
     this.active = true; this.stopped = false
     this.reviewing = /^\/review(?:\s|$)/.test(prompt.trimStart())
     const serial = ++this.serial
@@ -150,21 +152,27 @@ export class QoderRunner extends TurnRunner {
     void (async () => {
       try {
         await this.initialize(agent, config, resumeId)
-        if (serial !== this.serial || this.interrupted || !this.sdk) return
+        if (serial !== this.serial || this.interrupted || !this.sdk) { this.emit('turnNotSubmitted', new Error('team_start_cancelled')); return }
         await serializeAssistantInput(this.messageDeliveryKey(), async () => {
           const delivery = await prepareAssistantMessage(this.sessionId, config, prompt, '', true, this.mainContext)
           const content = delivery.content
-          if (serial !== this.serial || this.interrupted || !this.sdk) return
+          if (serial !== this.serial || this.interrupted || !this.sdk) {
+            delivery.failed(true)
+            this.emit('turnNotSubmitted', new Error('team_start_cancelled'))
+            return
+          }
           const uuid = randomUUID()
           this.emitEvent({ type: 'system_notice', payload: { kind: 'launch', label: agent.name, model: config.model, text: `启动：Qoder SDK · ${agent.bin}` } })
           this.emitEvent({ type: 'turn_started', payload: { turnId: uuid, sessionId: this.nativeSessionId, model: config.model } })
+          this.sdkSent = true
           await this.sdk.request('send', { uuid, content, attachments, waitForReplay: true })
           delivery.accepted()
+          this.emit('turnAccepted')
         })
       } catch (error) {
         if (serial !== this.serial || this.interrupted) return
         this.claudeResultFailed = true
-        this.emitEvent({ type: 'error', state: 'failed', payload: { message: `Qoder 初始化或执行失败：${String(error)}` } })
+        this.emitEvent({ type: 'error', state: 'failed', payload: { message: `Qoder 初始化或执行失败：${String(error)}`, nativeSubmission: this.sdkSent ? 'unknown' : 'not-submitted' } })
         await this.disposeClaudeSdk(); await this.finish()
       }
     })()
@@ -290,6 +298,9 @@ export class QoderRunner extends TurnRunner {
     if (this.finishing) return this.finishing
     if (!this.active) return Promise.resolve()
     this.active = false
+    const notSubmitted = !this.sdkSent && (this.interrupted || this.claudeResultFailed)
+    this.sdkSent = false
+    if (notSubmitted) this.emit('turnNotSubmitted', new Error(this.interrupted ? 'team_start_cancelled' : 'turn_not_submitted'))
     this.finishing = (async () => {
       this.flushDeltas()
       for (const [requestId] of this.claudeRequests) this.emitEvent({ type: 'approval_request', state: 'cancelled', payload: { requestId, resolved: true, interactionExpired: true } })
@@ -300,7 +311,7 @@ export class QoderRunner extends TurnRunner {
         const diff = files.map(file => file.unifiedDiff).filter(Boolean).join('')
         if (diff) this.emitEvent({ type: 'diff_update', payload: { diff } })
       }
-      this.emitEvent({ type: 'turn_completed', state: this.interrupted ? 'cancelled' : this.claudeResultFailed ? 'failed' : 'success', payload: {} })
+      this.emitEvent({ type: 'turn_completed', state: this.interrupted ? 'cancelled' : this.claudeResultFailed ? 'failed' : 'success', payload: { ...(notSubmitted ? { nativeSubmission: 'not-submitted' } : {}) } })
       this.emit('done', { nativeSessionId: this.nativeSessionId, interrupted: this.interrupted, failed: this.claudeResultFailed })
       this.scheduleClaudeIdleClose(() => this.active)
     })().finally(() => { this.finishing = undefined })

@@ -29,12 +29,12 @@ export function isolatedEnvironment(directory) {
   return env
 }
 
-export async function runCase(entry, { cwd = root, logDir, timeoutMs = 60_000, signal } = {}) {
+export async function runCase(entry, { cwd = root, logDir, timeoutMs = 60_000, signal, kill = process.kill } = {}) {
   if (!Array.isArray(entry.args) || entry.args.length === 0) throw new Error('test command arguments must be a nonempty array')
   const started = Date.now()
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'uniagent-regression-')))
   const log = join(logDir, entry.id.replace(/[^\w.-]/g, '_') + '.log')
-  let child, timer, escalation, status, detail = '', output = ''
+  let child, timer, escalation, status, detail = '', output = '', reaped = false
   const stop = (reason) => {
     status ||= reason
     if (!child?.pid) return
@@ -42,11 +42,23 @@ export async function runCase(entry, { cwd = root, logDir, timeoutMs = 60_000, s
       try {
         // Each child is a new process group; never match or signal installed Apps.
         if (process.platform === 'win32') child.kill(sig)
-        else process.kill(-child.pid, sig)
+        else kill(-child.pid, sig)
       } catch (error) { if (error.code !== 'ESRCH') detail += String(error) }
     }
     send('SIGTERM')
     escalation ||= setTimeout(() => send('SIGKILL'), 1_000)
+  }
+  const reapGroup = () => {
+    if (reaped || !child?.pid || process.platform === 'win32') return ''
+    reaped = true
+    try {
+      kill(-child.pid, 'SIGKILL')
+      return ''
+    } catch (error) {
+      if (error.code === 'ESRCH') return ''
+      if (error.code === 'EPERM') return 'unconfirmed process-group cleanup: ' + (error.message || error)
+      throw error
+    }
   }
   const abort = () => stop('cancelled')
   if (!signal) {
@@ -69,12 +81,22 @@ export async function runCase(entry, { cwd = root, logDir, timeoutMs = 60_000, s
       timer = setTimeout(() => stop('timed-out'), timeoutMs)
       signal?.addEventListener('abort', abort, { once: true })
     })
+    const cleanupWarning = reapGroup()
     // node:test marks skipped/todo tests explicitly. Never label a partial suite green.
     const incomplete = /# (?:SKIP|TODO)\b|# (?:skipped|todo) [1-9]|ℹ (?:skipped|todo) [1-9]/i.test(output)
     status ||= result.code === 0 ? (incomplete ? 'incomplete' : 'passed') : 'failed'
     if (result.code !== 0) detail ||= 'exit ' + (result.code ?? result.exitSignal)
-    writeFileSync(log, output + (detail ? '\n' + detail + '\n' : ''), { mode: 0o600 })
-    return { id: entry.id, status, durationMs: Date.now() - started, ...result, log, ...(detail ? { detail } : {}) }
+    const cleanupLine = cleanupWarning ? '\n[cleanup] ' + cleanupWarning + '\n' : ''
+    writeFileSync(log, output + (detail ? '\n' + detail + '\n' : '') + cleanupLine, { mode: 0o600 })
+    return {
+      id: entry.id,
+      status,
+      durationMs: Date.now() - started,
+      ...result,
+      log,
+      ...(detail ? { detail } : {}),
+      ...(cleanupWarning ? { cleanupWarning } : {})
+    }
   } finally {
     clearTimeout(timer)
     clearTimeout(escalation)
@@ -84,10 +106,11 @@ export async function runCase(entry, { cwd = root, logDir, timeoutMs = 60_000, s
       process.removeListener('SIGTERM', abort)
     }
     // Reap same-group fixture subprocesses, including on an assertion failure.
-    if (child?.pid && process.platform !== 'win32') {
-      try { process.kill(-child.pid, 'SIGKILL') } catch (error) { if (error.code !== 'ESRCH') throw error }
+    try {
+      reapGroup()
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
     }
-    rmSync(directory, { recursive: true, force: true })
   }
 }
 
@@ -154,7 +177,7 @@ async function main() {
     revision = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim()
     dirty = !!execFileSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' }).trim()
   } catch { /* report still works outside a Git checkout */ }
-  const onResult = result => console.log(result.status.padEnd(10) + ' ' + (result.durationMs / 1000).toFixed(2) + 's ' + result.id)
+  const onResult = result => console.log(result.status.padEnd(10) + ' ' + (result.durationMs / 1000).toFixed(2) + 's ' + result.id + (result.cleanupWarning ? ' [' + result.cleanupWarning + ']' : ''))
   // Build the existing native fixture once before workers use it, never in parallel.
   const setup = await runCase({ id: 'native-addon', args: ['scripts/prepare-regression.mjs'] }, { logDir, timeoutMs }).catch(error => ({ id: 'native-addon', status: 'failed', durationMs: 0, detail: String(error) }))
   onResult(setup)

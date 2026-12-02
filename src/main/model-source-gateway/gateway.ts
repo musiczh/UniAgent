@@ -3,6 +3,7 @@ import { request as httpsRequest } from 'node:https'
 import type { ModelProtocol, SourceEndpoint } from '../../shared/modelSources'
 import { modelEndpointUrl } from '../../shared/modelSources'
 import { kimiTools, contextErrorEvent } from '../codexSourceRouter'
+import { resolveKimiBlobRefs } from './kimiBlobRef'
 
 export interface GatewayRoute { id: string; endpoint: SourceEndpoint; token: string; apiKey: string; models: string[]; modelMap?: Record<string, string>; upstream?: 'trae'; files?: boolean; kimi?: boolean; traceKey?: string }
 export interface GatewayState { routes: GatewayRoute[] }
@@ -10,7 +11,7 @@ const HOP = new Set(['host', 'connection', 'keep-alive', 'content-length', 'tran
 const MAX_BODY = 64 * 1024 * 1024
 const paths: Record<ModelProtocol, string[]> = { 'openai-chat': ['/chat/completions'], 'openai-responses': ['/responses', '/responses/compact'], 'anthropic-messages': ['/messages', '/messages/count_tokens'] }
 export interface ModelGateway { server: Server; update(state: GatewayState): void }
-export async function startModelGateway(port: number, initial: GatewayState, specialRelay?: (route: GatewayRoute, resource: string, input: any, res: ServerResponse) => Promise<void>): Promise<ModelGateway> {
+export async function startModelGateway(port: number, initial: GatewayState, specialRelay?: (route: GatewayRoute, resource: string, input: any, res: ServerResponse, headers?: IncomingMessage['headers']) => Promise<void>, options?: { kimiHome?: string }): Promise<ModelGateway> {
   let routes = new Map(initial.routes.map(route => [route.id, structuredClone(route)]))
   const reply = (res: ServerResponse, code: number, message: string) => {
     if (res.headersSent) { res.destroy(); return }
@@ -42,15 +43,16 @@ export async function startModelGateway(port: number, initial: GatewayState, spe
     if (req.headers['content-encoding'] && req.headers['content-encoding'] !== 'identity') return reply(res, 415, '请重新创建会话以关闭请求压缩')
     const chunks: Buffer[] = []; let size = 0
     for await (const chunk of req) { size += chunk.length; if (size > MAX_BODY) return reply(res, 413, '模型请求超过 64 MiB'); chunks.push(chunk) }
-    let value: any
-    try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { return reply(res, 400, '请求不是有效 JSON') }
+    let value: any, raw = ''
+    try { raw = Buffer.concat(chunks).toString('utf8'); value = JSON.parse(raw) } catch { return reply(res, 400, '请求不是有效 JSON') }
     if (!value || typeof value !== 'object' || !route.models.includes(value.model)) return reply(res, 400, '所选模型未在该来源中启用')
+    if (match![3] === 'kimi' && raw.includes('blobref:')) await resolveKimiBlobRefs(value, route.endpoint.protocol, options)
     if (route.kimi && resource === '/responses') {
       if (Array.isArray(value.tools)) value.tools = kimiTools(value.tools)
       if (Array.isArray(value.input)) value.input = value.input.map((item: any) => { if (item?.type !== 'message' || !(Array.isArray(item.content) || typeof item.content === 'string')) return item; const { id: _id, ...message } = item; return message })
     }
     value.model = route.modelMap?.[value.model] ?? value.model
-    if (route.upstream) { if (!specialRelay) return reply(res, 503, '此来源的接入服务不可用'); try { await specialRelay(route, resource, value, res) } catch (error) { reply(res, 502, error instanceof Error && error.message.startsWith('企业模型') ? error.message : '企业模型请求未完成，请检查账号和模型权限') } return }
+    if (route.upstream) { if (!specialRelay) return reply(res, 503, '此来源的接入服务不可用'); try { await specialRelay(route, resource, value, res, req.headers) } catch (error) { reply(res, 502, error instanceof Error && error.message.startsWith('企业模型') ? error.message : '企业模型请求未完成，请检查账号和模型权限') } return }
     await forward(req, res, route, resource + url.search, Buffer.from(JSON.stringify(value)))
   })().catch(() => reply(res, 502, '模型接入请求未完成')) })
   async function forward(req: IncomingMessage, res: ServerResponse, route: GatewayRoute, resource: string, body?: Buffer): Promise<void> {

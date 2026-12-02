@@ -167,7 +167,7 @@ export class CapabilitySyncService extends EventEmitter {
   private dataRoot: string
   private readonly allowedProviders: ReadonlySet<CapabilityProviderId>
 
-  constructor(home = homedir(), dataRoot = join(home, '.uniagent-public/capability-sync'), faultInjector?: (stage: string) => void, providers: readonly CapabilityProviderId[] = ['codex', 'traex', 'qoder']) {
+  constructor(home = homedir(), dataRoot = join(home, '.uniagent-public/capability-sync'), faultInjector?: (stage: string) => void, providers: readonly CapabilityProviderId[] = ['codex', 'traex', 'qoder', 'antigravity']) {
     super()
     this.home = resolve(home)
     this.dataRoot = resolve(dataRoot)
@@ -456,7 +456,8 @@ export class CapabilitySyncService extends EventEmitter {
     const targetById = new Map(targetInv.items.map((item) => [item.id, item]))
     for (let index = 0; index < result.items.length; index++) {
       const item = result.items[index]
-      if (item.kind === 'global-preference' && req.source !== req.target && (req.source === 'qoder' || req.target === 'qoder')) {
+      if (item.kind === 'global-preference' && req.source !== req.target && [req.source, req.target].some(id => id === 'qoder' || id === 'antigravity') ||
+          item.kind === 'memory' && [req.source, req.target].includes('antigravity')) {
         result.items[index] = { ...item, status: 'incompatible', compatible: false, selectable: false, cloneSafe: false, defaultSelected: false }
         continue
       }
@@ -465,7 +466,12 @@ export class CapabilitySyncService extends EventEmitter {
       const target = targetById.get(item.id)
       if (!source) continue
       try {
-        const merged = mergeMcpCredentialSafe(await this.mcpValue(source), target ? await this.mcpValue(target) : undefined)
+        const sourceValue = await this.mcpValue(source)
+        if (req.target === 'antigravity' && ['sse', 'ws'].includes(String(sourceValue.type))) {
+          result.items[index] = { ...item, status: 'incompatible', compatible: false, selectable: false, cloneSafe: false, defaultSelected: false }
+          continue
+        }
+        const merged = mergeMcpCredentialSafe(sourceValue, target ? await this.mcpValue(target) : undefined)
         if (merged.credentialRequired) result.items[index] = { ...item, status: 'invalid', compatible: false, selectable: false, cloneSafe: false, defaultSelected: false, issueCode: 'credential_required' }
       } catch {
         result.items[index] = { ...item, status: 'invalid', compatible: false, selectable: false, cloneSafe: false, defaultSelected: false, issueCode: 'invalid_mcp_schema' }
@@ -482,7 +488,7 @@ export class CapabilitySyncService extends EventEmitter {
 
   /** Resolve capability-center opaque ids into the canonical ids of a fresh sync scan. */
   async prepareInventorySelection(req: CapabilityInventorySyncRequest): Promise<CapabilityInventorySyncPreparation> {
-    if (!this.allowedProviders.has(req.source) || !this.allowedProviders.has(req.target) || req.source === req.target || !['codex', 'traex', 'qoder'].includes(req.source) || !['codex', 'traex', 'qoder'].includes(req.target) ||
+    if (!this.allowedProviders.has(req.source) || !this.allowedProviders.has(req.target) || req.source === req.target || !['codex', 'traex', 'qoder', 'antigravity'].includes(req.source) || !['codex', 'traex', 'qoder', 'antigravity'].includes(req.target) ||
         !req.selections.length || req.selections.length > 1000 || new Set(req.selections).size !== req.selections.length) {
       throw new Error('invalid_selection')
     }
@@ -541,7 +547,7 @@ export class CapabilitySyncService extends EventEmitter {
     const targetInv = await discoverProvider(target, this.home)
     const allowed = targetInv.items.filter((item) =>
       item.owner === 'user' && (item.compatible || (item.kind === 'skill' && item.linked) ||
-        (target === 'qoder' && item.kind === 'mcp' && !item.issueCode)) && (item.kind === 'skill' || item.kind === 'mcp'))
+        (['qoder', 'antigravity'].includes(target) && item.kind === 'mcp' && !item.issueCode)) && (item.kind === 'skill' || item.kind === 'mcp'))
     const publicToCanonical = new Map(allowed.map((item) => [managedInventoryId(target, item.id), item.id]))
     if (!selections.length || new Set(selections).size !== selections.length ||
         selections.some((id) => !publicToCanonical.has(id))) throw new Error('invalid_selection')
@@ -1661,7 +1667,12 @@ export class CapabilitySyncService extends EventEmitter {
     const providerRoot = providerPaths(provider, this.home).root
     const exact = new Set<string>()
     const skillRoots: string[] = []
-    if (provider === 'codex' || provider === 'qoder') {
+    if (provider === 'antigravity') {
+      const paths = providerPaths(provider, this.home)
+      exact.add(paths.config)
+      exact.add(paths.agents)
+      skillRoots.push(paths.skills)
+    } else if (provider === 'codex' || provider === 'qoder') {
       exact.add(join(providerRoot, provider === 'qoder' ? 'settings.json' : 'config.toml'))
       exact.add(join(providerRoot, 'AGENTS.md'))
       for (const name of MEMORY_NAMES) exact.add(join(providerRoot, name))
@@ -1676,6 +1687,7 @@ export class CapabilitySyncService extends EventEmitter {
       }
     }
     if (sharedAgents) {
+      exact.add(providerPaths('antigravity', this.home).agents)
       exact.add(providerPaths('qoder', this.home).agents)
       exact.add(join(this.home, '.codex/AGENTS.md'))
       exact.add(join(this.home, '.trae/AGENTS.md'))
@@ -1688,10 +1700,10 @@ export class CapabilitySyncService extends EventEmitter {
 
   private validateSymlinkTarget(target: string, link: string): void {
     if (!link || link.length > 4096 || link.includes('\0')) throw new Error('invalid_symlink')
-    const skillRoots = [providerPaths('qoder', this.home).skills, join(this.home, '.codex/skills'), join(this.home, '.trae/skills'), join(this.home, '.trae/cli/skills')].map((path) => resolve(path))
+    const skillRoots = [providerPaths('antigravity', this.home).skills, providerPaths('qoder', this.home).skills, join(this.home, '.codex/skills'), join(this.home, '.trae/skills'), join(this.home, '.trae/cli/skills')].map((path) => resolve(path))
     if (skillRoots.includes(dirname(resolve(target))) && isSafeLeafName(basename(target))) return
     const resolved = resolve(dirname(target), link)
-    const agents = new Set([providerPaths('qoder', this.home).agents, join(this.home, '.codex/AGENTS.md'), join(this.home, '.trae/AGENTS.md'), join(this.home, '.trae/cli/AGENTS.md')].map((path) => resolve(path)))
+    const agents = new Set([providerPaths('antigravity', this.home).agents, providerPaths('qoder', this.home).agents, join(this.home, '.codex/AGENTS.md'), join(this.home, '.trae/AGENTS.md'), join(this.home, '.trae/cli/AGENTS.md')].map((path) => resolve(path)))
     if (!agents.has(resolve(target)) || resolved !== resolve(this.home, '.agents/AGENTS.md')) throw new Error('invalid_symlink')
   }
 
@@ -2371,7 +2383,7 @@ export class CapabilitySyncService extends EventEmitter {
     const sharedPath = join(this.home, '.agents/AGENTS.md')
     let shared: string | undefined
     try { await assertSafePathChain(sharedPath, this.home); shared = await readFile(sharedPath, 'utf8') } catch { /* absent or unsafe */ }
-    return sourceId === 'qoder' || targetId === 'qoder' ? { codex: sourceText, traex: targetText, shared } : sourceId === 'codex' ? { codex: sourceText, traex: targetText, shared } : { codex: targetText, traex: sourceText, shared }
+    return [sourceId, targetId].some(id => id === 'qoder' || id === 'antigravity') ? { codex: sourceText, traex: targetText, shared } : sourceId === 'codex' ? { codex: sourceText, traex: targetText, shared } : { codex: targetText, traex: sourceText, shared }
   }
 
   private async inventoryText(inventory: Inventory, id: string): Promise<string | undefined> {
@@ -2493,7 +2505,7 @@ function compareJournalOrderDescending(left: Journal, right: Journal): number {
 function isJournal(value: unknown): value is Journal {
   if (!isRecord(value) || !hasOnlyKeys(value, ['version','sealVersion','seal','transactionRootIdentity','id','provider','sharedAgents','planId','state','commitIndex','rollbackIndex','createdAt','completedAt','updatedAt','transactionOrder','preparationNonce','transactionLocation','renameIntent','entries','rollbackKind','cleanup','job']) ||
       ![1,2,3,4].includes(value.version as number) || (value.version === 1 ? value.transactionOrder != null : !finiteInteger(value.transactionOrder, 1)) ||
-      value.sealVersion !== 1 || typeof value.seal !== 'string' || !/^[a-f0-9]{64}$/.test(value.seal) || !isCanonicalUuid(value.id) || !['codex','traex','qoder'].includes(String(value.provider)) || typeof value.sharedAgents !== 'boolean' ||
+      value.sealVersion !== 1 || typeof value.seal !== 'string' || !/^[a-f0-9]{64}$/.test(value.seal) || !isCanonicalUuid(value.id) || !['codex','traex','qoder','antigravity'].includes(String(value.provider)) || typeof value.sharedAgents !== 'boolean' ||
       !boundedText(value.planId) || !JOURNAL_STATES.has(value.state as JournalState) || !finiteInteger(value.commitIndex, 0, MAX_ENTRIES) ||
       !finiteInteger(value.rollbackIndex, 0, MAX_ENTRIES) || !finiteInteger(value.createdAt, 1) || !finiteInteger(value.updatedAt, value.createdAt as number) ||
       !Array.isArray(value.entries) || !isJob(value.job)) return false

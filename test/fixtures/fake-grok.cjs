@@ -153,14 +153,19 @@ function initializeResult() {
     ...(scenario.native ? {agentInfo:{name:'Grok',version:scenario.nativeVersion ?? '1.0.62'}} : {}),
     agentCapabilities: {
       loadSession: true,
-      promptCapabilities: { image: false, audio: false, embeddedContext: true },
+      promptCapabilities: { image: scenario.promptImages === true, audio: false, embeddedContext: true },
       sessionCapabilities: { list: {}, resume: {}, close: {} }
     }
   }
 }
 
 function sessionResult(sessionId) {
-  if (scenario.native) return {sessionId,configOptions:[{id:'model',category:'model',type:'select',currentValue:'grok-4.7',options:[{value:'grok-4.7',name:'Grok 4.7'},{value:'grok-4.6',name:'Grok 4.6'}]}]}
+  if (scenario.native) {
+    const availableModels = Array.isArray(scenario.models) && scenario.models.length
+      ? scenario.models.map(model => typeof model === 'string' ? {value:model,name:model} : {value:model.value,name:model.name})
+      : [{value:'grok-4.7',name:'Grok 4.7'},{value:'grok-4.6',name:'Grok 4.6'}]
+    return {sessionId,configOptions:[{id:'model',category:'model',type:'select',currentValue:availableModels[0].value,options:availableModels}]}
+  }
   return {
     sessionId,
     configOptions: [{ id:'model', category:'model', type:'select', name:'Model', currentValue:'grok-4.6', options:[{value:'grok-4.6',name:'Grok 4.6'}] }],

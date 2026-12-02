@@ -45,7 +45,7 @@ try {
     const titles = new TaskTitleService(new TaskMetadataStore(join(directory, 'metadata-' + adapter)), {
       session: id => host.getSessionById(id), agents: () => [{ ...agent, id: 'codex', adapter: 'codex' }],
       config: () => ({ enabled: true, agentId: 'codex', model: 'small' }),
-      generate: async (_agent, ref) => { assert.equal(ref.model, 'small'); generated++; return '{"title":"修复任务图片漏显","description":"任务描述夹具","needsClarification":false}' }, publish: session => host.publishTaskState(session)
+      generate: async (_agent, ref) => { assert.equal(ref.model, 'small'); generated++; return '{"title":"修复任务图片漏显","description":"任务描述夹具"}' }, publish: session => host.publishTaskState(session)
     }, { debounceMs: 0 })
     const bridge = new TaskTitleIntegration(titles, id => host.getSessionById(id))
     host.on('sessionCreated', session => titles.store.initialize(session, false))

@@ -152,10 +152,24 @@ await test('cancel, new input, failed inspection, late checks and shared worktre
   assert.equal(views[0].phase, 'failed'); assert.match(views[0].error!, /尚未确认接受合并消息/)
   runtime.remove(session.id); assert.match(await pending, new RegExp(ARCHIVE_CANCELLED)); assert.equal(session.archived, undefined)
   let finish!: () => void
-  service.inspectArchive = async () => { await new Promise<void>(resolve => { finish = resolve }); return { treeId: tree.id, changedFiles: 0, unmergedCommits: 0, sourceBranch: 'main' } }
+  let observedSignal: AbortSignal | undefined
+  service.inspectArchive = async (_tree, signal) => { observedSignal = signal; await new Promise<void>(resolve => { finish = resolve }); return { treeId: tree.id, changedFiles: 0, unmergedCommits: 0, sourceBranch: 'main' } }
   pending = start(); await until(() => !!finish)
   await runtime.act({ id: views[0].id, version: views[0].version, action: 'cancel' }); finish(); await tick()
   assert.match(await pending, new RegExp(ARCHIVE_CANCELLED)); assert.equal(views.length, 0, 'late clean result cannot restore an archive intent')
+
+  // External AbortSignal cancels pre-aborted or in-flight worktree archive preparation cleanly.
+  const preAborted = new AbortController(); preAborted.abort()
+  await assert.rejects(runtime.prepare(session, preAborted.signal), new RegExp(ARCHIVE_CANCELLED))
+  const extAbort = new AbortController()
+  const abortedPrepare = runtime.prepare(session, extAbort.signal).then(() => 'archived', error => String(error))
+  await until(() => views[0]?.phase === 'checking')
+  extAbort.abort()
+  assert.match(await abortedPrepare, new RegExp(ARCHIVE_CANCELLED))
+  assert.equal(observedSignal?.aborted, true, 'external signal aborts active git inspection')
+  assert.equal(views.length, 0, 'aborting prepare clears active review dialog')
+  finish(); await tick()
+
   related = [{ ...session, config: { ...session.config, worktree: undefined } }]
   assert.equal(await runtime.prepare(session), undefined, 'ordinary directories skip the worktree check')
   runtime.close(); await assert.rejects(runtime.prepare(session), new RegExp(ARCHIVE_CANCELLED))

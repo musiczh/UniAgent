@@ -19,6 +19,7 @@ export type NormalizedField = {
   required: boolean
   minItems?: number
   maxItems?: number
+  valueSchema?: Record<string, any>
 }
 
 export function questionAnswerKind(kind: string, method?: string): string {
@@ -45,7 +46,17 @@ export function questionAnswerValues(kind: string, field: NormalizedField, answe
 /** Both channels submit the same required fields and selection counts. */
 export function validateQuestionAnswer(kind: string, fields: NormalizedField[], answer: unknown): void {
   if (!fields.length) throw new Error('提问内容无效')
+  if (kind === 'elicitation') {
+    const content = (answer as any)?.content
+    if (!content || typeof content !== 'object' || Array.isArray(content)) throw new Error('提问答案格式无效')
+    if (Object.keys(content).some(key => !fields.some(field => field.id === key))) throw new Error('提问答案包含未知字段')
+  }
   for (const field of fields) {
+    if (kind === 'elicitation' && field.valueSchema) {
+      const value = Object.hasOwn((answer as any).content,field.id) ? (answer as any).content[field.id] : undefined
+      if (value === undefined && !field.required) continue
+      validateElicitationValue(field.valueSchema, value, field.prompt || field.id)
+    }
     const native = kind === 'zcode' ? (answer as any)?.content?.answers?.[field.id] : undefined
     if (native !== undefined && typeof native !== 'string' && !(Array.isArray(native) && native.every(value => typeof value === 'string'))) {
       throw new Error('提问答案格式无效：' + (field.prompt || field.id))
@@ -60,6 +71,61 @@ export function validateQuestionAnswer(kind: string, fields: NormalizedField[], 
       throw new Error('请选择问题提供的选项：' + (field.prompt || field.title || field.id))
     }
   }
+}
+
+function validateElicitationValue(schema: Record<string, any>, value: unknown, label: string): void {
+  const fail = () => { throw new Error('提问答案格式或类型不符合要求：' + label) }
+  if (schema.type === 'boolean' && typeof value !== 'boolean') fail()
+  if (schema.type === 'number' || schema.type === 'integer') {
+    if (typeof value !== 'number' || !Number.isFinite(value) || schema.type === 'integer' && !Number.isSafeInteger(value)) fail()
+    if (typeof schema.minimum === 'number' && (value as number) < schema.minimum ||
+      typeof schema.maximum === 'number' && (value as number) > schema.maximum) fail()
+  }
+  if (schema.type === 'string' && typeof value !== 'string') fail()
+  if (typeof value === 'string' && (
+    typeof schema.minLength === 'number' && [...value].length < schema.minLength ||
+    typeof schema.maxLength === 'number' && [...value].length > schema.maxLength)) fail()
+  if (typeof value === 'string') {
+    if (typeof schema.pattern === 'string') {
+      try { if (!new RegExp(schema.pattern,'u').test(value)) fail() } catch { fail() }
+    }
+    if (schema.format === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(value)) fail()
+    if (schema.format === 'uri') { try { new URL(value) } catch { fail() } }
+    if (schema.format === 'date' || schema.format === 'date-time') {
+      const date = schema.format === 'date' ? value : value.slice(0,10)
+      if (!/^\d{4}-\d{2}-\d{2}$/u.test(date) || !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0,10) !== date) fail()
+    }
+    if (schema.format === 'date-time' && (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/iu.test(value) || !Number.isFinite(Date.parse(value)))) fail()
+  }
+  const options = schema.enum || (schema.oneOf || schema.anyOf)?.map((entry: any) => entry.const)
+  if (Array.isArray(options) && !options.includes(value)) fail()
+  if (schema.type === 'array') {
+    if (!Array.isArray(value)) { fail(); return }
+    if (typeof schema.minItems === 'number' && value.length < schema.minItems ||
+      typeof schema.maxItems === 'number' && value.length > schema.maxItems ||
+      schema.uniqueItems === true && new Set(value).size !== value.length) fail()
+    for (const item of value) validateElicitationValue(schema.items || {}, item, label)
+  }
+}
+
+function encodeElicitationValue(schema: Record<string, any> | undefined, text: string): unknown {
+  const options = schema?.enum || (schema?.oneOf || schema?.anyOf)?.map((entry: any) => entry.const)
+  if (Array.isArray(options)) {
+    const option = options.find(value => String(value) === text)
+    if (option !== undefined) return option
+  }
+  if (schema?.type === 'boolean') {
+    if (text === 'true') return true
+    if (text === 'false') return false
+    throw new Error('布尔类型请输入 true 或 false')
+  }
+  if (schema?.type === 'number' || schema?.type === 'integer') {
+    if (!text.trim()) throw new Error('请输入有效数字')
+    const number = Number(text)
+    validateElicitationValue(schema, number, '')
+    return number
+  }
+  return text
 }
 
 /** A choice field's "其他" sentinel value (its typed text is stored separately). */
@@ -199,7 +265,7 @@ export function normalizeQuestions(kind: string, params: any): NormalizedField[]
         secret: prop.format === 'password' || prop.secret === true,
         required: isRequired
       }
-    })
+    }).map(field => ({ ...field, valueSchema: props[field.id] }))
   }
   // codex / traex question: params.questions[]. Each question may be single-select
   // (radios), multi-select (checkboxes, when `multiSelect === true`), or free text.
@@ -300,12 +366,14 @@ export function encodeAnswer(
     for (const f of fields) {
       const state = collected[f.id] || { choice: [], text: '', other: '' }
       if (f.type === 'text') {
-        if (state.text) content[f.id] = state.text
+        if (state.text) content[f.id] = kind === 'elicitation' ? encodeElicitationValue(f.valueSchema, state.text) : state.text
       } else if (f.type === 'multi') {
-        content[f.id] = resolveField(f, false)
+        const values = resolveField(f, false)
+        if (kind === 'elicitation' && !f.required && !values.length) continue
+        content[f.id] = values.map(value => kind === 'elicitation' ? encodeElicitationValue(f.valueSchema?.items, value) : value)
       } else {
         const one = resolveField(f, false)[0]
-        if (one !== undefined) content[f.id] = one
+        if (one !== undefined) content[f.id] = kind === 'elicitation' ? encodeElicitationValue(f.valueSchema, one) : one
       }
     }
     return { action: 'accept', content: kind === 'zcode' ? { answers: content } : content }

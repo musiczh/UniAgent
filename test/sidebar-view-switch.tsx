@@ -165,6 +165,7 @@ const indicators = await renderEventStream([], 'idle', 'sidebar-task-icons-and-s
     const task=(id,agentId,extra={})=>({id,title:id,status:'idle',createdAt:1,config:{agentId,projectId:'p',workdir:'/fixture'},...extra});
     const rows=[
       task('standby','codex',{taskState:{phase:'standby'}}),
+      task('verifying','codex',{taskState:{phase:'verifying'}}),
       task('decision','company-agent',{status:'completed',taskState:{phase:'decision',awaitingAcceptance:true}}),
       task('main','kimi'),task('side','deepseek'),
       task('pending','traex',{status:'running'}),task('error','grok',{status:'error'}),
@@ -191,19 +192,22 @@ const indicators = await renderEventStream([], 'idle', 'sidebar-task-icons-and-s
     const icon=id=>{const el=row(id).querySelector('.scope-nav-name .agent-icon,.scope-nav-name .ui-icon');const bounds=el.getBoundingClientRect();return {classes:el.getAttribute('class'),width:bounds.width,height:bounds.height,color:getComputedStyle(el).color,slotWidth:el.parentElement.getBoundingClientRect().width};};
     const status=id=>{const el=row(id).querySelector('.scope-task-status').firstElementChild;if(!el)return null;const style=getComputedStyle(el);return {classes:el.getAttribute('class'),width:parseFloat(style.width),height:parseFloat(style.height),color:style.backgroundColor,shadow:style.boxShadow};};
     const geometry=id=>{const el=row(id),title=el.querySelector('.scope-nav-name>span:last-child'),marker=el.querySelector('.scope-task-status');return [el.offsetWidth,title.offsetLeft-el.offsetLeft,marker.offsetWidth];};
-    const ids=['standby','decision','main','side','pending','error','running','members','recovery','queued','unknown','team'];
+    const ids=['standby','verifying','decision','main','side','pending','error','running','members','recovery','queued','unknown','team'];
     const icons=Object.fromEntries(ids.map(id=>[id,icon(id)])),states=Object.fromEntries(ids.map(id=>[id,status(id)]));
+    const verifyingLabel=row('verifying').querySelector('.scope-nav-name').getAttribute('title');
     const before=geometry('standby');row('standby').querySelector('.scope-nav-name').click();await tick();
     q('[aria-label="展开已归档任务"]').click();await tick();const archived={icon:icon('archived'),status:status('archived')};
     window.updateIndicatorFixture(1);await tick();const changed={icon:icon('standby'),status:status('main'),side:status('side'),geometry:geometry('standby')};
     window.updateIndicatorFixture(2);await tick();const missing=icon('decision');
-    return {icons,states,before,archived,changed,missing,opened:f.opened,extraDots:f.host.querySelectorAll('.scope-task-dot').length};
+    return {icons,states,verifyingLabel,before,archived,changed,missing,opened:f.opened,extraDots:f.host.querySelectorAll('.scope-task-dot').length};
   })()`
 })
 assert.equal(indicators.states.standby, null, 'a read standby task has no extra gray phase dot')
+assert.equal(indicators.states.verifying, null, 'a read verifying task has no extra phase dot')
+assert.match(indicators.verifyingLabel, /待验证/)
 assert.equal(indicators.states.decision, null, 'a read completed task has no extra amber phase dot')
 assert.equal(indicators.extraDots, 0)
-const brands = { standby: 'codex', decision: 'claude', main: 'kimi', side: 'deepseek', pending: 'traex', error: 'grok', running: 'mcode', members: 'qoder', recovery: 'zcode', queued: INTERNAL_DISTRIBUTION ? 'nika' : 'generic', unknown: 'generic' }
+const brands = { standby: 'codex', verifying: 'codex', decision: 'claude', main: 'kimi', side: 'deepseek', pending: 'traex', error: 'grok', running: 'mcode', members: 'qoder', recovery: 'zcode', queued: INTERNAL_DISTRIBUTION ? 'nika' : 'generic', unknown: 'generic' }
 for (const [id, brand] of Object.entries(brands)) {
   assert.ok(indicators.icons[id].classes.split(' ').includes('agent-icon-' + brand), `${id} uses its configured Agent brand or the existing fallback`)
   assert.equal(indicators.icons[id].width, 15)

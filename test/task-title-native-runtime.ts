@@ -69,7 +69,7 @@ class Connection extends EventEmitter {
       if (mode === 'request') this.emit('request', { id: 1, method: 'session/request_permission' })
       if (mode === 'tool') this.emit('notification', { method: 'session/update', params: { sessionId: 'title-owned', update: { sessionUpdate: 'tool_call' } } })
       const text = mode === 'large' ? 'x'.repeat(4097) : mode === 'replies' && !this.titleOnly
-        ? '{"replies":[{"label":"继续","text":"按方案继续实施。"}]}' : '{"title":"生成任务标题","description":"任务描述夹具","needsClarification":false}'
+        ? '{"replies":[{"label":"继续","text":"按方案继续实施。"}]}' : '{"title":"生成任务标题","description":"任务描述夹具"}'
       this.emit('notification', { method: 'session/update', params: { sessionId: 'title-owned', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } })
       if (this.error) throw this.error
       return { stopReason: mode === 'incomplete' ? 'max_tokens' : 'end_turn', _meta: { usage: { inputTokens: 8, outputTokens: 3 } } }
@@ -141,6 +141,7 @@ try {
   const plugin = await import('data:text/javascript;base64,' + Buffer.from(deepseekHostTitlePlugin).toString('base64'))
   const calls: any[] = [], streams: any[] = [], usages: any[] = []
   let nativeMode = 'success', disposedStreams = 0
+  let nativeFailure = { code: 'PI_AI_ERROR', message: 'Connection error. authorization: Bearer fixture-secret-token api_key=fixture-secret-key' }
   const admitted: any[] = []
   const ctx: any = { attachments: { admitPromptContent: async (parts: any[]) => {
     admitted.push(parts)
@@ -153,8 +154,9 @@ try {
       return { config: resolved, stream: async function* (options: any) {
         streams.push(options); assert.equal(signal, options.signal)
         try {
+          if (nativeMode === 'finish-error') { yield { type: 'finish', reason: { kind: 'error', failure: nativeFailure } }; return }
           if (nativeMode === 'tool') yield { type: 'tool-call-delta', name: 'read_file' }
-          yield { type: 'text-delta', text: '{"title":"原生标题","description":"任务描述夹具","needsClarification":false}' }
+          yield { type: 'text-delta', text: '{"title":"原生标题","description":"任务描述夹具"}' }
           yield { type: 'usage', usage: { inputTokens: 7, outputTokens: 2 } }
           if (nativeMode !== 'missing-finish') yield { type: 'finish', reason: { kind: 'stop' } }
         } finally { disposedStreams++ }
@@ -199,6 +201,16 @@ try {
     await assert.rejects(generateDeepSeekTitle(config, 'reject output', new AbortController().signal, async () => host, () => {}))
   }
   assert.equal(disposedStreams - streamsBeforeFailures, 2, 'tool and unfinished output release their streams; a rejected route never creates one')
+  nativeMode = 'finish-error'
+  await assert.rejects(generateTaskTitleText(deepseek, config, 'preserve safe error', new AbortController().signal, generation), (error: any) => {
+    assert.equal(error.code, 'ECONNRESET', 'DeepSeek in-band connection failures retain the finite transient retry path')
+    assert.match(error.message, /PI_AI_ERROR.*Connection error/)
+    assert.doesNotMatch(error.message, /fixture-secret-token|fixture-secret-key/)
+    return true
+  })
+  nativeFailure = { code: 'INVALID_REQUEST', message: '图片内容格式无效。' }
+  await assert.rejects(generateTaskTitleText(deepseek, config, 'preserve permanent error', new AbortController().signal, generation),
+    (error: any) => error.code === 'INVALID_REQUEST' && /图片内容格式无效/.test(error.message))
   nativeMode = 'success'
   await generateDeepSeekTitle(config, 'initial output and image', new AbortController().signal, async () => host, () => {}, [image])
   assert.deepEqual(admitted[0][1], { type: 'image', data: imageData, mediaType: 'image/png' })
@@ -236,7 +248,7 @@ if (process.env.UNIAGENT_TITLE_GROK_NATIVE === '1') {
     }
     if (request.headers.authorization !== 'Bearer fixture') { response.writeHead(403); response.end('fixture credential required'); return }
     captures.push({ model: body.model, tools: (body.tools || []).map((tool: any) => tool.function?.name || tool.name) })
-    const delta = { role: 'assistant', content: '{"title":"工具隔离验证","description":"任务描述夹具","needsClarification":false}' }
+    const delta = { role: 'assistant', content: '{"title":"工具隔离验证","description":"任务描述夹具"}' }
     const usage = { prompt_tokens: 8, completion_tokens: 3, total_tokens: 11 }
     response.writeHead(200, { 'content-type': body.stream ? 'text/event-stream' : 'application/json' })
     response.end(body.stream ? 'data: ' + JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'grok-4.6', choices: [{ index: 0, delta, finish_reason: 'stop' }], usage }) + '\n\ndata: [DONE]\n\n'

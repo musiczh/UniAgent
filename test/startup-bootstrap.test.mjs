@@ -86,7 +86,7 @@ assert.match(supplementalDetection, /await detection\.core[\s\S]*refreshDetected
 assert.doesNotMatch(supplementalDetection, /refreshDetectedAgents\(/, 'supplemental Codex models must not restart every Agent probe')
 assert.ok(main.includes('if (capabilityRecoveryFlight) await capabilityRecoveryFlight'))
 assert.match(main, /async function awaitSessionHydration\(\)[\s\S]{0,160}if \(hydration\) await hydration/)
-assert.match(main, /async function awaitAgentReady\(agentId: string\)[\s\S]{0,300}const isProtocolAgent = agentId === 'qoder' \|\| agentId === 'grok'[\s\S]{0,180}startupProtocolSettled[\s\S]{0,120}startupCoreReady/)
+assert.match(main, /async function awaitAgentReady\(agentId: string\)[\s\S]{0,300}const isProtocolAgent = [^\n]*agentId === 'antigravity'[^\n]*agentId === 'grok'[^\n]*\n[^\n]*startupProtocolSettled : startupCoreReady/)
 assert.match(main, /if \(isProtocolAgent && !agents\.some\(\(agent\) => agent\.id === agentId\)\)[\s\S]{0,700}await agentLifecycle\.detectAll\(\)[\s\S]{0,200}agent_not_available/)
 assert.match(main, /async function awaitSessionAgentReady\(sessionId: string\)[\s\S]{0,180}await awaitSessionHydration\(\)[\s\S]{0,220}session\.config\.agentId/)
 assert.match(main, /async function awaitAgentsReady\(agentIds: readonly string\[\]\)[\s\S]{0,220}new Set\(agentIds\)[\s\S]{0,120}awaitAgentReady/)
@@ -97,20 +97,25 @@ assert.match(coreJoin, /resumePendingQueues\(readyCoreIds\)/)
 assert.match(startup, /startupProtocolSettled = Promise\.all\(\[startupSessionHydration, protocolResult\]\)[\s\S]{0,900}resumePendingQueues\(readyProtocolIds\)/)
 // Execute the actual readiness expression: later fire-and-forget consumers may
 // reference the protocol barrier without making it a core readiness dependency.
-let coreExpression, cloudExpression
+let coreExpression, protocolExpression, cloudExpression, assistantSupportExpression
 function findReadiness(node) {
   if (ts.isBinaryExpression(node) && ts.isIdentifier(node.left) && node.left.text === 'startupCoreReady' &&
       ts.isCallExpression(node.right) && ts.isPropertyAccessExpression(node.right.expression) && node.right.expression.name.text === 'then') coreExpression = node
+  if (ts.isBinaryExpression(node) && ts.isIdentifier(node.left) && node.left.text === 'startupProtocolSettled' &&
+      ts.isCallExpression(node.right) && ts.isPropertyAccessExpression(node.right.expression) && node.right.expression.name.text === 'then') protocolExpression = node
   if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'then' &&
       node.arguments.length === 1 && ts.isArrowFunction(node.arguments[0]) && ts.isCallExpression(node.arguments[0].body)) {
     const target = node.arguments[0].body.expression
     if (ts.isPropertyAccessExpression(target) && ts.isIdentifier(target.expression) && target.expression.text === 'cloudMonitor' && target.name.text === 'start') cloudExpression = node
+    if (ts.isPropertyAccessExpression(target) && ts.isIdentifier(target.expression) && target.expression.text === 'personalAssistant' && target.name.text === 'enforceAgentSupport') assistantSupportExpression = node
   }
   ts.forEachChild(node, findReadiness)
 }
 findReadiness(mainAst)
 assert.ok(coreExpression, 'core readiness expression exists')
+assert.ok(protocolExpression, 'protocol readiness expression exists')
 assert.ok(cloudExpression, 'background monitoring is wired to readiness settlement')
+assert.ok(assistantSupportExpression, 'assistant capability reconciliation is wired to readiness settlement')
 const executeReadiness = (node, context) => vm.runInNewContext(ts.transpileModule('(' + node.getText(mainAst) + ')', {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }
 }).outputText, context)
@@ -125,7 +130,30 @@ const coreReadiness = executeReadiness(coreExpression, {
 let readinessTimeout
 await Promise.race([coreReadiness, new Promise((_, reject) => { readinessTimeout = setTimeout(() => reject(new Error('core readiness waited for unresolved ACP')), 1000) })]).finally(() => clearTimeout(readinessTimeout))
 assert.deepEqual(readyIds, ['codex'], 'only available core Agent queues resume before protocol settlement')
+const protocolAgents = [{ id: 'codex', models: [], lifecycle: { availability: 'available' } }, { id: 'grok', models: [{ id: 'grok-4.7-build-fast', imageInput: true }], lifecycle: { availability: 'available' } }]
+const protocolCalls = []
+const protocolReadiness = executeReadiness(protocolExpression, {
+  startupProtocolSettled: undefined, startupSessionHydration: Promise.resolve(), protocolResult: Promise.resolve({ snapshot: protocolAgents, error: null }),
+  agents: [], agentLifecycle: { snapshot: () => protocolAgents },
+  orchestrator: { reconcileAgentConfigs() { protocolCalls.push('reconcile') }, resumePendingQueues(ids) { protocolCalls.push('resume:' + Array.from(ids).join(',')) }, listSessions: () => [] },
+  appSettings: { pendingInitializations: () => [], settleInitialization() {} },
+  reconcilePricing() {}, publishHandoffCatalog() {}, mainWindow: null, IPC: { lifecycleProgress: 'lifecycle:progress' }
+})
+await protocolReadiness
+assert.deepEqual(protocolCalls, ['reconcile', 'resume:grok'], 'protocol settlement must reconcile restored session contracts before resuming protocol queues')
 function deferred() { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no }); return { promise, resolve, reject } }
+const assistantProtocol = deferred()
+const assistantAgents = [...coreAgents, { id: 'antigravity', capabilities: { startupSystemPrompt: true } }]
+let reconciledAgents
+const assistantReadiness = executeReadiness(assistantSupportExpression, {
+  startupCoreReady: Promise.resolve(coreAgents), startupProtocolSettled: assistantProtocol.promise,
+  agents: assistantAgents, personalAssistant: { enforceAgentSupport(agents) { reconciledAgents = agents; return [] } }
+})
+await new Promise(resolve => setImmediate(resolve))
+assert.equal(reconciledAgents, undefined, 'assistant capability reconciliation must wait for ACP capabilities')
+assistantProtocol.resolve(assistantAgents)
+await assistantReadiness
+assert.equal(reconciledAgents, assistantAgents)
 const mutationHydration = deferred()
 let registeredMutation, mutations = 0, enabledChecks = 0
 const registerMutation = executeReadiness(mutationWrapper, {

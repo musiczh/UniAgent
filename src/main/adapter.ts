@@ -2,13 +2,14 @@ import { prepareClaudeSourceRuntime, type ClaudeSourceRuntime } from './claudeSo
 import { assistantMcpEnv } from './assistant/mcp'
 import { prepareAssistantMessage, prepareAssistantInitializationForSession, serializeAssistantInput, type AssistantMessage } from './assistant/context'
 import { sessionInstructions } from './sessionInstructions'
+import { resolveAgentPermission } from '../shared/agentChoices'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { computeCost } from './pricing'
 import { nativeCredentialEnv } from './agentSetupCredentials.ts'
 import { handoffMcpArgs, redactContextCapability } from './handoff'
-import { teamRuntime } from './teamRuntime'
+import { tagNotSubmitted, teamRuntime } from './teamRuntime'
 import { traexMaxConfigFlags } from './maxMode'
 import { normalizeClaudeRateLimits } from './claudeRateLimits'
 import { claudeFileChange } from './claudeFileChanges'
@@ -40,6 +41,7 @@ export class TurnRunner extends EventEmitter {
   protected sdk?: SdkWorkerClient
   private sdkKey?: string
   private sdkActive = false
+  private claudePostCompletion = false
   private sdkSerial = 0
   private sdkIdleTimer?: ReturnType<typeof setTimeout>
   private sdkTelemetry?: TokenSpeedTelemetry
@@ -50,6 +52,8 @@ export class TurnRunner extends EventEmitter {
   private sdkPendingMessages = new Set<string>()
   private sdkDisposing?: Promise<void>
   private sdkStopping?: Promise<void>
+  /** True once the Claude SDK `send` RPC was issued for the current turn. */
+  protected sdkSent = false
   private sdkTasks = new Map<string, { id: string; content: string; status: 'pending' | 'in_progress' | 'completed' }>()
   private child: ChildProcessWithoutNullStreams | null = null
   private buf = ''
@@ -113,6 +117,9 @@ export class TurnRunner extends EventEmitter {
   }
 
   protected emitEvent(e: Omit<UAEvent, 'sessionId' | 'seq' | 'ts'>): void {
+    if (this.claudePostCompletion && (e.type === 'reasoning' || e.type === 'agent_message' || e.type === 'error')) {
+      e.payload.postCompletion = true
+    }
     if (['agent_message', 'reasoning', 'command_exec'].includes(e.type)) { this.execInputDelivery?.accepted(); this.execInputDelivery = undefined }
     const ev: UAEvent = {
       sessionId: this.sessionId,
@@ -151,6 +158,7 @@ export class TurnRunner extends EventEmitter {
     if (this.preparingAssistant) {
       this.interrupted = true
       this.preparingAssistant = false
+      this.emit('turnNotSubmitted', new Error('team_start_cancelled'))
       this.emit('done', { interrupted: true })
       return
     }
@@ -193,15 +201,25 @@ export class TurnRunner extends EventEmitter {
   }
   protected messageDeliveryKey(): string { return this.mainContext ? this.sessionId : `${this.sessionId}:branch:${this.nativeSessionId}` }
   private async steerInput(prompt: string, attachments?: Attachment[]): Promise<void> {
-    if (!this.sdk || !this.sdkActive || this.interrupted || this.preparingAssistant) throw new Error('Claude 当前没有可插话的回合')
-    this.assertClaudeCommand(prompt)
-    const uuid = randomUUID()
-    const delivery = this.assistantConfig ? await prepareAssistantMessage(this.sessionId, this.assistantConfig, prompt, '', true, this.mainContext) : undefined
-    const content = delivery?.content ?? prompt
-    if (!this.sdk || this.interrupted) throw new Error('Claude 回合已停止')
-    this.sdkPendingMessages.add(uuid)
-    try { await this.sdk.request('send', { uuid, content, attachments, waitForReplay: true }); delivery?.accepted() }
-    catch (error) { this.sdkPendingMessages.delete(uuid); throw error }
+    // Only the SDK `send` request can reach the provider; every earlier rejection
+    // is provably not submitted and therefore retryable by the team ledger.
+    let sent = false
+    try {
+      if (!this.sdk || !this.sdkActive || this.interrupted || this.preparingAssistant) throw new Error('Claude 当前没有可插话的回合')
+      this.assertClaudeCommand(prompt)
+      const uuid = randomUUID()
+      const delivery = this.assistantConfig ? await prepareAssistantMessage(this.sessionId, this.assistantConfig, prompt, '', true, this.mainContext) : undefined
+      const content = delivery?.content ?? prompt
+      if (!this.sdk || !this.sdkActive || this.interrupted) {
+        delivery?.failed(true)
+        throw new Error('Claude 回合已停止')
+      }
+      this.sdkPendingMessages.add(uuid)
+      try { sent = true; await this.sdk.request('send', { uuid, content, attachments, waitForReplay: true }); delivery?.accepted() }
+      catch (error) { this.sdkPendingMessages.delete(uuid); delivery?.failed(false); throw error }
+    } catch (error) {
+      throw sent ? error : tagNotSubmitted(error)
+    }
   }
 
   respond(requestId: string, answer: any): { handled: boolean; hasPendingRequests: boolean } {
@@ -237,7 +255,8 @@ export class TurnRunner extends EventEmitter {
           response.updatedPermissions = (pending.suggestions || []).map(suggestion => ({ ...suggestion, destination: 'session' }))
         }
         if (pending.toolName === 'AskUserQuestion' && ['cancel', 'decline'].includes(answer?.action)) {
-          response.behavior = 'deny'; response.message = '用户取消了提问'; delete response.updatedInput
+          const message = typeof answer?.message === 'string' && answer.message.trim() ? answer.message : '用户取消了提问'
+          response.behavior = 'deny'; response.message = message; delete response.updatedInput
         }
         this.sdk.respond(pending.wireId, response)
       }
@@ -372,7 +391,9 @@ export class TurnRunner extends EventEmitter {
     fork?: ClaudeForkOrigin
   ): void {
     if (agent.adapter === 'claude') {
+      if (this.sdkActive) throw tagNotSubmitted(new Error('Claude 当前已有回合正在运行'))
       void this.startClaudeSdk(agent, config.collaborationMode === 'plan' ? { ...config, permissionMode: 'plan' } : config, prompt, resumeId, attachments, fork)
+        .catch(error => { if (!this.sdkSent) this.emit('turnNotSubmitted', error) })
       return
     }
     const preparation = ++this.preparationSerial
@@ -381,14 +402,14 @@ export class TurnRunner extends EventEmitter {
     const system = ['codex','traex'].includes(agent.adapter)
     void serializeAssistantInput(this.messageDeliveryKey(), async () => {
       const delivery = await prepareAssistantMessage(this.sessionId, config, prompt, system ? '' : sessionInstructions(config, this.sessionId), system)
-      if (preparation !== this.preparationSerial || this.interrupted) { delivery.failed(true); return }
+      if (preparation !== this.preparationSerial || this.interrupted) { delivery.failed(true); this.emit('turnNotSubmitted', new Error('team_start_cancelled')); return }
       this.preparingAssistant = false
       this.execInputDelivery = delivery
       this.startPrepared(agent, config, [delivery.context, delivery.text].filter(Boolean).join('\n\n'), resumeId, attachments, fork)
     }).catch(error => {
       if (preparation !== this.preparationSerial || this.interrupted) return
       this.preparingAssistant = false
-      this.emitEvent({ type: 'error', state: 'failed', payload: { message: `初始化上下文加载失败：${String(error)}` } })
+      this.emitEvent({ type: 'error', state: 'failed', payload: { message: `初始化上下文加载失败：${String(error)}`, nativeSubmission: 'not-submitted' } })
       this.emit('done', { failed: true })
     })
   }
@@ -403,8 +424,10 @@ export class TurnRunner extends EventEmitter {
   }
 
   private async startClaudeSdk(agent: AgentDef, config: SessionConfig, prompt: string, resumeId?: string, attachments?: Attachment[], fork?: ClaudeForkOrigin): Promise<void> {
-    if (this.sdkActive) throw new Error('Claude 当前已有回合正在运行')
+    if (this.sdkActive) throw tagNotSubmitted(new Error('Claude 当前已有回合正在运行'))
     const serial = ++this.sdkSerial
+    let sent = false
+    this.sdkSent = false
     this.sdkActive = true
     this.interrupted = false
     this.preparingAssistant = true
@@ -416,9 +439,11 @@ export class TurnRunner extends EventEmitter {
     this.sdkGoalTurn = this.sdkGoal?.status === 'active'
     this.sdkPendingMessages.clear()
     this.claudeFileEvents = []
-    this.claudeFinalCandidate = undefined
-    this.claudeLastCall = undefined
-    this.claudeTextIds = []
+    if (!this.claudePostCompletion) {
+      this.claudeFinalCandidate = undefined
+      this.claudeLastCall = undefined
+      this.claudeTextIds = []
+    }
     this.claudeWorkdir = config.workdir
     this.assistantConfig = config
     this.claudeRole = routerRole(config) || config.roleSnapshot
@@ -429,7 +454,7 @@ export class TurnRunner extends EventEmitter {
       if (this.mainContext) await prepareAssistantInitializationForSession(this.sessionId, config, resumeId)
       runtime = await prepareClaudeSourceRuntime(config)
       await this.sdkDisposing
-      if (serial !== this.sdkSerial || this.interrupted) { await runtime?.dispose(); return }
+      if (serial !== this.sdkSerial || this.interrupted) { await runtime?.dispose(); this.emit('turnNotSubmitted', new Error('team_start_cancelled')); return }
       const launch = buildCommand(agent, runtime ? { ...config, model: runtime.model } : config, prompt, resumeId, attachments, this.sessionId, fork, true)
       const key = JSON.stringify({ bin: agent.bin, version: agent.version, config: { ...config, model: runtime?.model || config.model }, env: runtime?.env, instructions: launch.appendedPrompt })
       if (this.sdk && (key !== this.sdkKey || fork)) await this.disposeClaudeSdk()
@@ -439,11 +464,11 @@ export class TurnRunner extends EventEmitter {
         this.sdkTelemetry = await startTokenSpeedTelemetry('claude', sample => {
           if (sample.threadId === this.nativeSessionId) this.emitEvent({ type: 'system_notice', payload: { id: sample.id, kind: 'token_speed', speed: sample.speed } })
         })
-        if (serial !== this.sdkSerial || this.interrupted) { await this.disposeClaudeSdk(); return }
+        if (serial !== this.sdkSerial || this.interrupted) { await this.disposeClaudeSdk(); this.emit('turnNotSubmitted', new Error('team_start_cancelled')); return }
         const source = this.claudeSourceRuntime
         const args = [...launch.args, ...(source?.args || [])]
         const sdkLaunch = claudeSdkLaunch(agent.bin, config.workdir, args,
-          { ...process.env, ...nativeCredentialEnv('claude'), ...launch.env, ...source?.env, ...this.sdkTelemetry?.env }, routerRole(config) || config.roleSnapshot)
+          { ...process.env, ...nativeCredentialEnv('claude'), ...launch.env, ...source?.env, ...this.sdkTelemetry?.env }, routerRole(config) || config.roleSnapshot, agent.version)
         sdkLaunch.initializeTimeoutMs = 10_000
         this.sdk = new ClaudeSdkClient(sdkLaunch)
         const sdk = this.sdk
@@ -452,12 +477,24 @@ export class TurnRunner extends EventEmitter {
         sdk.on('message', message => {
           if (this.sdk !== sdk) return
           const safe = source ? JSON.parse(source.redact(JSON.stringify(message))) : message
+          const replies: string[] | undefined = safe.user_message_uuids || (safe.user_message_uuid ? [safe.user_message_uuid] : undefined)
+          const answersPending = replies?.some(id => this.sdkPendingMessages.has(id))
+          // Claude can start a native turn for a late task notification. It owns
+          // its output until its result, even if a new user input is now queued.
+          if (safe.type === 'system' && safe.subtype === 'init') {
+            this.claudePostCompletion = !this.sdkActive
+            if (this.claudePostCompletion) return
+          } else if (!safe.parent_tool_use_id && ['assistant', 'stream_event', 'result'].includes(safe.type)) {
+            if (!this.sdkActive) this.claudePostCompletion = true
+            else if (answersPending) this.claudePostCompletion = false
+          }
           if (safe.type === 'result' && this.interrupted) return
           if (safe.type === 'result') {
-            const replies = safe.user_message_uuids || (safe.user_message_uuid ? [safe.user_message_uuid] : undefined)
-            if (this.sdkActive && replies && !replies.some((id: string) => this.sdkPendingMessages.has(id))) return
-            if (replies) for (const id of replies) this.sdkPendingMessages.delete(id)
-            else if (!safe.queued_turn_count) this.sdkPendingMessages.clear()
+            if (!this.claudePostCompletion) {
+              if (replies && !answersPending) return
+              if (replies) for (const id of replies) this.sdkPendingMessages.delete(id)
+              else if (!safe.queued_turn_count) this.sdkPendingMessages.clear()
+            }
             const cumulative = safe.total_cost_usd
             const perModel = safe.model_usage_since_last_result
             const costs = perModel && Object.values(perModel).map((usage: any) => usage.costUSD)
@@ -465,6 +502,13 @@ export class TurnRunner extends EventEmitter {
               ? costs.reduce((sum: number, cost: number) => sum + cost, 0)
               : typeof cumulative === 'number' && this.sdkLastCost !== undefined && cumulative >= this.sdkLastCost ? cumulative - this.sdkLastCost : undefined
             if (typeof cumulative === 'number') this.sdkLastCost = cumulative
+            if (this.claudePostCompletion) {
+              this.parseClaude(safe)
+              this.claudeLastCall = undefined
+              this.claudeTextIds = []
+              this.claudePostCompletion = false
+              return
+            }
             if (this.sdkGoalTurn && this.sdkGoal && !this.sdkGoalClear) {
               const usage = safe.usage
               const tokens = [usage?.input_tokens, usage?.output_tokens, usage?.cache_read_input_tokens, usage?.cache_creation_input_tokens]
@@ -526,7 +570,7 @@ export class TurnRunner extends EventEmitter {
         const reloaded = await this.sdk.request('reloadPlugins')
         this.claudeBuiltinCommands = new Set((reloaded.commands || []).filter((command: any) => command.builtin === true).map((command: any) => command.name))
       }
-      if (serial !== this.sdkSerial || this.interrupted || !this.sdk) return
+      if (serial !== this.sdkSerial || this.interrupted || !this.sdk) { this.emit('turnNotSubmitted', new Error('team_start_cancelled')); return }
       if (this.sdkGoal && !['active', 'complete'].includes(this.sdkGoal.status)) {
         const cleared = await this.sdk.request('command', '/goal clear')
         if (cleared.is_error || !/^(?:No goal set|Goal cleared:)/.test(cleared.result || '')) throw new Error('Claude 未确认暂停目标已停止，当前消息未发送')
@@ -537,21 +581,24 @@ export class TurnRunner extends EventEmitter {
       await serializeAssistantInput(this.messageDeliveryKey(), async () => {
         const delivery = await prepareAssistantMessage(this.sessionId, config, prompt, '', true, this.mainContext)
         const content = delivery.content
-        if (serial !== this.sdkSerial || this.interrupted || !this.sdk) return
+        if (serial !== this.sdkSerial || this.interrupted || !this.sdk) { delivery.failed(true); this.emit('turnNotSubmitted', new Error('team_start_cancelled')); return }
         this.preparingAssistant = false
         this.emitEvent({ type: 'system_notice', payload: { kind: 'launch', label: agent.name, model: config.model || agent.defaultModel,
           effort: config.effort, appendedPrompt: launch.appendedPrompt, text: `启动: Claude Agent SDK · ${agent.bin}` } })
         const uuid = randomUUID()
         this.sdkPendingMessages.add(uuid)
         this.emitEvent({ type: 'turn_started', payload: { turnId: uuid, sessionId: this.nativeSessionId, model: config.model } })
+        sent = true
+        this.sdkSent = true
         await this.sdk.request('send', { uuid, content, attachments, waitForReplay: true })
         delivery.accepted()
+        this.emit('turnAccepted')
       })
     } catch (error) {
       await runtime?.dispose()
       if (serial !== this.sdkSerial || this.interrupted) return
       this.claudeResultFailed = true
-      this.emitEvent({ type: 'error', state: 'failed', payload: { message: `Claude SDK 初始化或执行失败：${this.claudeSourceRuntime?.redact(String(error)) ?? String(error)}` } })
+      this.emitEvent({ type: 'error', state: 'failed', payload: { message: `Claude SDK 初始化或执行失败：${this.claudeSourceRuntime?.redact(String(error)) ?? String(error)}`, nativeSubmission: sent ? 'unknown' : 'not-submitted' } })
       await this.disposeClaudeSdk()
       await this.finishClaudeSdk(serial)
     }
@@ -562,6 +609,9 @@ export class TurnRunner extends EventEmitter {
     this.sdkActive = false
     this.sdkGoalTurn = false
     this.preparingAssistant = false
+    const notSubmitted = !this.sdkSent && (this.interrupted || this.claudeResultFailed)
+    this.sdkSent = false
+    if (notSubmitted) this.emit('turnNotSubmitted', new Error(this.interrupted ? 'team_start_cancelled' : 'turn_not_submitted'))
     this.flushDeltas()
     if (this.sdkGoal && this.interrupted) {
       this.sdkGoal = { ...this.sdkGoal, status: 'paused', autonomous: false, updatedAt: Date.now() }
@@ -584,7 +634,8 @@ export class TurnRunner extends EventEmitter {
         if (diff) this.emitEvent({ type: 'diff_update', payload: { diff } })
       } catch { /* File cards retain their individual evidence. */ }
     }
-    this.emitEvent({ type: 'turn_completed', state: this.interrupted ? 'cancelled' : this.claudeResultFailed ? 'failed' : 'success', payload: {} })
+    this.emitEvent({ type: 'turn_completed', state: this.interrupted ? 'cancelled' : this.claudeResultFailed ? 'failed' : 'success',
+      payload: { ...(notSubmitted ? { nativeSubmission: 'not-submitted' } : {}) } })
     this.emit('done', { nativeSessionId: this.nativeSessionId, interrupted: this.interrupted, failed: this.claudeResultFailed })
     this.scheduleClaudeIdleClose()
   }
@@ -624,6 +675,7 @@ export class TurnRunner extends EventEmitter {
     const telemetry = this.sdkTelemetry
     const source = this.claudeSourceRuntime
     this.sdk = undefined
+    this.claudePostCompletion = false
     this.sdkKey = undefined
     this.sdkTelemetry = undefined
     this.claudeSourceRuntime = undefined
@@ -657,11 +709,16 @@ export class TurnRunner extends EventEmitter {
         if (sample.threadId === this.nativeSessionId) this.emitEvent({ type: 'system_notice', payload: { id: sample.id, kind: 'token_speed', speed: sample.speed } })
       }).then(async receiver => {
         this.preparingAssistant = false
-        if (this.interrupted) { await receiver?.close(); return }
+        if (this.interrupted) {
+          await receiver?.close()
+          this.emit('turnNotSubmitted', new Error('team_start_cancelled'))
+          return
+        }
         try { this.startPrepared(agent, config, prompt, resumeId, attachments, fork, receiver ?? null) }
         catch (error) { await receiver?.close(); throw error }
       }).catch(error => {
-        this.emitEvent({ type: 'error', state: 'failed', payload: { message: `${agent.name} 启动失败：${String(error)}` } })
+        this.emitEvent({ type: 'error', state: 'failed', payload: { message: `${agent.name} 启动失败：${String(error)}`, nativeSubmission: 'not-submitted' } })
+        this.emit('turnNotSubmitted', new Error('team_start_cancelled'))
         this.emit('done', { failed: true })
       })
       return
@@ -1021,13 +1078,14 @@ export class TurnRunner extends EventEmitter {
         }
         break
       }
-      case 'result':
-        this.claudeResultFailed = o.is_error === true || o.subtype !== 'success'
-        if (this.claudeResultFailed) {
+      case 'result': {
+        const failed = o.is_error === true || o.subtype !== 'success'
+        if (!this.claudePostCompletion) this.claudeResultFailed = failed
+        if (failed) {
           const message = typeof o.result === 'string' && o.result || (Array.isArray(o.errors) ? o.errors.filter((value: unknown) => typeof value === 'string').join('\n') : '')
           this.emitEvent({ type: 'error', state: 'failed', payload: { message: (message || 'Claude 回合未成功完成，请检查模型权限、额度或网络').slice(0, 2000), recoveryDelivery: 'accepted' } })
         }
-        if (o.subtype === 'success' && o.is_error !== true && this.claudeFinalCandidate) {
+        if (!failed && this.claudeFinalCandidate) {
           this.emitEvent({
             type: 'agent_message',
             payload: { ...this.claudeFinalCandidate, phase: 'final_answer' }
@@ -1044,6 +1102,7 @@ export class TurnRunner extends EventEmitter {
           }
         })
         break
+      }
       case 'rate_limit_event': {
         if (this.claudeSourceRuntime) break
         // Account-global quota, not a transcript item: surfaced to the popover only.
@@ -1277,7 +1336,7 @@ export function traexMaxFlags(agent: AgentDef, maxMode: boolean | undefined): st
  * plan-ness is applied out-of-band: streaming via thread/settings/update, exec
  * via a plan-oriented instruction prefix).
  */
-export function codexSandbox(mode: PermissionMode): string {
+export function codexSandbox(mode: PermissionMode = 'full-access'): string {
   switch (mode) {
     case 'plan':
     case 'read-only':
@@ -1294,8 +1353,8 @@ export function codexSandbox(mode: PermissionMode): string {
 }
 
 function requirePermissionMode(config: SessionConfig, agent: AgentDef): PermissionMode {
-  const mode = config.permissionMode
-  if (!mode) throw new Error(`${agent.name} 缺少有效权限模式`)
+  const mode = config.permissionMode || resolveAgentPermission(agent)
+  if (!mode) throw new Error(`${agent.name} 未声明可用权限模式`)
   if (!agent.capabilities.permissionModes.some((entry) => entry.id === mode)) {
     throw new Error(`${agent.name} 不支持权限模式：${mode}`)
   }
@@ -1572,7 +1631,7 @@ function normalizeExecUsage(u: any, modelId?: string): any {
     cachedInputTokens,
     contextTokens: inputTokens,
     modelId,
-    cost: computeCost({ inputTokens, outputTokens, cachedInputTokens }, modelId),
+    cost: computeCost({ inputTokens, outputTokens, cachedInputTokens }, modelId, undefined, { at: Date.now() }),
     input_tokens: inputTokens,
     output_tokens: outputTokens,
     total_tokens: u.total_tokens ?? inputTokens + outputTokens,
@@ -1604,7 +1663,7 @@ function normalizeClaudeUsage(
   const cost =
     typeof costUsd === 'number'
       ? costUsd
-      : computeCost({ inputTokens, outputTokens, cachedInputTokens }, modelId)
+      : computeCost({ inputTokens, outputTokens, cachedInputTokens }, modelId, undefined, { at: Date.now() })
   const last = lastCall?.usage
   const usedModels = Object.values(modelUsage ?? {})
   const callModel = (lastCall?.model && modelUsage?.[lastCall.model]) ||

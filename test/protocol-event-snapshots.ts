@@ -42,6 +42,28 @@ try {
     emit('agent_message', 'running', { id: 'reply', turnId: 't2', text: 'next' })
     assert.deepEqual(events.filter(e => e.type === 'approval_request').map(e => e.state), ['pending', 'success'])
     assert.deepEqual(events.filter(e => e.type === 'agent_message').map(e => e.payload.text), ['complete', 'next'])
+    emit('turn_completed', 'success', { turnId: 't2' })
+    emit('turn_started', undefined, { turnId: 't3' })
+    emit('agent_message', 'running', { id: 'seg-1', turnId: 't3', text: '过程旁白' })
+    emit('agent_message', 'success', { id: 'seg-1', turnId: 't3', text: '过程旁白' })
+    // Real execution work separates the narration from the final conclusion.
+    emit('tool_call', 'success', { id: 'step-tool', turnId: 't3', name: 'read_file' })
+    emit('agent_message', 'running', { id: 'seg-2', turnId: 't3', text: '最终结论' })
+    emit('agent_message', 'success', { id: 'seg-1', turnId: 't3', text: '过程旁白' })
+    emit('agent_message', 'success', { id: 'seg-2', turnId: 't3', text: '最终结论' })
+    emit('turn_completed', 'success', { turnId: 't3' })
+    assert.equal(host.latestAgentMessageText(session.id), '最终结论', `${agentId}: replayed intermediate segment must not hijack latestAgentMessageText`)
+    const t3Messages = (await host.getEvents(session.id)).filter(e => e.type === 'agent_message' && e.payload?.turnId === 't3')
+    assert.deepEqual(t3Messages.map(e => e.payload.id), ['seg-1', 'seg-2'], `${agentId}: seg-1 stays unique and ordered before seg-2`)
+    // No tool gap: trailing replies of the same final answer merge in order.
+    emit('turn_started', undefined, { turnId: 't4' })
+    emit('agent_message', 'success', { id: 'seg-3', turnId: 't4', text: '主报告' })
+    emit('agent_message', 'success', { id: 'seg-4', turnId: 't4', text: '\n\n补充确认：保持现有范围。' })
+    emit('turn_completed', 'success', { turnId: 't4' })
+    assert.equal(host.latestAgentMessageText(session.id), '主报告\n\n补充确认：保持现有范围。',
+      `${agentId}: consecutive trailing replies without execution work are merged in order`)
+    assert.equal(host.latestAgentMessageText(session.id, (await host.getEvents(session.id)).find(e => e.payload?.id === 'seg-3')!.seq).trim(), '补充确认：保持现有范围。',
+      `${agentId}: afterSeq keeps its existing lower-bound semantics`)
     host.off('event', observe)
     internal.protocolRunners.delete(session.id)
   }

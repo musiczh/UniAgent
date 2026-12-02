@@ -2,6 +2,7 @@ import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from 'electron'
 import { pathToFileURL } from 'node:url'
 import { type Session, type FilePreviewOptions, type FilePreviewResult, type ThemePreference } from '../shared/types'
 import type { DetailExplanationContext } from '../shared/detailQuickChat'
+import { isAllowedSamePageReload } from './externalNavigation'
 import type { Orchestrator } from './orchestrator'
 
 export class DetailWindow {
@@ -64,9 +65,15 @@ export class DetailWindow {
     if (!entry || entry.window.isDestroyed() || event.sender !== entry.window.webContents || event.senderFrame !== event.sender.mainFrame)
       throw new Error('untrusted_detail_window')
     const actual = new URL(event.senderFrame.url)
-    const expected = process.env.ELECTRON_RENDERER_URL ? new URL('detail.html', process.env.ELECTRON_RENDERER_URL) : pathToFileURL(this.deps.ui('renderer/detail.html'))
+    const expected = new URL(this.entryUrl())
     if (actual.origin !== expected.origin || actual.protocol !== expected.protocol || actual.pathname !== expected.pathname) throw new Error('untrusted_detail_origin')
     return entry
+  }
+  /** The only page this window may load, and the only page it may reload. */
+  private entryUrl(): string {
+    return process.env.ELECTRON_RENDERER_URL
+      ? new URL('detail.html', process.env.ELECTRON_RENDERER_URL).href
+      : pathToFileURL(this.deps.ui('renderer/detail.html')).href
   }
   async open(sessionId: string, context: DetailExplanationContext): Promise<void> {
     if (!context || typeof context.selectedText !== 'string' || !context.selectedText.trim() || typeof context.selectedMessageText !== 'string' || context.sourceConversationId !== sessionId)
@@ -87,7 +94,12 @@ export class DetailWindow {
     const entry = { window, sessionId, context, nonce: Date.now() }
     this.current = entry
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
-    window.webContents.on('will-navigate', event => event.preventDefault())
+    // Only this detail page may reload itself (stale chunk recovery); every
+    // other navigation, including another file:// path, stays blocked.
+    window.webContents.on('will-navigate', (event, url) => {
+      if (isAllowedSamePageReload(url, window.webContents.getURL(), [this.entryUrl()])) return
+      event.preventDefault()
+    })
     window.on('closed', () => { if (this.current === entry) { this.current = undefined; this.deps.owner.closeDetail(sessionId) } })
     try {
       if (process.env.ELECTRON_RENDERER_URL) await window.loadURL(new URL('detail.html', process.env.ELECTRON_RENDERER_URL).href)

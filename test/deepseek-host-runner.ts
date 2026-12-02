@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { mock } from 'node:test'
 import { DeepSeekHostRunner } from '../src/main/deepseekHostRunner.ts'
 import { DeepSeekHostClient, DeepSeekHostError } from '../src/main/deepseekHostClient.ts'
+import { registerDeepSeekHostContext } from '../src/main/deepseekHostContext.ts'
 import type { AgentDef, UAEvent } from '../src/shared/types.ts'
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))
@@ -188,6 +192,10 @@ try {
   assert.deepEqual((await runner.probeSession()).contract.permissionModes.map(mode => mode.id), ['ask', 'full-access'])
   await assert.rejects(runner.updateConfig({ ...config, permissionMode: 'approve-for-me' }), /权限|permission/)
   host.permissionOptions.push('auto')
+  host.permissionOptions = ['workspace-write', 'auto']
+  await runner.updateConfig({ ...config, permissionMode: undefined })
+  assert.equal(host.permission, 'auto', 'missing permissions select the highest tier in the live catalog')
+  host.permissionOptions = ['workspace-write', 'danger-full-access', 'auto']
   host.ignorePermission = true
   await assert.rejects(runner.updateConfig({ ...config, permissionMode: 'full-access' }), /permission-not-applied/)
   host.ignorePermission = false
@@ -230,8 +238,14 @@ try {
   assert.equal((await runner.respondResult('question', { answers: [{ id: 'q', selected: ['not-an-option'] }] })).handled, false)
   assert.equal((await runner.respondResult('question', { answers: [{ id: 'q', selected: [], custom: 'A' }] })).handled, true)
   assert.deepEqual(host.calls.at(-1)?.args.outcome, { kind: 'result', value: { answers: [{ id: 'q', selected: [], custom: 'A' }] } }, 'free text must not become plan approval')
+  ask('question-decline', 'user-questions/request', { questions: [{ id: 'q', question: 'Choose', options: [{ label: 'A' }] }] }); await tick()
+  assert.equal((await runner.respondResult('question-decline', { action: 'decline', message: 'team mode' })).handled, true, 'a team auto-decline releases a DeepSeek question turn')
+  assert.deepEqual(host.calls.at(-1)?.args.outcome, { kind: 'result', value: { answers: [{ id: 'q', selected: [] }] } }, 'the decline answers every DeepSeek question with an empty selection')
   host.follow.push({ type: 'assistant-stream', frame: { type: 'start', attemptId: 'attempt', turn: 1, step: 1 } })
   host.follow.push({ type: 'assistant-stream', frame: { type: 'chunk', attemptId: 'attempt', index: 0, chunk: { type: 'text-delta', index: 0, text: 'Hello' } } })
+  await tick()
+  // Host deltas arrive at playback speed; the first frame is immediate and the rest coalesce.
+  assert.equal(events.filter(event => event.type === 'agent_message' && event.state === 'running').length, 1, 'the first streamed frame publishes immediately')
   host.native('assistant/message', { turn: 1, step: 1, message: { id: 'message', content: [{ type: 'text', text: 'Hello' }] }, usage: { inputTokens: 10, outputTokens: 1 } })
   host.native('turn/end', { turn: 1, reason: { kind: 'completed' } })
   await turn
@@ -285,6 +299,126 @@ try {
   const repeated = runner.startTurn('manual retry 2'); await tick()
   assert.equal(host.calls.filter(call => call.method === 'session/prompt').length, delivered, 'a lost event channel cannot admit more prompts on the same Host generation')
   await repeated
+
+  // Autonomous native wakeup (e.g. background bash job completion) must put the runner
+  // into running state, emit activity, allow steer/interrupt, and settle cleanly on turn/end.
+  {
+    const autoHost = new Host()
+    const autoRunner = new DeepSeekHostRunner('auto-wakeup', { n: 0 }, agent, config, undefined, undefined,
+      async () => autoHost as unknown as DeepSeekHostClient)
+    const autoEvents: UAEvent[] = [], autoDone: any[] = [], activities: any[] = []
+    autoRunner.on('event', event => autoEvents.push(event))
+    autoRunner.on('done', result => autoDone.push(result))
+    autoRunner.on('activity', state => activities.push(state))
+    try {
+      const initial = autoRunner.startTurn('Start background login'); await tick()
+      autoHost.native('turn/start', { turn: 1 })
+      autoHost.native('turn/end', { turn: 1, reason: { kind: 'completed' } })
+      await initial
+      assert.equal(autoRunner.isRunning(), false)
+      assert.equal(autoDone.length, 1)
+
+      // 1) Pure autonomous wakeup + steer + completion.
+      autoHost.native('turn/start', { turn: 2 })
+      autoHost.native('user/message', { turn: 2, source: { kind: 'background-job' }, content: [{ type: 'text', text: 'background job finished' }] })
+      await tick()
+      assert.equal(autoRunner.isRunning(), true, 'autonomous native turn/start must mark runner as running')
+      assert.equal(activities.length, 1)
+      assert.deepEqual(activities[0], { pendingRequests: false })
+      const steered = await autoRunner.steer('Include P95 breakdown')
+      assert.equal(steered.appendedToTurn, true, 'steer must work during an autonomous native turn')
+      assert.equal(autoHost.calls.at(-1)?.args.request.mode, 'steer')
+      autoHost.native('assistant/message', { turn: 2, step: 1, message: { id: 'auto-msg-2', content: [{ type: 'text', text: 'Autonomous analysis done' }] } })
+      autoHost.native('turn/end', { turn: 2, reason: { kind: 'completed' } })
+      await tick()
+      assert.equal(autoRunner.isRunning(), false)
+      assert.equal(autoDone.length, 2)
+      assert.equal(autoDone[1].failed, false)
+      assert.equal(autoEvents.filter(event => event.type === 'turn_completed').length, 2, 'autonomous turn_completed must not be dropped')
+
+      // 2) Autonomous wakeup can be interrupted via session/cancel.
+      autoHost.native('turn/start', { turn: 3 }); await tick()
+      assert.equal(autoRunner.isRunning(), true)
+      autoRunner.interrupt(); await tick()
+      assert.equal(autoHost.calls.filter(call => call.method === 'session/cancel').length, 1)
+      autoHost.native('turn/end', { turn: 3, reason: { kind: 'aborted' } }); await tick()
+      assert.equal(autoRunner.isRunning(), false)
+      assert.equal(autoDone.at(-1)?.interrupted, true)
+
+      // 3) Millisecond race: autonomous turn/start arrives right before updateConfig + startTurn.
+      autoHost.native('turn/start', { turn: 4 }); await tick()
+      assert.equal(autoRunner.isRunning(), true)
+      await autoRunner.updateConfig(config)
+      await assert.rejects(autoRunner.updateConfig({ ...config, permissionMode: 'full-access' }), /runner-busy/)
+      const racedTurn = autoRunner.startTurn('Continue with report'); await tick()
+      const queuedCall = autoHost.calls.filter(call => call.method === 'session/prompt').at(-1)
+      assert.equal(queuedCall?.args.request.mode, 'queue')
+      const queuedRequestId = queuedCall?.args.request.requestId
+      // Turn 4 ends; runner must keep waiting for Turn 5 (the queued user prompt) without emitting error or early completion.
+      autoHost.native('turn/end', { turn: 4, reason: { kind: 'completed' } }); await tick()
+      assert.equal(autoRunner.isRunning(), true, 'prior autonomous turn/end must not prematurely finish queued startTurn')
+      assert.equal(autoDone.length, 3)
+      autoHost.native('turn/start', { turn: 5 })
+      autoHost.native('user/message', { turn: 5, source: { kind: 'user', rpcId: queuedRequestId }, content: [{ type: 'text', text: 'Continue with report' }] })
+      autoHost.native('assistant/message', { turn: 5, step: 1, message: { id: 'auto-msg-5', content: [{ type: 'text', text: 'Report ready' }] } })
+      autoHost.native('turn/end', { turn: 5, reason: { kind: 'completed' } })
+      await racedTurn
+      assert.equal(autoRunner.isRunning(), false)
+      assert.equal(autoDone.length, 4)
+      assert.equal(autoDone[3].failed, false)
+      assert.equal(autoEvents.some(event => event.type === 'error'), false, 'raced autonomous wakeup must never surface gateway/internal or runner-busy error')
+    } finally { await autoRunner.disposeAndWait(); autoHost.lifetime.abort() }
+  }
+
+  // Millisecond race: startTurn enters before turn/start arrives and /uniagent-bind-context reports agent-busy.
+  {
+    const raceRoot = await mkdtemp(join(tmpdir(), 'ua-dsh-race-'))
+    let bindCalls = 0
+    class BusyBindHost extends Host {
+      override async call(method: string, args: any = {}): Promise<any> {
+        if (method === 'commands/execute' && args.line === '/uniagent-bind-context') {
+          this.calls.push({ method, args })
+          bindCalls++
+          if (bindCalls === 1) return { commandId: 'bind', result: { kind: 'success' } }
+          return { commandId: 'bind', result: { kind: 'error', text: 'agent-busy' } }
+        }
+        return super.call(method, args)
+      }
+    }
+    const raceHost = new BusyBindHost()
+    const raceClient = raceHost as unknown as DeepSeekHostClient
+    await import('node:fs/promises').then(fs => fs.mkdir(join(raceRoot, 'uniagent-context'), { recursive: true }))
+    registerDeepSeekHostContext(raceClient, raceRoot, () => [])
+    const raceRunner = new DeepSeekHostRunner('bind-busy-race', { n: 0 }, agent, config, undefined, undefined, async () => raceClient)
+    const raceEvents: UAEvent[] = [], raceDone: any[] = []
+    raceRunner.on('event', event => raceEvents.push(event))
+    raceRunner.on('done', result => raceDone.push(result))
+    try {
+      await raceRunner.probeSession()
+      assert.equal(bindCalls, 1)
+      const pending = raceRunner.startTurn('Follow up right as background job wakes Host')
+      for (let i = 0; i < 50 && !raceHost.calls.some(call => call.method === 'session/prompt'); i++) {
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      assert.equal(bindCalls, 2)
+      const promptCall = raceHost.calls.filter(call => call.method === 'session/prompt').at(-1)
+      assert.ok(promptCall, 'agent-busy during context refresh must fall back to queueing session/prompt')
+      raceHost.native('turn/start', { turn: 1 })
+      raceHost.native('user/message', { turn: 1, source: { kind: 'background-job' }, content: [{ type: 'text', text: 'bg done' }] })
+      raceHost.native('turn/end', { turn: 1, reason: { kind: 'completed' } }); await tick()
+      assert.equal(raceRunner.isRunning(), true, 'waits for the queued user turn after the background turn completes')
+      raceHost.native('turn/start', { turn: 2 })
+      raceHost.native('user/message', { turn: 2, source: { kind: 'user', rpcId: promptCall.args.request.requestId }, content: [{ type: 'text', text: 'Follow up' }] })
+      raceHost.native('turn/end', { turn: 2, reason: { kind: 'completed' } })
+      await pending
+      assert.equal(raceDone.length, 1)
+      assert.equal(raceDone[0].failed, false)
+      assert.equal(raceEvents.some(event => event.type === 'error'), false)
+    } finally {
+      await raceRunner.disposeAndWait(); raceHost.lifetime.abort()
+      await rm(raceRoot, { recursive: true, force: true })
+    }
+  }
   console.log('PASS Host runner: completion barrier, exact-once approval, cancellation, native questions, stream merge, usage and fail-fast ownership')
 } finally {
   await runner.disposeAndWait(); host.lifetime.abort()

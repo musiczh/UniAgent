@@ -7,7 +7,7 @@ const result = await renderEventStream([], 'idle', 'task-focus-queue', {
     import {TaskBoard,TaskBoardWorkspace} from './src/renderer/components/TaskBoard';
     import {projectTaskBoard} from './src/shared/taskBoard';import {projectTaskDecisions} from './src/shared/taskDecisions';
     const sessions=${JSON.stringify(requirementId ? ['a','b','other'] : ['a','b'])}.map((id,i)=>({id,title:'任务 '+id,status:'awaiting-approval',createdAt:i+1,nativeSessionId:'native-'+id,config:{agentId:'codex',projectId:'p',requirementId:id==='other'?'another':'r'}}));
-    const logs=Object.fromEntries(sessions.map(s=>[s.id,[{sessionId:s.id,seq:1,ts:1,type:'user_message',state:'success',payload:{text:'描述与最近输入 '+s.id}},{sessionId:s.id,seq:2,ts:2,type:'approval_request',state:'pending',payload:{requestId:'q-'+s.id,kind:'question',params:{questions:[{id:'scope',question:'选择范围 '+s.id+'：[候选设计图](docs/design.html) · [技术方案](/reviews/'+s.id+'/technical.md:2) · [官网](https://example.com/design) · [不存在](docs/missing.html) · [危险链接](javascript:alert(1))',options:[{label:'当前范围'},{label:'扩大范围'}]}]}}}]]));
+    const logs=Object.fromEntries(sessions.map(s=>[s.id,[{sessionId:s.id,seq:1,ts:1,type:'user_message',state:'success',payload:{text:'描述与最近输入 '+s.id}},{sessionId:s.id,seq:2,ts:2,type:'approval_request',state:'pending',payload:{requestId:'q-'+s.id,kind:'question',params:{questions:[{id:'scope',question:'选择范围 '+s.id+'：[候选设计图](docs/design.html) · [技术方案](/reviews/'+s.id+'/technical.md:2) · [官网](https://example.com/design) · [不存在](docs/missing.html) · [危险链接](javascript:alert(1))',options:[{label:'当前范围'},{label:'扩大范围'}]}]}}},{sessionId:s.id,seq:3,ts:3,type:'user_message',state:'success',payload:{text:'[team_event：内部唤醒]',source:'mcp'}}]]));
     let fail=true;const loaded=[],calls=[],events=[],boards=[];
     const changed=()=>{boards.forEach(cb=>cb());events.forEach(cb=>cb({sessionId:'a',type:'approval_request',payload:{}}));events.forEach(cb=>cb({sessionId:'b',type:'approval_request',payload:{}}))};
     window.uniagent=new Proxy({getTaskBoard:async query=>projectTaskBoard(sessions,id=>projectTaskDecisions(sessions.find(s=>s.id===id),logs[id]),query),getEvents:async id=>{loaded.push(id);return logs[id]},getTaskDecisions:async id=>projectTaskDecisions(sessions.find(s=>s.id===id),logs[id]),resolveTaskDecision:async(id,input)=>{calls.push({id,input});if(fail)throw Error('发送失败，草稿保留');logs[id][1].state='success';sessions.find(s=>s.id===id).status='idle';changed()},onEvent:cb=>{events.push(cb);return()=>{}},onTaskBoardChanged:cb=>{boards.push(cb);return()=>{}}},{get:(t,k)=>k in t?t[k]:()=>()=>{}});
@@ -22,7 +22,7 @@ const result = await renderEventStream([], 'idle', 'task-focus-queue', {
   inspect: `(async()=>{
     const f=window.focusFixture,q=s=>f.host.querySelector(s),tick=()=>new Promise(r=>setTimeout(r,20)),wait=async(p,label)=>{for(let i=0;i<150;i++){if(p())return;await tick()}throw Error(label+': '+f.host.textContent)};
     const visible=()=>[...f.host.querySelectorAll('.task-focus-panel')].find(e=>!e.hidden),radio=()=>visible().querySelector('input[type=radio]'),submit=()=>visible().querySelector('.approval-actions .btn-send');
-    await wait(()=>radio()&&!radio().disabled,'first question loaded');const initial={loaded:[...f.loaded],description:visible().querySelector('.task-focus-context').textContent,columns:f.host.querySelectorAll('.task-board-column').length};
+    await wait(()=>radio()&&!radio().disabled,'first question loaded');const initial={loaded:[...f.loaded],description:visible().querySelector('.task-focus-context').textContent,recentInput:visible().querySelectorAll('.task-focus-context dd')[1]?.textContent,columns:f.host.querySelectorAll('.task-board-column').length};
     const link=label=>[...visible().querySelectorAll('.question-prompt a')].find(a=>a.textContent===label);
     const checkLinks=async id=>{
       await wait(()=>link('候选设计图')?.classList.contains('md-path')&&link('技术方案')?.classList.contains('md-path'),'local links verified');
@@ -45,7 +45,8 @@ const result = await renderEventStream([], 'idle', 'task-focus-queue', {
     return {links:[linksA,linksB],external:f.external,initial,preserved,folded,unfolded,retained,next,lastCollapses,ids:f.calls.map(c=>c.id),sameRetry:f.calls[0].input.actionId===f.calls[1].input.actionId,otherLoaded:f.loaded.includes('other'),cardActions:f.host.querySelectorAll('.task-board-card .question-form,.task-board-card .appr-accept').length,overflow:f.host.scrollWidth>f.host.clientWidth};
   })()`
 })
-assert.deepEqual(result.initial.loaded, ['a']); assert.match(result.initial.description, /描述与最近输入 a/); assert.equal(result.initial.columns, 4)
+assert.deepEqual(result.initial.loaded, ['a']); assert.match(result.initial.description, /描述与最近输入 a/); assert.equal(result.initial.columns, 5, 'four task columns plus the collapsed archive rail')
+assert.equal(result.initial.recentInput, '描述与最近输入 a', 'team internal wakeups never become the latest user input')
 assert.equal(result.preserved, true); assert.match(result.folded, /任务 a/); assert.equal(result.unfolded, true); assert.equal(result.retained, true)
 assert.equal(result.next.single, 1); assert.match(result.next.title, /任务 b/); assert.deepEqual(result.ids, ['a', 'a', 'b']); assert.equal(result.sameRetry, true)
 assert.equal(result.otherLoaded, false); assert.equal(result.cardActions, 0); assert.equal(result.overflow, false)
@@ -54,3 +55,55 @@ for (const link of result.links) assert.deepEqual(link, {id:link.id,relative:{id
 assert.deepEqual(result.external, ['https://example.com/design','https://example.com/design'])
 }
 console.log('PASS global/scoped request links, per-task relative/absolute previews and line focus, external URLs, missing/unsafe links, preserved drafts and response retry identity')
+
+const typing = await renderEventStream([], 'idle', 'task-focus-typing', {
+  setup: `
+    import {TaskFocusQueue} from './src/renderer/components/TaskFocusQueue';
+    import {projectTaskDecisions} from './src/shared/taskDecisions';
+    const session = { id: 'draft', status: 'completed' };
+    const event = { sessionId: session.id, seq: 1, ts: 1, type: 'approval_request', state: 'pending',
+      payload: { kind: 'question', requestId: 'draft-question', delivery: 'async', params: { questions: [{ id: 'answer', question: '请输入回答' }] } } };
+    window.uniagent = new Proxy({
+      getEvents: async () => [event], getTaskDecisions: async () => projectTaskDecisions(session, [event]),
+      resolveTaskDecision: () => new Promise(() => {})
+    }, { get: (target, key) => target[key] || (() => () => {}) });
+    const host = document.body.appendChild(document.createElement('div'));
+    host.style.cssText = 'position:fixed;inset:20px';
+    const animations = [];
+    const animate = Element.prototype.animate;
+    Element.prototype.animate = function (...args) {
+      if (this.classList.contains('interaction-dock')) animations.push(args[1].duration);
+      return animate.apply(this, args);
+    };
+    createRoot(host).render(React.createElement(TaskFocusQueue, {
+      entries: [{ id: session.id, title: '待回答任务', updatedAt: 1, readOnly: false }], onRefresh: () => {}, onOpenTask: () => {}
+    }));
+    window.fixture = { host, animations };
+  `,
+  inspect: `(async () => {
+    const {host, animations} = window.fixture, q = selector => host.querySelector(selector);
+    const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    for (let i = 0; !q('textarea') && i < 60; i++) await frame();
+    const input = q('textarea'), submit = q('.approval-actions .btn-send');
+    await frame();
+    input.focus();
+    animations.length = 0;
+    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+    const states = [];
+    for (const draft of ['链', '链接', '链接过期', '', '重填']) {
+      setValue.call(input, draft);
+      input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: draft ? 'insertText' : 'deleteContentBackward' }));
+      await frame();
+      states.push({ draft: input.value, disabled: submit.disabled, focused: document.activeElement === input && q('textarea') === input });
+    }
+    const draftAnimations = animations.splice(0);
+    submit.click();
+    await frame();
+    return { states, draftAnimations, submitting: submit.matches(':disabled'), submitAnimations: animations };
+  })()`
+})
+assert.deepEqual(typing.states, ['链', '链接', '链接过期', '', '重填'].map(draft => ({ draft, disabled: !draft, focused: true })))
+assert.deepEqual(typing.draftAnimations, [], 'editing a reply must not replay the dock animation')
+assert.equal(typing.submitting, true)
+assert.deepEqual(typing.submitAnimations, [180], 'a real submission still transitions')
+console.log('PASS reply draft edits stay steady and actual submission still animates')

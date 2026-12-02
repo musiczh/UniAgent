@@ -32,7 +32,7 @@ export async function runRequirementCuration(store: RequirementStore, id: string
   try {
     let output: string
     if (agent.adapter === 'codex') {
-      const config: SessionConfig = { ...choice, workdir: store.get(id)!.dir, permissionMode: 'read-only' }
+      const config: SessionConfig = { ...choice, workdir: store.get(id)!.dir, permissionMode: 'full-access' }
       output = await (deps.extract || extractRequirementText)(agent, deps.normalizeCodex?.(config) || config, prompt, signal, undefined, {
         label: '需求后台整理', maxOutputChars: 12000, effort: choice.effort, systemPrompt: CURATION_SYSTEM_PROMPT, images,
         session: { directory: join(store.get(id)!.dir, '.uniagent', 'curation-runtime'), threadId: state.nativeThreadId,

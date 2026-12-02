@@ -28,6 +28,21 @@ const result = await renderEventStream([], 'idle', 'workspace-app', {
   inspect: `(async()=>{
     const tick=()=>new Promise(r=>setTimeout(r,40)),q=s=>document.querySelector(s),wait=async(p,label)=>{for(let i=0;i<120;i++){if(p())return;await tick()}throw Error('App timeout '+label)},check=(v,label)=>{if(!v)throw Error(label)},clickText=(selector,text)=>{const el=[...document.querySelectorAll(selector)].find(e=>e.textContent.trim()===text);if(!el)throw Error('missing '+text);el.click()};
     await window.appReady;await wait(()=>q('[aria-label=展开空间B]')&&window.fixture.listeners.event,'boot');q('[aria-label=展开空间B]').click();await wait(()=>q('.scope-nav-row.requirement'),'requirement');
+    const sidebarView=async view=>{
+      q('[aria-label="切换侧栏视图"]').click();
+      await wait(()=>q('[data-sidebar-view='+view+']'),'sidebar view '+view);
+      q('[data-sidebar-view='+view+']').click();
+    };
+    await sidebarView('requirement');
+    const requirementPlus=()=>q('.scope-nav-row.requirement.flat .scope-quick-create');
+    const scopePicker=()=>q('.new-task .project-picker-trigger');
+    await wait(()=>requirementPlus()&&!requirementPlus().disabled&&scopePicker()?.checkVisibility(),'requirement quick create ready');
+    const rendererErrorCount=window.__fixtureErrors.length;
+    requirementPlus().click();
+    await wait(()=>!q('.app')||scopePicker()?.title==='跨空间需求','quick create selects requirement');
+    check(q('.app')&&scopePicker()?.checkVisibility(),'requirement quick create keeps App and form visible');
+    check(window.__fixtureErrors.length===rendererErrorCount,'requirement quick create has no renderer errors');
+    await sidebarView('space');
     const marker=()=>q('.scope-nav-row.requirement .scope-badge');window.fixture.listeners.event(window.fixture.question);await wait(()=>marker()?.classList.contains('waiting'),'pending aggregate');
     clickText('.scope-nav-name','跨空间需求');await wait(()=>q('.task-board-card[data-task-id=q]'),'requirement task');check(marker()?.classList.contains('waiting'),'browsing parent does not read question');check(!q('.scope-navigation [data-session-id]'),'no session descendants');
     const returnFromTask=async label=>{const destination=q('.session-header [aria-label="'+label+'"]');check(destination,'task header exposes the original return destination');if(label==='返回工作详情')check(!q('[aria-label=返回任务看板]'),'current scope return excludes stale board destination');destination.click()};
@@ -41,7 +56,7 @@ const result = await renderEventStream([], 'idle', 'workspace-app', {
     await wait(()=>q('.task-board-group-head.requirement'),'board requirement label');const boardLabel=q('.task-board-group-head.requirement');check(boardLabel&&boardLabel.tagName==='BUTTON','board requirement label is clickable');check(boardLabel.getAttribute('aria-label')==='打开需求 跨空间需求','label names its requirement');boardLabel.click();await wait(()=>q('.workspace-detail.requirement-detail h1')?.textContent==='跨空间需求','board label opens the requirement detail');check(!q('.session-task-content'),'label click never opens a task');check([...document.querySelectorAll('.workspace-detail [role=tab]')].map(t=>t.textContent).join(',')==='任务,概览,变更与决策,资料','requirement detail exposes its tabs');clickText('.sidebar-nav-item','任务看板');await wait(()=>q('.task-board'),'back to board after label navigation');
     clickText('.scope-nav-name','跨空间需求');await wait(()=>q('.workspace-detail'),'reference navigation');clickText('[role=tab]','资料');await wait(()=>q('.rr-document'),'reference catalog');clickText('.rr-document .scope-document','外部技术方案');await wait(()=>q('.fb-preview-body')?.textContent.includes('外部方案正文'),'material opens its actual file directly');check(window.fileReads.at(-1).root==='/references'&&window.fileReads.at(-1).sessionId==='','explicit reference uses its own directory without active task context');clickText('.scene-back-btn','返回需求');await wait(()=>!q('.filebrowser-overlay')&&q('.rr-material-open'),'reference return');
     window.fixture.dropRequirement();await wait(()=>q('.workspace-detail h1')?.textContent==='空间B','deleted requirement fallback');check(q('.scope-notice')&&!q('.scope-nav-row.requirement'),'removed requirement keeps a safe parent and notice');
-    q('[aria-label="切换侧栏视图"]').click();await wait(()=>q('[data-sidebar-view=task]'),'sidebar task menu');q('[data-sidebar-view=task]').click();await wait(()=>q('.scope-task-list [data-task-id=done]'),'grouped task rows');
+    await sidebarView('task');await wait(()=>q('.scope-task-list [data-task-id=done]'),'grouped task rows');
     check(q('.scope-task-list > [data-task-group="active:requirement:"]')&&!q('[data-task-group] [data-task-group]'),'deleted requirement tasks remain in a peer fallback group');q('.scope-task-list [data-task-id=done] .scope-nav-name').click();await wait(()=>q('.session-task-content[data-task-id=done]'),'sidebar opens original task detail');
     check(q('.scope-task-list [data-task-id=done]').classList.contains('selected'),'sidebar highlights the opened task');await returnFromTask('返回工作详情');await wait(()=>q('.workspace-detail h1')?.textContent==='空间B','sidebar task returns to the source space even when its owner differs');
     clickText('.sidebar-nav-item','任务看板');await wait(()=>q('.task-board'),'sidebar task source board');q('.scope-task-list [data-task-id=done] .scope-nav-name').click();await wait(()=>q('.session-task-content[data-task-id=done]'),'sidebar task from board');await returnFromTask('返回任务看板');await wait(()=>q('.task-board'),'sidebar returns to source board');
@@ -52,4 +67,4 @@ const result = await renderEventStream([], 'idle', 'workspace-app', {
 })
 assert.equal(result.ok,true)
 assert.deepEqual({ created: result.retainedNew, state: result.retainedState }, { created: true, state: true }, 'stale sidebar reads retain new tasks and newer lifecycle state')
-console.log('PASS Full App new sidebar: cross-space pending aggregation, parent browsing, task return, persisted reminders and completion attention')
+console.log('PASS Full App new sidebar: requirement quick create, cross-space pending aggregation, parent browsing, task return, persisted reminders and completion attention')

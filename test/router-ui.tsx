@@ -97,7 +97,7 @@ const result = await renderEventStream([], 'idle', 'router-ui', {
     f.mountDisabled();await wait(()=>f.disabledHost.querySelector('.router-disabled button'));await tick();
     const configButton=f.disabledHost.querySelector('.router-disabled button'),style=getComputedStyle(configButton),configButtonStyle={height:configButton.getBoundingClientRect().height,color:style.color,borderRadius:style.borderRadius,background:style.backgroundColor,icon:!!configButton.querySelector('.ui-icon-settings')};
     configButton.focus();const configButtonFocusable=document.activeElement===configButton;configButton.click();
-    return {unavailableQueue:f.disabledHost.querySelectorAll('.queue-card').length,unavailableCards:f.disabledHost.querySelectorAll('.router-assignment').length,configButtonStyle,configButtonFocusable,settingsOpened:f.settingsOpened,taskInput:!!f.panelHost.querySelector('.new-task-send-btn')&&!!f.panelHost.querySelector('.project-picker-trigger'),geometry,originalBubble:f.panelHost.textContent.includes("原始任务输入")&&!f.panelHost.textContent.includes("wire request instruction"),availabilityRefreshed:true,completedVisible,runningVisible,text,decisionActions,resolutions:f.resolutions,opened:f.opened,defaultOff,savingDisabled,saved:f.saves[0],orphanVisible:f.panelHost.querySelector('.router-assignment')?.textContent.includes('图片漏显'),errors:f.errors};
+    return {unavailableQueue:f.disabledHost.querySelectorAll('.queue-card').length,unavailableCards:f.disabledHost.querySelectorAll('.router-assignment').length,configButtonStyle,configButtonFocusable,settingsOpened:f.settingsOpened,taskInput:!!f.panelHost.querySelector('.new-task-send-btn')&&!f.panelHost.querySelector('.project-picker-trigger'),geometry,originalBubble:f.panelHost.textContent.includes("原始任务输入")&&!f.panelHost.textContent.includes("wire request instruction"),availabilityRefreshed:true,completedVisible,runningVisible,text,decisionActions,resolutions:f.resolutions,opened:f.opened,defaultOff,savingDisabled,saved:f.saves[0],orphanVisible:f.panelHost.querySelector('.router-assignment')?.textContent.includes('图片漏显'),errors:f.errors};
   })()`
 })
 assert.equal(result.completedVisible, true, 'completed assignment is visible outside processed history')
@@ -115,7 +115,7 @@ assert.equal(result.saved.version, 1)
 assert.equal(result.saved.draft.enabled, true)
 assert.equal(result.savingDisabled, true)
 assert.equal(result.orphanVisible, true, 'receipts remain visible when native tool history is absent')
-assert.equal(result.taskInput, true, 'Router uses the initial new-task controls');
+assert.equal(result.taskInput, true, 'Router uses the initial new-task controls without a project/requirement picker');
 assert.equal(result.originalBubble, true, 'Router bubbles show the submitted business input');
 for(const row of result.geometry){
   assert.deepEqual(row.routerInput,row.normalInput,`Router input shares the ordinary conversation width/gutters at ${row.width}px`)

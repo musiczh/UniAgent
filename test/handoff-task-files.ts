@@ -30,11 +30,11 @@ try {
   emit('first', '开始分析，找到问题')
   emit('first', '修正结论')
   emit('first', '修正结论', 'success')
-  emit('first', '最终回复', 'success', 'final')
   store.recordEvent('first', {
     sessionId: 'session', seq: seq++, ts: Date.now(), type: 'command_exec', state: 'success',
     payload: { id: 'command', command: 'pwd', output: '/workspace\n', exitCode: 0 }
   })
+  emit('first', '最终回复', 'success', 'final')
   store.writeResult('first', { status: 'idle', sessionId: 'session', text: store.latestReply('first')! })
   const first = snapshot('first')
   assert.equal(new HandoffTaskStore(root).begin('first'), false, 'disk reservation also rejects another writer or replay')
@@ -59,6 +59,49 @@ try {
   assert.equal(snapshot('first').status, 'idle')
   assert.equal(snapshot('first').text, '最终回复')
 
+  // A late terminal snapshot of the same background tool must not split the
+  // trailing final answer group (P1-3).
+  let mergedSeq = 0
+  const mergedEvent = (type: UAEvent['type'], payload: Record<string, any>, state?: UAEvent['state']): void => {
+    store.recordEvent('merged', { sessionId: 'merged-session', seq: mergedSeq++, ts: Date.now(), type, ...(state ? { state } : {}), payload })
+  }
+  store.begin('merged', undefined, 'merged-session')
+  mergedEvent('tool_call', { id: 'bg', name: 'background_scan' }, 'running')
+  mergedEvent('agent_message', { id: 'm-main', text: '主报告：后台扫描仍在进行，先给出当前结论。' }, 'success')
+  mergedEvent('tool_call', { id: 'bg', name: 'background_scan' }, 'success')
+  mergedEvent('agent_message', { id: 'm-supplement', text: '\n\n补充确认：扫描已完成，结论与主报告一致。' }, 'success')
+  const mergedExpected = '主报告：后台扫描仍在进行，先给出当前结论。\n\n补充确认：扫描已完成，结论与主报告一致。'
+  assert.equal(store.latestReply('merged'), mergedExpected, 'in-memory latest reply merges the trailing group')
+  store.writeResult('merged', { status: 'idle', sessionId: 'merged-session', text: store.latestReply('merged')! })
+  const merged = snapshot('merged')
+  assert.equal(merged.text, mergedExpected, 'status file text contains the complete merged reply')
+  assert.equal(merged.latestReply, mergedExpected, 'status file latestReply contains the complete merged reply')
+  assert.equal(merged.done, true)
+
+  // A genuinely new execution id still separates narration from the later conclusion.
+  let gapSeq = 0
+  const gapEvent = (type: UAEvent['type'], payload: Record<string, any>, state?: UAEvent['state']): void => {
+    store.recordEvent('tool-gap', { sessionId: 'gap-session', seq: gapSeq++, ts: Date.now(), type, ...(state ? { state } : {}), payload })
+  }
+  store.begin('tool-gap', undefined, 'gap-session')
+  gapEvent('agent_message', { id: 'g-narration', text: '过程播报：先检查构建。' }, 'success')
+  gapEvent('command_exec', { id: 'cmd-new', command: 'pnpm run build', output: 'ok\n', exitCode: 0 }, 'success')
+  gapEvent('agent_message', { id: 'g-final', text: '构建通过，最终结论如下。' }, 'success')
+  store.writeResult('tool-gap', { status: 'idle', sessionId: 'gap-session', text: store.latestReply('tool-gap')! })
+  assert.equal(snapshot('tool-gap').latestReply, '构建通过，最终结论如下。', 'a new command execution still separates the earlier narration')
+  assert.ok(!snapshot('tool-gap').latestReply.includes('过程播报'), 'the pre-tool narration never leaks into the final result')
+
+  // Explicit final_answer stays authoritative over later unphased replies.
+  let explicitSeq = 0
+  const explicitEvent = (type: UAEvent['type'], payload: Record<string, any>, state?: UAEvent['state']): void => {
+    store.recordEvent('explicit', { sessionId: 'explicit-session', seq: explicitSeq++, ts: Date.now(), type, ...(state ? { state } : {}), payload })
+  }
+  store.begin('explicit', undefined, 'explicit-session')
+  explicitEvent('agent_message', { id: 'e-final', phase: 'final_answer', text: '明确最终答复' }, 'success')
+  explicitEvent('agent_message', { id: 'e-later', text: '后续补述' }, 'success')
+  store.writeResult('explicit', { status: 'idle', sessionId: 'explicit-session', text: store.latestReply('explicit')! })
+  assert.equal(snapshot('explicit').latestReply, '明确最终答复', 'an explicit final_answer keeps priority over later replies')
+
   store.begin('followup', 'first', 'session')
   assert.equal(snapshot('followup').latestReply, '')
   assert.equal(snapshot('followup').followupTaskId, 'first')
@@ -76,12 +119,29 @@ try {
   ] as const) {
     const restored = await store.loadCallerEvents('caller', [{
       sessionId: 'caller', seq: 0, ts: 1, type: 'tool_call',
-      payload: { name, input, result: 'taskId=' + restoredId }
+      payload: { provider: 'mcp', server: 'uniagent', name, input, result: 'taskId=' + restoredId }
     }])
     assert.equal(restored.length, 1, 'both current actions and historical tool names must restore terminal facts')
     assert.equal(restored[0].payload.reply, '恢复的最终结果')
     assert.equal(restored[0].payload.targetSessionId, 'restored-session')
   }
+
+  // ACP callers never echo the task id (Antigravity completes with content:null),
+  // so their cards are restored from the status file rather than a tool result.
+  store.begin('acp-restored', undefined, 'acp-session', 'caller')
+  store.writeResult('acp-restored', {
+    status: 'idle', sessionId: 'acp-session', text: 'ACP 恢复结果', label: 'ACP 派发的任务'
+  })
+  const acpRestored = await store.loadCallerEvents('caller', [{
+    sessionId: 'caller', seq: 0, ts: 1, type: 'tool_call',
+    payload: { name: 'Run mcp_uniagent_uniagent_task', rawName: 'mcp_uniagent_uniagent_task', input: { action: 'create' }, output: '' }
+  }])
+  const acpStart = acpRestored.find(event => event.payload.kind === 'handoff_start' && event.payload.taskId === 'acp-restored')
+  const acpEnd = acpRestored.find(event => event.payload.kind === 'handoff_end' && event.payload.taskId === 'acp-restored')
+  assert.ok(acpStart, 'ACP 调用必须从状态文件恢复派发卡片')
+  assert.equal(acpStart.payload.prompt, 'ACP 派发的任务')
+  assert.equal(acpStart.payload.targetSessionId, 'acp-session')
+  assert.ok(acpEnd, 'ACP 调用同样恢复终态卡片')
 
   store.begin('failed', undefined, 'failed-session')
   const circular: any = {}; circular.self = circular

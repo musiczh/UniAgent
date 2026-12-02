@@ -28,18 +28,31 @@ import { relaunchApp } from './appRelaunch'
 import { MANAGE_CONFIRMATION_PREFIX } from '../shared/uniagentManage'
 import { ManagementDocuments } from './assistant/manageDocuments'
 import { agentInitializationPrompt } from '../shared/agentInitialization'
-import { withAgentDefaults } from '../shared/agentChoices'
-import { parseAssistantConversationSelection, resolveAssistantConversationConfig, type AssistantConversationSelection } from '../shared/assistantConversation'
+import { resolveAgentPermission, withAgentDefaults } from '../shared/agentChoices'
+import {
+  applyAssistantAppStartRuntimeConfig,
+  parseAssistantConversationSelection,
+  resolveAssistantAppStartConfig,
+  resolveAssistantConversationConfig,
+  type AssistantAppStartInput,
+  type AssistantAppStartSelection,
+  type AssistantConversationSelection
+} from '../shared/assistantConversation'
 import { ASSISTANT_IPC, type AssistantInput, type DocumentEdit, type AssistantDocumentType } from '../shared/assistant'
 import { teamInteractionForUser } from '../shared/teamQuestions'
-import { RequirementStore } from './requirementStore'
+import { RequirementStore, shouldRecoverRequirementSession } from './requirementStore'
 import { resolveAutomationTaskConfig, resolveTaskCreationScope } from './taskScope'
-import { mergeAutomationPatch } from '../shared/automationOwnership'
+import { KeyedSerialQueue } from './serialQueue'
+import { setProjectArchivedWithCascade } from './projectArchiveTransaction'
+import { requirementProjectRejection } from './requirementProjectGuard'
+import { assertHandoffTargetAvailable } from './handoffTarget'
+import { mergeAutomationPatch, prepareAutomationMcpPatch } from '../shared/automationOwnership'
 import { TaskCreation, taskRegistration, validateTaskAttachments, type TaskCreationRecord, type TaskCreationContext } from './taskCreation'
 import { TASK_IPC, type TaskDecisionAnswer } from '../shared/taskDecisions'
 import { TaskDecisionResolver } from './requestResponseGate'
 import { TaskLifecycleStore } from './taskLifecycleStore'
 import { TaskLifecycleService } from './taskLifecycleService'
+import { awaitWithAbort, TaskActionCancellationTracker, throwIfArchiveAborted } from './taskActionCancellation'
 import { registerWorktreeArchiveIpc, WorktreeArchiveRuntime } from './worktreeArchive'
 import { registerSessionWorktreeStatusIpc } from './sessionWorktreeStatus'
 import { WORKTREE_ARCHIVE_IPC } from '../shared/worktreeArchive'
@@ -55,9 +68,11 @@ import { configureProjectMemoryRuntime } from './projectMemoryRuntime'
 import { configureRequirementNavigation } from './requirementNavigation'
 import { PROJECT_MEMORY_IPC, PROJECT_MEMORY_CHANGED, type ProjectMemoryRequest } from '../shared/projectMemory'
 import { routerTargetVersion } from './router/target'
-import { ROUTER_IPC, routerConfig, resolveRouterConfig, type RouterConfig, type RouterInput, type RouterResolution } from '../shared/router'
+import { ROUTER_IPC, routerConfig, resolveRouterConfig, type RouterConfig, type RouterDecision, type RouterInput, type RouterRequest, type RouterResolution } from '../shared/router'
 import { ROUTER_REVIEW_IPC, type RouterFeedbackInput, type RouterReviewQuery, type RouterReviewDeletionItem } from '../shared/routerReview'
-import { isSessionBusy } from '../shared/sessionStatus'
+import { isSessionBusy, sessionActivityStatus } from '../shared/sessionStatus'
+import { isMcpToolApproval } from '../shared/questions'
+import { asInteractionRequest } from '../shared/interactionRequests'
 import { bindTaskTitleLocalSourceChanges, bindTaskTitleSourceChanges, taskTitleGeneratorSignature, taskTitleSelectionMatches, taskTitleSessionPolicy, TaskTitleIntegration, TaskTitleTrials, type TaskTitleSelectionChange, type TaskTitleTrialInput } from './taskTitleIntegration'
 import { TaskTitleRuntimePool, type TaskTitleUsage } from './taskTitleRuntime'
 import { generateRouterContext } from './router/summary'
@@ -69,6 +84,7 @@ import { isTaskTitleEligible } from '../shared/taskTitle'
 import type { TaskTitleGenerationConfig, TaskTitleGeneratorRef } from '../shared/types'
 import { taskTurnRevision, type TaskDecisionInput } from '../shared/taskLifecycle'
 import { projectTaskBoard, type TaskBoardQuery } from '../shared/taskBoard'
+import { TaskBoardQuestionService } from './taskBoardQuestion'
 import { RequirementDistiller } from './requirementDistiller'
 import { resolveTaskTitleConfig } from '../shared/taskTitle'
 import { runRequirementCuration } from './requirementCurationRuntime'
@@ -107,6 +123,8 @@ import { DEEPSEEK_IPC, type DeepSeekConnectionInput } from '../shared/deepseek'
 import { cancelMCodeOperation, checkMCodeConnection, installMCode, mcodeSnapshot, reopenMCodeSignIn, signInMCode } from './mcodeService'
 
 import { MCODE_IPC, type MCodeConnectionInput } from '../shared/mcode'
+import { cancelStepCodeOperation, checkStepCodeConnection, installStepCode, reopenStepCodeSignIn, signInStepCode, stepCodeSnapshot } from './stepcode/service'
+import { STEPCODE_IPC, type StepCodeConnectionInput } from '../shared/stepcode'
 import { CliAgentSetup } from './cliAgentSetup'
 import { isCliSetupId, type CliSetupId, type CliSetupInput } from '../shared/agentSetup'
 import { CodexModelSources } from './codexModelSources'
@@ -124,9 +142,10 @@ import { setFrameHealthReporter } from './windowFrameHealth'
 import { AgentLifecycleService } from './agentLifecycleService'
 import { IdleAgentUpdater } from './idleAgentUpdater'
 import { PresetStore } from './presetStore'
-import { RoleStore, prepareAgentRoleInput } from './roleStore'
+import { RoleStore, prepareAgentRoleInput, teamMemberRole } from './roleStore'
 import { TeamService, type TeamInitialTurn } from './teamService'
 import { TEAM_IPC, type TeamCreateProjectInput, type TeamDefinitionInput, type TeamProject } from '../shared/teamTypes'
+import type { TeamMetricsOverviewRange } from '../shared/teamMetrics'
 import { teamRowSessionIds } from '../shared/teamAttention'
 import { FeishuThreadStore } from './feishuThreadStore'
 import { FeishuBridge, FeishuSendValidationError, fetchFeishuBotName } from './feishuBridge'
@@ -145,8 +164,11 @@ import {
   handoffTaskStore,
   writeFeishuSendResult,
   validateHandoffTaskRequest,
+  type AutomationMcpDeleteInput,
+  type AutomationMcpUpdateInput,
   type FeishuSendReq,
   type HandoffInboxReq,
+  type HandoffObserveReq,
   type HandoffStopReq
 } from './handoff'
 import { buildAgentRoleCatalog, resolveAgentRoleInvocation } from './agentRoles'
@@ -160,6 +182,7 @@ import { listAgentToolInventories, getAgentToolDetail, removeAgentToolSkill, man
 
 import { executePluginAction } from './capability-sync/plugins'
 import { listDeepSeekSessions } from './grokACPRunner.ts'
+import { closeAntigravityHistoryWorker } from './antigravityHistory.ts'
 import { deepseekRuntimeEnv } from './deepseekService.ts'
 import { NativeCapabilityService, resolveNativeCapabilityAgent } from './nativeCapabilityService'
 import {
@@ -192,6 +215,8 @@ import { getClaudeRateLimits, rememberClaudeRateLimits } from './claudeRateLimit
 import { GrokQuotaService } from './grokQuota'
 import { prepareGrokAttachments } from './grokImages'
 import { AgentQuotaService } from './agentQuotaService'
+import { PlanQuotaService } from './planQuotaService'
+import { DEFAULT_PLAN_QUOTA_CONFIG, PLAN_QUOTA_IPC } from '../shared/planQuotaTypes'
 import { ZCodeQuotaService } from './zcode/quota'
 import { ZCodeConfigurationService } from './zcode/configuration'
 import { ZCodeInstallationService } from './zcode/installation'
@@ -314,6 +339,13 @@ async function sessionImport<T>(
   }
 }
 const projects = new ProjectStore()
+/** Archived projects stay readable, but new tasks/requirements must pick another one. */
+const projectArchived = (id: string): boolean => projects.get(id)?.archived === true
+/** Serializes archive/restore (with its requirement cascade) per project. */
+const projectArchiveQueue = new KeyedSerialQueue()
+function archivedProjectIds(): Set<string> {
+  return new Set(projects.list().filter((project) => project.archived).map((project) => project.id))
+}
 const worktrees = new WorktreeService()
 const pendingWorktreeCreations = new Map<string, { scope: string; promise: Promise<Session> }>()
 const worktreeTasks = new Map<string, Promise<void>>()
@@ -328,10 +360,17 @@ const projectSourceModels = (agent: AgentDef): AgentDef => {
   return { ...agent, models, ...(models.some(model => model.modelSource?.kind === 'third-party') ? { authenticationRequired: false } : {}), capabilities: { ...agent.capabilities, reasoningEffort: models.some(model => model.efforts.length > 0) } }
 }
 configureAgentModelsProjection(projectSourceModels)
-for (const agentId of ['codex', 'claude', 'qoder', 'deepseek', 'kimi', 'mcode', 'zcode']) bindTaskTitleSourceChanges(modelSources, agentId, invalidateTaskTitleSelection)
+for (const agentId of ['codex', 'claude', 'qoder', 'deepseek', 'kimi', 'mcode', 'stepcode', 'zcode']) bindTaskTitleSourceChanges(modelSources, agentId, invalidateTaskTitleSelection)
 modelSources.on('changed', snapshot => {
   mainWindow?.webContents.send(MODEL_SOURCE_IPC.changed, snapshot)
+  const previousAgents = agents
   agents = agentLifecycle.projectModels(projectSourceModels)
+  const hasAvailable = (list: readonly AgentDef[]) => list.some(agent =>
+    agent.installed !== false && !agent.incompatible && (!agent.lifecycle || agent.lifecycle.availability === 'available')
+  )
+  if ((hasAvailable(previousAgents) || hasAvailable(agents)) && JSON.stringify(previousAgents) !== JSON.stringify(agents)) {
+    try { publishHandoffCatalog() } catch (error) { recordRuntime('model-sources', 'handoff_catalog_failed', error, 'warn') }
+  }
   mainWindow?.webContents.send(IPC.lifecycleProgress, { agentId: '*', phase: 'completed', message: '模型数据源状态已更新' })
 })
 modelSources.on('quotaChanged', snapshot => { mainWindow?.webContents.send(MODEL_SOURCE_IPC.changed, snapshot) })
@@ -353,7 +392,25 @@ configureDeepSeekOnboarding({
 })
 const grokQuota = new GrokQuotaService()
 const zcodeQuota = new ZCodeQuotaService()
-const agentQuota = new AgentQuotaService(grokQuota, zcodeQuota)
+const planQuota = new PlanQuotaService(resolveUserDataHome(), {
+  getConfig: () => appSettings.get().planQuota ?? DEFAULT_PLAN_QUOTA_CONFIG
+})
+const agentQuota = new AgentQuotaService(grokQuota, zcodeQuota, { observations: planQuota })
+let quotaWarmUpTimer: ReturnType<typeof setTimeout> | undefined
+const quotaEligibleAgents = (): AgentDef[] => {
+  const enabled: readonly string[] = appSettings.get().enabledAgentIds ?? DEFAULT_ENABLED_AGENT_IDS
+  return agents.filter(agent => agent.installed !== false && agent.lifecycle?.availability === 'available' && enabled.includes(agent.id))
+}
+agentQuota.on('changed', (update) => {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send(IPC.agentQuotaChanged, update)
+  }
+})
+planQuota.on('updated', (result) => {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send(PLAN_QUOTA_IPC.updated, result)
+  }
+})
 const reportZCodeSetup: ZCodeSetupReporter = entry => {
   diagnostics.record({ ...entry, sample: { ...(entry.sample as object), appVersion: app.getVersion() } })
 }
@@ -366,7 +423,13 @@ bindTaskTitleSourceChanges(codexSources, 'codex', invalidateTaskTitleSelection)
 codexSources.on('changed', snapshot => { mainWindow?.webContents.send(CODEX_SOURCE_IPC.changed, snapshot) })
 
 let notifyRouterRequirementChanges: (() => void) | undefined
-const requirements = new RequirementStore(undefined, () => { mainWindow?.webContents.send(REQUIREMENT_IPC.changed); publishHandoffCatalog(); notifyRouterRequirementChanges?.() })
+const requirements = new RequirementStore(undefined, () => {
+  // A requirement index write is already durable at this point; failures while
+  // publishing the change must never surface as (or roll back) a write error.
+  try { mainWindow?.webContents.send(REQUIREMENT_IPC.changed) } catch { /* renderer window is gone */ }
+  try { publishHandoffCatalog() } catch (error) { recordRuntime('requirements', 'handoff_catalog_failed', error, 'warn') }
+  try { notifyRouterRequirementChanges?.() } catch (error) { recordRuntime('router', 'requirement_change_sync_failed', error, 'warn') }
+})
 const prefs = new PrefsStore(undefined, (id) => agents.find((agent) => agent.id === id))
 let agentPrefs: PrefsData | undefined
 const getAgentPref = (agentId: string): AgentPref | undefined => (agentPrefs ||= prefs.get()).lastByAgent[agentId]
@@ -387,7 +450,9 @@ const resolveSessionConfig = (config: SessionConfig, validate = false): SessionC
 function normalizeModelSourceConfig(config: SessionConfig): SessionConfig { return modelSources.owns(config) ? modelSources.normalize(config) : claudeSources.normalize(codexModelSources.normalize(config)) }
 function assertModelSourceReady(config: SessionConfig): void { if (modelSources.owns(config)) modelSources.assertReady(config); else { codexModelSources.assertReady(config); claudeSources.assertReady(config) } }
 let stopRequirementInbox: (() => void) | undefined
-const sessionStore = new SessionStore(undefined, (config) => resolveSessionConfig(config))
+// Coalesce best-effort metadata writes: a parallel run used to rewrite the whole
+// 4MB session list synchronously on every status/title change.
+const sessionStore = new SessionStore(undefined, (config) => resolveSessionConfig(config), { saveDebounceMs: 250 })
 const taskCreations = new TaskCreation(join(sessionStore.directory(), 'task-inputs'))
 const assertAgentRunReady = (agentId: string): void => {
   if (cliAgentSetup.busy(agentId)) throw new Error('该 Agent 正在安装、登录或检测，请完成后再启动任务')
@@ -405,16 +470,55 @@ const orchestrator: Orchestrator = new Orchestrator(
   getAgentPref,
   (agentId, models) => modelSources.projectNativeModels(agentId, models)
 )
+orchestrator.registerAssistantContextRuntime()
+function teamLeaderBinding(id: string) {
+  const session = orchestrator.getSessionById(id)
+  if (!session?.teamBinding) return undefined
+  try {
+    const binding = teams.binding(id)
+    return binding.leader ? binding : undefined
+  } catch { return undefined }
+}
+function isTeamLeaderId(id: string): boolean { return !!teamLeaderBinding(id) }
+function isTeamLeaderTask(session: Session): boolean {
+  return !!session.teamBinding && !session.config.managedPurpose && !session.config.assistantSnapshot &&
+    !session.config.initializationTargetAgentId && !isToolSession(session) && isTeamLeaderId(session.id)
+}
+function isTaskBusy(id: string): boolean {
+  const binding = teamLeaderBinding(id)
+  return orchestrator.hasActiveSessionWork(id) || (!!binding && teams.isProjectBusy(binding.p.id))
+}
+function taskPendingCount(id: string): number {
+  const native = orchestrator.taskDecisions(id).filter(decision => ['question','approval','plan'].includes(decision.type)).length
+  const binding = teamLeaderBinding(id)
+  return binding ? Math.max(native, teams.pendingInteractionCount(binding.p.id)) : native
+}
+function taskTurnRevisionFor(id: string): string {
+  const base = taskTurnRevision(orchestrator.getSessionById(id)!, orchestrator.loadedSessionEvents(id))
+  const binding = teamLeaderBinding(id)
+  return binding ? JSON.stringify([base, binding.p.status, binding.p.runId, binding.p.inboxSeq, !!binding.p.archivedAt]) : base
+}
+function isQuickReplyReady(session: Session): boolean {
+  if (!session.teamBinding) return true
+  const binding = teamLeaderBinding(session.id)
+  return !!binding && !binding.p.archivedAt && ['waiting_user', 'completed'].includes(binding.p.status) &&
+    !orchestrator.hasActiveSessionWork(session.id) && !teams.isProjectBusy(binding.p.id) && teams.pendingInteractionCount(binding.p.id) === 0
+}
 const taskLifecycle = new TaskLifecycleService(new TaskLifecycleStore(join(sessionStore.directory(), 'task-lifecycle')), {
-  session: id => orchestrator.getSessionById(id), busy: id => orchestrator.hasActiveSessionWork(id),
-  pending: id => orchestrator.taskDecisions(id).filter(decision => ['question','approval','plan'].includes(decision.type)).length, reserve: id => orchestrator.reserveTaskMutation(id),
-  turnRevision: id => taskTurnRevision(orchestrator.getSessionById(id)!, orchestrator.loadedSessionEvents(id)),
-  mirrorArchive: (id, archived) => orchestrator.applyTaskArchive(id, archived), publish: session => orchestrator.publishTaskState(session),
-  beforeArchive: session => worktreeArchive.prepare(session)
+  session: id => orchestrator.getSessionById(id), isTeamLeader: isTeamLeaderId, busy: isTaskBusy,
+  pending: taskPendingCount, reserve: id => orchestrator.reserveTaskMutation(id),
+  turnRevision: taskTurnRevisionFor,
+  mirrorArchive: (id, archived) => {
+    const binding = teamLeaderBinding(id)
+    return binding ? teams.applyTaskArchive(binding.p.id, archived) : orchestrator.applyTaskArchive(id, archived)
+  },
+  publish: session => orchestrator.publishTaskState(session),
+  beforeArchive: (session, signal) => worktreeArchive.prepare(session, signal)
 })
+const taskActionCancellations = new TaskActionCancellationTracker()
 const worktreeArchive = new WorktreeArchiveRuntime({
-  session: id => orchestrator.getSessionById(id), busy: id => orchestrator.hasActiveSessionWork(id),
-  turnRevision: id => taskTurnRevision(orchestrator.getSessionById(id)!, orchestrator.loadedSessionEvents(id)),
+  session: id => orchestrator.getSessionById(id), busy: isTaskBusy,
+  turnRevision: taskTurnRevisionFor,
   related: session => session.teamBinding ? Object.values(teams.store.project(session.teamBinding.teamProjectId).memberSessions).map(id => orchestrator.getSessionById(id)).filter((s): s is Session => !!s) : [session],
   send: (session, prompt, inputId) => session.teamBinding ? teams.send(session.teamBinding.teamProjectId, prompt, undefined, inputId) : orchestrator.sendMessage(session.id, prompt, undefined, undefined, false, { routedInputId: inputId }),
   publish: reviews => mainWindow?.webContents.send(WORKTREE_ARCHIVE_IPC.changed, reviews)
@@ -432,13 +536,22 @@ const taskTitles = new TaskTitleService(new TaskMetadataStore(join(sessionStore.
   session: id => orchestrator.getSessionById(id), agents: () => agents, config: () => taskTitleConfiguration,
   history: id => orchestrator.getEvents(id),
   release: id => taskTitleRuntime.close('task-summary:' + id),
-  generate: runTaskTitleGeneration, publish: session => orchestrator.publishTaskState(session)
+  generate: runTaskTitleGeneration,
+  publish: session => {
+    orchestrator.publishTaskState(session)
+    if (session.teamBinding?.isLeader && session.taskMetadata?.title) {
+      try { teams.syncTaskTitle(session.teamBinding.teamProjectId, session.taskMetadata.title) } catch {}
+    }
+  }
 })
 const taskTitleEvents = new TaskTitleIntegration(taskTitles, id => orchestrator.getSessionById(id), id => orchestrator.loadedSessionEvents(id))
 orchestrator.configureSessionTitleGenerationPolicy(taskTitleSessionPolicy)
 const taskTitleTrials = new TaskTitleTrials(() => agents, runTaskTitleGeneration)
 const quickReplies = new QuickReplyService({
-  session: id => orchestrator.getSessionById(id), agents: () => agents,
+  session: id => orchestrator.getSessionById(id),
+  eligible: session => isTaskTitleEligible(session) || isTeamLeaderTask(session),
+  ready: isQuickReplyReady,
+  agents: () => agents,
   config: () => ({ enabled: quickRepliesEnabled, model: taskTitleConfiguration }), publish: session => orchestrator.publishTaskState(session),
   generate: (agent, config, prompt, signal, id) => runTaskTitleGeneration(agent, config, prompt, signal, undefined, id, true)
 })
@@ -475,7 +588,7 @@ orchestrator.on('sessionDeleted', (id: string) => { quickReplies.remove(id); voi
 orchestrator.on('sessionArchived', (id: string) => taskTitleEvents.remove(id))
 orchestrator.on('sessionDeleted', (id: string) => { taskTitleEvents.remove(id); void taskTitles.store.remove(id).catch(error => recordRuntime('task-title', 'metadata_remove_failed', error, 'warn', id)) })
 orchestrator.on('sessionDeleted', (id: string) => { void taskGenerationConversations.remove(id).catch(error => recordRuntime('task-generation', 'history_remove_failed', error, 'warn', id)) })
-orchestrator.configureTaskArchive((id, archived) => taskLifecycle.archive(id, archived))
+orchestrator.configureTaskArchive((id, archived, signal) => taskLifecycle.archive(id, archived, signal))
 orchestrator.on('taskInputAccepted', (id: string) => {
   void taskLifecycle.inputAccepted(id).catch(error => {
     const session = orchestrator.getSessionById(id)
@@ -535,7 +648,8 @@ const detailWindow = new DetailWindow({ owner: orchestrator, main: () => mainWin
 
 const personalAssistant = new PersonalAssistantService(orchestrator, id => agents.find(a => a.id === id),
   () => mainWindow?.webContents.send(ASSISTANT_IPC.changed), error => recordRuntime('personal-assistant', 'assistant_service_error', error),
-  workdir => projects.ensureProjectForDirectory(workdir), selection => personalAssistantDefaultConfig(selection))
+  workdir => projects.ensureProjectForDirectory(workdir), selection => personalAssistantDefaultConfig(selection),
+  selection => personalAssistantAppStartConfig(selection), (config, input) => createPersonalAssistantAppSession(config, input))
 requirements.configureContext({
   events: id => orchestrator.getEvents(id),
   requirementId: id => orchestrator.getSessionById(id)?.config.requirementId,
@@ -582,7 +696,7 @@ const requirementDistiller = new RequirementDistiller(requirements, {
 })
 
 function validateNativeAutomation(input: NativeAutomationInput): NativeAutomationInput {
-  if (!input || !['name', 'prompt', 'schedule', 'agentId', 'permissionMode'].every(key =>
+  if (!input || !['name', 'prompt', 'schedule', 'agentId'].every(key =>
     typeof input[key as keyof NativeAutomationInput] === 'string' && String(input[key as keyof NativeAutomationInput]).trim())) {
     throw new Error('请填写任务名称、指令、执行计划、Agent、归属和权限')
   }
@@ -590,11 +704,12 @@ function validateNativeAutomation(input: NativeAutomationInput): NativeAutomatio
   if (!agent || agent.lifecycle?.availability !== 'available' || agentLifecycle.isUpdating(agent.id)) {
     throw new Error('所选 Agent 当前不可用，请等待就绪或重新选择')
   }
+  input = { ...input, permissionMode: input.permissionMode ?? resolveAgentPermission(agent) }
   if (!agent.capabilities.permissionModes.some(mode => mode.id === input.permissionMode)) throw new Error('所选 Agent 不支持该权限模式')
   if (input.model && (!agent.capabilities.modelSelect || !agent.models.some(model => model.id === input.model))) throw new Error('所选模型已不可用，请重新选择')
   const model = agent.models.find(model => model.id === (input.model || agent.defaultModel))
   if (input.reasoningEffort && !model?.efforts.includes(input.reasoningEffort)) throw new Error('所选模型不支持该推理强度')
-  resolveSessionConfig(resolveAutomationTaskConfig(input, id => requirements.get(id), id => !!projects.get(id), isRequirementsEnabled()), true)
+  resolveSessionConfig(resolveAutomationTaskConfig(input, id => requirements.get(id), id => !!projects.get(id), isRequirementsEnabled(), projectArchived), true)
   return { ...input, name: input.name.trim(), prompt: input.prompt.trim() }
 }
 
@@ -608,7 +723,7 @@ const nativeAutomations = new NativeAutomations({
     await awaitAgentReady(task.agentId)
     if (!isCurrent()) return null
     const input = validateNativeAutomation(task as NativeAutomationInput)
-    const config = resolveSessionConfig(resolveAutomationTaskConfig(input, id => requirements.get(id), id => !!projects.get(id), isRequirementsEnabled()), true)
+    const config = resolveSessionConfig(resolveAutomationTaskConfig(input, id => requirements.get(id), id => !!projects.get(id), isRequirementsEnabled(), projectArchived), true)
     const session = orchestrator.createSession(config, input.prompt)
     mainWindow?.webContents.send(IPC.sessionCreated, session)
     return session
@@ -622,6 +737,70 @@ const nativeAutomations = new NativeAutomations({
 async function createNativeAutomation(input: NativeAutomationInput): Promise<AutomationDetail> {
   await awaitAgentReady(input?.agentId)
   return nativeAutomations.create(validateNativeAutomation(input))
+}
+
+async function updateNativeAutomation(input: AutomationMcpUpdateInput): Promise<AutomationDetail> {
+  await awaitSessionHydration()
+  const id = typeof input?.id === 'string' ? input.id.trim() : ''
+  if (!id || !id.startsWith('uniagent:')) {
+    throw new Error('仅支持查询或修改 UniAgent 原生定时任务（id 须以 uniagent: 开头）')
+  }
+  let expectedUpdatedAt: string | undefined
+  if (input.expectedUpdatedAt !== undefined) {
+    if (typeof input.expectedUpdatedAt !== 'string' || !input.expectedUpdatedAt.trim()) {
+      throw new Error('expectedUpdatedAt 无效')
+    }
+    expectedUpdatedAt = input.expectedUpdatedAt.trim()
+  }
+  const previous = nativeAutomations.get(id)
+  if (!previous) throw new Error('未找到指定的定时任务')
+  if (expectedUpdatedAt !== undefined && previous.updatedAt !== expectedUpdatedAt) {
+    throw new Error('定时任务已被修改，请先重新查询最新配置后再更新')
+  }
+  const initialPatch = prepareAutomationMcpPatch(previous, input.patch, input.clearFields)
+  if (Object.keys(initialPatch).length === 1 && initialPatch.status === 'paused') {
+    if (!nativeAutomations.update(id, initialPatch, expectedUpdatedAt)) {
+      throw new Error('定时任务不存在或已删除')
+    }
+    const paused = nativeAutomations.get(id)
+    if (!paused) throw new Error('定时任务不存在或已删除')
+    return paused
+  }
+  await awaitAgentReady(initialPatch.agentId || previous.agentId)
+  const current = nativeAutomations.get(id)
+  if (!current) throw new Error('定时任务不存在或已删除')
+  if (expectedUpdatedAt !== undefined && current.updatedAt !== expectedUpdatedAt) {
+    throw new Error('定时任务已被修改，请先重新查询最新配置后再更新')
+  }
+  const effectivePatch = prepareAutomationMcpPatch(current, input.patch, input.clearFields)
+  validateNativeAutomation(mergeAutomationPatch(current as NativeAutomationInput, effectivePatch))
+  if (!nativeAutomations.update(id, effectivePatch, expectedUpdatedAt)) {
+    throw new Error('定时任务不存在或已删除')
+  }
+  const updated = nativeAutomations.get(id)
+  if (!updated) throw new Error('定时任务不存在或已删除')
+  return updated
+}
+
+async function deleteNativeAutomation(input: AutomationMcpDeleteInput): Promise<AutomationDetail> {
+  await awaitSessionHydration()
+  const id = typeof input?.id === 'string' ? input.id.trim() : ''
+  if (!id || !id.startsWith('uniagent:')) {
+    throw new Error('仅支持查询、修改或删除 UniAgent 原生定时任务（id 须以 uniagent: 开头）')
+  }
+  let expectedUpdatedAt: string | undefined
+  if (input.expectedUpdatedAt !== undefined) {
+    if (typeof input.expectedUpdatedAt !== 'string' || !input.expectedUpdatedAt.trim()) {
+      throw new Error('expectedUpdatedAt 无效')
+    }
+    expectedUpdatedAt = input.expectedUpdatedAt.trim()
+  }
+  const current = nativeAutomations.get(id)
+  if (!current) throw new Error('未找到指定的定时任务')
+  if (!nativeAutomations.delete(id, expectedUpdatedAt)) {
+    throw new Error('定时任务不存在或已删除')
+  }
+  return current
 }
 /**
  * 需求一/二/三 — typed surface for the scope-aware review + rewind methods the
@@ -671,7 +850,10 @@ const teams = new TeamService(orchestrator, projects, () => agents, undefined, (
   return resolved
 })
 teams.configureDefaultWorktree(() => defaultTaskWorktree)
-teams.configureArchiveCheck(session => worktreeArchive.prepare(session))
+teams.configureArchiveCheck((session, signal) => worktreeArchive.prepare(session, signal))
+teams.configureTaskArchive(async (leaderId, archived, signal) => { await taskLifecycle.archive(leaderId, archived, signal) })
+teams.on('changed', () => { quickReplies.settle(); worktreeArchive.wake() })
+orchestrator.on('statusChange', ({ sessionId }: { sessionId: string }) => quickReplies.settle(sessionId))
 async function runAppTaskCreation<P, T>(requestId: string | undefined, kind: TaskCreationRecord['kind'], payload: P, text: string,
   execute: (payload: P, context?: TaskCreationContext) => Promise<T>, existing: (record: TaskCreationRecord) => T | Promise<T>): Promise<T> {
   if (requestId === undefined) return execute(payload)
@@ -697,6 +879,25 @@ async function existingCreatedSession(record: TaskCreationRecord): Promise<Sessi
   return orchestrator.registerTaskSession(config, record.inputText, record.sessionId, taskRegistration(record))
 }
 
+/** Router 决定新建任务时，需求随创建一并产生；同一 requestId 只创建一次。 */
+async function routerRequirementFor(request: RouterRequest, decision: RouterDecision): Promise<string | undefined> {
+  if (decision.action !== 'create_requirement_and_task') return decision.requirementId
+  if (!isRequirementsEnabled()) throw new Error('需求功能已停用')
+  if (!projects.get(decision.projectId!)) throw new Error('所属空间不存在')
+  if (projectArchived(decision.projectId!)) throw new Error('所选项目已归档，请先恢复项目或重新选择')
+  return (await requirements.createForOperation(request.requestId, { name: decision.requirementName!, projectId: decision.projectId! })).id
+}
+
+/** 团队任务只有 Leader 会话对外可见，作为 Router 请求的 targetId。 */
+async function existingTeamLeaderSession(record: TaskCreationRecord): Promise<Session> {
+  await awaitSessionHydration()
+  const project = teams.store.project(record.teamProjectId)
+  const leaderId = project.memberSessions[project.team.leaderMemberId]
+  const leader = leaderId ? orchestrator.getSessionById(leaderId) : undefined
+  if (!leader) throw new Error('agent 团队任务尚未完成创建，请重试')
+  return leader
+}
+
 const routerContext = new RouterContextService({ projects: () => projects.list(), requirements: () => isRequirementsEnabled() ? requirements.listAsync() : Promise.resolve([]),
   routing: id => requirements.readRouting(id),
   overview: (id, document, offset) => requirements.readOverview(id, document, { limit: 16000, offset }), sessions: () => orchestrator.managedSessions(),
@@ -717,12 +918,7 @@ const router: RouterController = new RouterController(createRouterStore(join(ses
   routing: requirements,
   taskObject: id => routerContext.detail(id),
   newTask:async(request,decision,execution)=>{
-    let requirementId=decision.requirementId
-    if(decision.action==='create_requirement_and_task'){
-      if(!isRequirementsEnabled())throw new Error('需求功能已停用')
-      if(!projects.get(decision.projectId))throw new Error('所属空间不存在')
-      requirementId=(await requirements.createForOperation(request.requestId,{name:decision.requirementName!,projectId:decision.projectId})).id
-    }
+    const requirementId=await routerRequirementFor(request,decision)
     const {projectId:_projectId,requirementId:_requirementId,...executionConfig}=execution
     const config:SessionConfig={...executionConfig,taskScope:requirementId?{kind:'requirement',requirementId}:{kind:'space',projectId:decision.projectId!}}
     const payload={config,prompt:request.prompt,attachments:request.attachments}
@@ -730,6 +926,8 @@ const router: RouterController = new RouterController(createRouterStore(join(ses
       await validateTaskAttachments(saved.attachments)
       return createWorkspaceSession(saved.config,decision.title||saved.prompt,async(runtime,id)=>{
         if(!id||!context)throw new Error('router_creation_identity_required')
+        await awaitAgentReady(runtime.agentId)
+        orchestrator.assertAgentCanRun(runtime.agentId)
         await context.beforeDispatch()
         orchestrator.setTaskRegistration(id,taskRegistration(context.record))
         const session=orchestrator.getSessionById(id)!
@@ -740,10 +938,42 @@ const router: RouterController = new RouterController(createRouterStore(join(ses
       },{kind:'message',prompt:saved.prompt,attachments:saved.attachments},context)
     },existingCreatedSession)
   },
+  // agent 团队是新建任务时的一种特殊执行方：复用链路完全不变，只有需要创建
+  // 新任务时才按团队创建，并把 Leader 会话作为本次分配的目标任务。
+  newTeamTask:async(request,decision,teamId)=>{
+    const requirementId=await routerRequirementFor(request,decision)
+    const scope=resolveTaskCreationScope({agentId:'',workdir:'',projectId:decision.projectId||'',
+      taskScope:requirementId?{kind:'requirement',requirementId}:{kind:'space',projectId:decision.projectId!}},
+      id=>requirements.get(id),id=>!!projects.get(id),projectArchived)
+    const payload:TeamCreateProjectInput={teamId,spaceId:scope.projectId!,...(scope.requirementId?{requirementId:scope.requirementId}:{}),
+      prompt:request.prompt,attachments:request.attachments,...(request.team?.workspaceSelection?{workspaceSelection:request.team.workspaceSelection}:{})}
+    return runAppTaskCreation(request.requestId,'team',payload,request.prompt,async(saved,context)=>{
+      await validateTaskAttachments(saved.attachments)
+      const project=await createTeamProject(saved,undefined,undefined,true,context)
+      const leaderId=project.memberSessions[project.team.leaderMemberId]
+      await awaitSessionHydration()
+      const leader=leaderId?orchestrator.getSessionById(leaderId):undefined
+      if(!leader)throw new Error('team_leader_session_missing')
+      return leader
+    },existingTeamLeaderSession)
+  },
+  team:teamId=>{
+    const catalog=teams.catalog(),found=catalog.teams.find(row=>row.id===teamId)
+    if(!found)return undefined
+    const reason=found.status!=='active'?(found.status==='archived'?'agent 团队已归档':'agent 团队未启用'):catalog.unavailableReasons?.[teamId]
+    return {id:found.id,name:found.name,available:!reason,...(reason?{reason}:{})}
+  },
   recoverTask:async request=>{
     const record=await taskCreations.get(request.requestId)
-    return record?existingCreatedSession(record):undefined
-  }
+    if(!record||record.state==='registered')return undefined
+    if(record.kind==='team'){
+      let leaderId:string|undefined
+      try { const project=teams.store.project(record.teamProjectId);leaderId=project.memberSessions[project.team.leaderMemberId] } catch { return undefined }
+      return leaderId?orchestrator.getSessionById(leaderId):undefined
+    }
+    return existingCreatedSession(record)
+  },
+  detectAgent:async id=>{(await refreshDetectedAgent(id))}
 },join(sessionStore.directory(),'router'))
 projectMemory = new ProjectMemoryService(router.store, { project: id => projects.get(id), session: id => orchestrator.getSessionById(id),
   events: id => orchestrator.getEvents(id), changed: () => mainWindow?.webContents.send(PROJECT_MEMORY_CHANGED) })
@@ -767,7 +997,7 @@ async function createWorkspaceSession(
   if (input.taskScope) {
     if (input.taskScope.kind === 'requirement' && !isRequirementsEnabled()) throw new Error('需求功能已停用')
     await ensureRequirementOwnership()
-    input = resolveTaskCreationScope(input, id => requirements.get(id), id => !!projects.get(id))
+    input = resolveTaskCreationScope(input, id => requirements.get(id), id => !!projects.get(id), projectArchived)
   }
   if (input.worktree !== undefined) throw new Error('工作树绑定只能由主进程创建')
   let selection = parseWorkspaceSelection(input.workspaceSelection)
@@ -781,6 +1011,7 @@ async function createWorkspaceSession(
   }
   // 建会话绑定校验：功能关闭时不接受需求绑定，避免重开开关后悄悄激活。
   if (config.requirementId && !isRequirementsEnabled()) throw new Error('需求功能已停用')
+  if (projectArchived(config.projectId || '')) throw new Error('所选项目已归档，请先恢复项目或重新选择')
   await awaitAgentReady(config.agentId)
   if (selection?.mode !== 'worktree') {
     if (!registration) return create(config)
@@ -803,7 +1034,7 @@ async function createWorkspaceSession(
   }
   const promise = (async (): Promise<Session> => {
     let session = registration ? orchestrator.getSessionById(registration.record.sessionId) : orchestrator.listSessions().find(item => !item.teamBinding && item.config.worktree?.creationRequestId === key)
-    if (session && (session.config.projectId !== project.id || session.config.agentId !== config.agentId || session.config.requirementId !== config.requirementId || !registration && selection.baseRef !== 'HEAD' && session.config.worktree?.baseRef !== selection.baseRef)) {
+    if (session && (session.config.projectId !== project.id || !registration && session.config.agentId !== config.agentId || session.config.requirementId !== config.requirementId || !registration && selection.baseRef !== 'HEAD' && session.config.worktree?.baseRef !== selection.baseRef)) {
       throw new Error('工作树创建请求与草稿不一致，请重新选择工作方式')
     }
     if (session && session.status !== 'draft') return session
@@ -929,7 +1160,12 @@ for (const event of ['statusChange', 'queueChange', 'sideStatus', 'sideState', '
 }
 teams.on('changed', () => { if (teams.hasActiveWork()) idleAgentUpdater.markActivity() })
 comments.on('changed', () => idleAgentUpdater.markActivity())
-teams.on('changed', () => mainWindow?.webContents.send(TEAM_IPC.changed))
+teams.on('changed', (semantic?: boolean) => {
+  mainWindow?.webContents.send(TEAM_IPC.changed)
+  if (semantic !== false) taskBoardChanged()
+})
+teams.on('metricsChanged', (payload: unknown) => mainWindow?.webContents.send(TEAM_IPC.metricsChanged, payload))
+teams.on('boardChanged', (payload: unknown) => mainWindow?.webContents.send(TEAM_IPC.boardChanged, payload))
 teams.on('errorNotice', (message: string) => recordRuntime('team', 'team_operation_failed', message))
 orchestrator.on('nativeCleanupWarning', ({agentId,message}: {agentId:string;message:string}) => recordRuntime(agentId,'native_cleanup_unconfirmed',message,'warn'))
 
@@ -992,6 +1228,7 @@ const feishuBridge: FeishuBridge = new FeishuBridge({
   threadStore: feishuThreads,
   acceptsSession: session => acceptsFeishuAssistant(session.config) && !assistantFeishuThreads.bySession(session.id) &&
     (!!feishuThreads.bySession(session.id) || !session.config.assistantSnapshot || !appSettings.get().assistantFeishu?.enabled),
+  getAssistant: async () => (await personalAssistant.store.detail()).assistant,
   assistantCommand: (id, command, requestId, selection) => personalAssistant.commands.execute(id, command, requestId, selection),
   getAgents: () => agents,
   getSettings: () => appSettings.get().feishu,
@@ -1005,6 +1242,7 @@ const feishuBridge: FeishuBridge = new FeishuBridge({
     const resolved = resolveSessionConfig(config, true)
     if (resolved.requirementId && !isRequirementsEnabled()) throw new Error('需求功能已停用')
     if (requirements.get(resolved.requirementId)?.status === 'archived') throw new Error('所选需求已归档，请先恢复需求或重新选择')
+    if (projectArchived(resolved.projectId || '')) throw new Error('所选项目已归档，请先恢复项目或重新选择')
     return resolved
   },
   createTeamProject,
@@ -1033,6 +1271,32 @@ async function personalAssistantDefaultConfig(input?: AssistantConversationSelec
   const agent = agents.find(a => a.id === agentId)
   return personalAssistant.prepareConfig(resolveAssistantConversationConfig(assistant, agent, getAgentPref(agentId), selection))
 }
+
+async function personalAssistantAppStartConfig(input?: AssistantAppStartSelection): Promise<SessionConfig> {
+  if (!input) throw new Error('App 启动参数无效')
+  const { assistant } = await personalAssistant.store.detail()
+  const agentId = input.agentId || assistant.defaultAgentId
+  await awaitAgentReady(agentId)
+  const agent = agents.find(a => a.id === agentId)
+  return personalAssistant.prepareConfig(resolveAssistantAppStartConfig(assistant, agent, getAgentPref(agentId), { ...input, agentId }))
+}
+
+async function createPersonalAssistantAppSession(config: SessionConfig, input: AssistantAppStartInput): Promise<Session> {
+  await validateTaskAttachments(input.attachments)
+  if (!input.nativeAction && !input.prompt.trim() && !input.attachments?.length) throw new Error('请输入任务内容或添加附件')
+  if (input.nativeAction?.type === 'goal.set' && !input.nativeAction.objective.trim()) throw new Error('请输入 Goal 目标')
+  if (input.nativeAction && input.attachments?.length) throw new Error('原生动作暂不支持附件')
+  const effectiveConfig = applyAssistantAppStartRuntimeConfig(config, input)
+  return createWorkspaceSession({ ...effectiveConfig, assistantChannel: 'app', workspaceSelection: { mode: 'local' } },
+    input.nativeAction?.type === 'goal.set' ? input.nativeAction.objective : input.prompt || 'Review',
+    async (runtimeConfig, reservedSessionId) => {
+      if (agentLifecycle.isUpdating(runtimeConfig.agentId)) throw new Error('agent_update_in_progress')
+      if (input.nativeAction) return orchestrator.createNativeActionSession(runtimeConfig, input.nativeAction, undefined, reservedSessionId)
+      const nativeContext = await resolveNativeTurnSelection(runtimeConfig.agentId, runtimeConfig.workdir, input.nativeSelection)
+      return orchestrator.createSession(runtimeConfig, input.prompt, input.attachments, undefined, nativeContext,
+        input.activatePlan ? 'plan' : undefined, undefined, reservedSessionId)
+    })
+}
 const assistantFeishuThreads = new FeishuThreadStore(join(resolveUserDataHome(), 'assistants', 'feishu'),
   () => mainWindow?.webContents.send(ASSISTANT_IPC.privateSessionsChanged))
 const assistantFeishuBridge = new FeishuBridge({
@@ -1042,7 +1306,15 @@ const assistantFeishuBridge = new FeishuBridge({
   getSettings: () => appSettings.get().assistantFeishu,
   getAgentPref,
   acceptsSession: session => acceptsFeishuAssistant(session.config) && !!session.config.assistantSnapshot && !session.teamBinding && !session.handoffId && !feishuThreads.bySession(session.id),
+  getAssistant: async () => (await personalAssistant.store.detail()).assistant,
   assistantCommand: (id, command, requestId, selection) => personalAssistant.commands.execute(id, command, requestId, selection),
+  createAssistantDraft: async (selection, bind, assertCurrent) => {
+    const config = await personalAssistantDefaultConfig(selection)
+    assertCurrent()
+    const session = orchestrator.createAssistantDraft(config)
+    bind(session)
+    return session
+  },
   createAssistantSession: async (prompt, attachments, bind, assertCurrent) => {
     const config = await personalAssistantDefaultConfig()
     return createWorkspaceSession(config, prompt, runtime => {
@@ -1123,7 +1395,7 @@ const capabilitySync = new CapabilitySyncService(
   process.env.UNIAGENT_CAPABILITY_HOME || undefined,
   process.env.UNIAGENT_CAPABILITY_DATA || undefined,
   undefined,
-  (['codex', 'traex', 'qoder'] as const).filter(id => isDistributionAgent(id))
+  (['codex', 'traex', 'qoder', 'antigravity'] as const).filter(id => isDistributionAgent(id))
 )
 const nativeCapabilityService = new NativeCapabilityService(undefined, { discoverZCode: (workdir, sessionId) => orchestrator.discoverZCodeCapabilities(workdir, sessionId) })
 const managementDocuments = new ManagementDocuments({ requirements: () => requirements.list(), sessions: () => orchestrator.managedSessions(),
@@ -1138,7 +1410,7 @@ function restartActivities(excludeSessionId: string): RestartActivity[] {
       activity.push({ id: project.id, title: project.name, status: project.status, revision: String(project.runId) })
     }
   }
-  if (teams.hasActiveWork() && !activity.length) activity.push({ id: 'team-dispatch', title: '专家团调度', status: 'running', revision: 'active' })
+  if (teams.hasActiveWork() && !activity.length) activity.push({ id: 'team-dispatch', title: 'agent团队调度', status: 'running', revision: 'active' })
   return activity
 }
 let appRestartRecovery: Promise<void> | undefined
@@ -1223,7 +1495,7 @@ const uniagentManagement = new UniAgentManagement({
     if (supplied && Object.keys(supplied).some(key => !['agentId','model','projectId','requirementId','permissionMode','effort','workdir','workspaceSelection','fastMode','maxMode','kimiThinking','zcodeModelSelection','collaborationMode'].includes(key))) throw new Error('invalid_task_configuration')
     const config = roleId ? resolveAgentRoleInvocation({ roleId, roles: projectRoles(), agents,
       callerSessionProjectId: caller.config.projectId, callerSessionWorkdir: caller.config.workdir }).config
-      : { agentId: caller.config.agentId, projectId: caller.config.projectId, permissionMode: 'ask' as const, workdir: '', ...supplied }
+      : { agentId: caller.config.agentId, projectId: caller.config.projectId, permissionMode: resolveAgentPermission(agents.find(agent => agent.id === caller.config.agentId)), workdir: '', ...supplied }
     return createWorkspaceSession(config,prompt,runtime => {
       if (requirements.get(runtime.requirementId)?.status === 'archived') throw new Error('所选需求已归档')
       const session = orchestrator.createSession(runtime,prompt,undefined,undefined,undefined,undefined,{ source: 'mcp' })
@@ -1233,10 +1505,10 @@ const uniagentManagement = new UniAgentManagement({
   initializeAgent: async (targetId,caller) => {
     const target = agents.find(agent => agent.id === targetId)
     if (!target) throw new Error('unknown_agent')
-    const executor = [agents.find(agent => agent.id === caller.config.agentId),...agents].find(agent => agent && agent.id !== targetId && agent.lifecycle?.availability === 'available' && agent.capabilities.permissionModes.some(mode => mode.id === 'ask'))
+    const executor = [agents.find(agent => agent.id === caller.config.agentId),...agents].find(agent => agent && agent.id !== targetId && agent.lifecycle?.availability === 'available' && agent.capabilities.permissionModes.some(mode => mode.id === 'full-access'))
     if (!executor) throw new Error('没有可执行初始化的 Agent，请在设置页使用现有接入流程')
     const prompt = agentInitializationPrompt(targetId,target.name)
-    return createWorkspaceSession({ agentId: executor.id, permissionMode: 'ask', projectId: DEFAULT_PROJECT_ID, workdir: '', initializationTargetAgentId: targetId },prompt,runtime => {
+    return createWorkspaceSession({ agentId: executor.id, permissionMode: resolveAgentPermission(executor), projectId: DEFAULT_PROJECT_ID, workdir: '', initializationTargetAgentId: targetId },prompt,runtime => {
       const jobId = appSettings.beginInitialization(targetId)
       try {
         const session = orchestrator.createSession({ ...runtime,initializationJobId: jobId },prompt)
@@ -1410,12 +1682,46 @@ async function awaitSessionHydration(): Promise<void> {
 }
 
 let requirementOwnershipFlight: Promise<void> | undefined
-async function ensureRequirementOwnership(): Promise<void> {
-  if (!isRequirementsEnabled()) return
+/**
+ * Migration is also required when the requirements feature is switched off:
+ * project archiving/startup reconciliation must not skip legacy rows merely
+ * because the UI is disabled. Callers that only need feature-gated ownership
+ * use the default.
+ */
+async function ensureRequirementOwnership(force = false): Promise<void> {
+  if (!isRequirementsEnabled() && !force) return
   await awaitSessionHydration()
-  requirementOwnershipFlight ??= requirements.migrateProjectBindings(orchestrator.listSessions(), new Set(projects.list().map(project => project.id)))
-    .catch(error => { requirementOwnershipFlight = undefined; throw error })
+  if (!requirementOwnershipFlight) {
+    const all = projects.list()
+    requirementOwnershipFlight = requirements.migrateProjectBindings(
+      orchestrator.listSessions(),
+      new Set(all.map(project => project.id)),
+      () => archivedProjectIds()
+    ).catch(error => { requirementOwnershipFlight = undefined; throw error })
+  }
   await requirementOwnershipFlight
+}
+
+/**
+ * Cross-restart self-healing: a previous process may have died between the
+ * projects.json and requirements.json writes, leaving active requirements under
+ * an archived project. Runs per project on `projectArchiveQueue` and re-checks
+ * live project state inside the requirement index lock so a concurrent restore
+ * can never be overwritten by a stale startup snapshot.
+ */
+async function reconcileRequirementsWithArchivedProjects(): Promise<void> {
+  const candidates = [...archivedProjectIds()]
+  for (const projectId of candidates) {
+    try {
+      await projectArchiveQueue.run(projectId, async () => {
+        if (!projectArchived(projectId)) return
+        const archivedIds = await requirements.archiveByProjects(() => projectArchived(projectId) ? [projectId] : [])
+        if (archivedIds.length) recordRuntime('requirement', 'archived_project_reconciled', new Error(`archived ${archivedIds.length} requirement(s) to match archived projects`), 'warn')
+      })
+    } catch (error) {
+      recordRuntime('requirement', 'archived_project_reconcile_failed', error, 'warn')
+    }
+  }
 }
 
 function projectHasActiveSession(projectId: string): boolean {
@@ -1429,7 +1735,7 @@ async function awaitAgentReady(agentId: string): Promise<void> {
   await awaitSessionHydration()
   if (startupHandoffReady) await startupHandoffReady
   // Grok is probed over ACP, so it settles on the protocol barrier instead.
-  const isProtocolAgent = agentId === 'qoder' || agentId === 'grok' || agentId === 'kimi' || agentId === 'deepseek' || agentId === 'mcode' || agentId === 'zcode' || agentId === 'nika'
+  const isProtocolAgent = agentId === 'antigravity' || agentId === 'qoder' || agentId === 'grok' || agentId === 'kimi' || agentId === 'deepseek' || agentId === 'mcode' || agentId === 'stepcode' || agentId === 'zcode' || agentId === 'nika'
   const readiness = isProtocolAgent ? startupProtocolSettled : startupCoreReady
   if (readiness) await readiness
   if (isProtocolAgent && !agents.some((agent) => agent.id === agentId)) {
@@ -1461,6 +1767,7 @@ async function createTeamProject(
 ): Promise<TeamProject> {
   const definition = teams.store.team(input.teamId)
   if (input.requirementId && !isRequirementsEnabled()) throw new Error('需求功能已停用')
+  if (input.spaceId && projectArchived(input.spaceId)) throw new Error('所选项目已归档，请先恢复项目或重新选择')
   await awaitAgentsReady(definition.members.map(m => m.role.agentId))
   return teams.create(input, beforeStart, initialTurn, background, registration)
 }
@@ -1805,6 +2112,17 @@ function publishHandoffCatalog(): void {
   writeHandoffCatalog(agents, presets.list(), buildAgentRoleCatalog(projectRoles(), agents), projects.list(), isRequirementsEnabled() ? requirements.list() : [])
 }
 
+/**
+ * Publish a committed project mutation. Every step is best-effort: the project
+ * (or requirement) write already succeeded, so a throwing publisher must never
+ * cascade into the IPC error path and pretend the write failed.
+ */
+function publishProjectMutation(): void {
+  try { publishHandoffCatalog() } catch (error) { recordRuntime('projects', 'handoff_catalog_failed', error, 'warn') }
+  try { router.sourcesChanged() } catch (error) { recordRuntime('router', 'sources_changed_failed', error, 'warn') }
+  try { mainWindow?.webContents.send(IPC.projectsChanged) } catch { /* renderer window is gone */ }
+}
+
 function refreshTaskTitleAgentConfiguration(): void {
   taskTitleTrials.agentsChanged()
   const signature = taskTitleGeneratorSignature(taskTitleConfiguration, agents)
@@ -1818,6 +2136,12 @@ function refreshTaskTitleAgentConfiguration(): void {
 function saveUniAgentRole(role: AgentRole) {
   const prepared = prepareAgentRoleInput(role)
   if (prepared.projectId && !projects.get(prepared.projectId)) throw new Error('role_project_unavailable')
+  // A role may keep its historical archived project binding; only a NEW binding
+  // to an archived project is rejected.
+  if (prepared.projectId && projectArchived(prepared.projectId) &&
+      projectRoles().find(entry => entry.id === prepared.id)?.projectId !== prepared.projectId) {
+    throw new Error('所选项目已归档，请先恢复项目或重新选择')
+  }
   const candidate = projectRoles().filter(entry => entry.id !== prepared.id).concat(prepared)
   const rejected = buildAgentRoleCatalog(candidate,agents).find(entry => entry.role.id === prepared.id)
   if (rejected && !rejected.executable) throw new Error(rejected.unavailableReason || 'role_unavailable')
@@ -1898,7 +2222,7 @@ async function refreshDetectedAgents(message = 'Codex 模型配置已更新'): P
   agents = await agentLifecycle.detectAll(true)
   await awaitSessionHydration()
   orchestrator.reconcileAgentConfigs()
-  void reconcilePricing(agents.flatMap(agent => agent.models.map(model => model.id)))
+  void reconcilePricing(agents.flatMap(agent => agent.models.map(model => ({ id: model.id, label: model.label }))))
   publishHandoffCatalog()
   mainWindow?.webContents.send(IPC.lifecycleProgress, { agentId: 'codex', phase: 'completed', message })
   return agents
@@ -1913,6 +2237,21 @@ async function refreshDetectedAgent(agentId: string): Promise<AgentDef> {
   if (detected.lifecycle?.availability === 'available') orchestrator.resumePendingQueues(new Set([agentId]))
   restartConfiguredFeishuBridges()
   return detected
+}
+
+/**
+ * P2-19: a successful credential change must invalidate everything derived from
+ * the previous one. Idle Step Code children were spawned with the old credential,
+ * and the cached quota still describes the previous access mode (Step Plan vs
+ * Step Platform API share one cache key), so neither may survive the switch.
+ */
+function refreshStepCodeCredentialState(): void {
+  void orchestrator.disposeIdleStepCodeRunners().catch(() => {})
+  const agent = quotaEligibleAgents().find(item => item.adapter === 'stepcode')
+  // AgentQuotaService has no dedicated cache-invalidation method; its callers
+  // refresh through a forced `get`, which replaces or clears the cached entry
+  // and pushes the result to the renderer.
+  if (agent) void agentQuota.get(agent, true).catch(() => {})
 }
 
 
@@ -1959,8 +2298,13 @@ function createWindow(onLoaded?: () => void): void {
   if (onLoaded) window.webContents.once('did-finish-load', onLoaded)
 
   // All links leave the app: deny child windows and in-place navigation, and
-  // hand only trusted web protocols to the user's default system browser.
-  installExternalNavigation(window.webContents, (url) => shell.openExternal(url))
+  // hand only trusted web protocols to the user's default system browser. Only
+  // the renderer's own entry page may reload itself (stale chunk recovery).
+  installExternalNavigation(window.webContents, (url) => shell.openExternal(url), {
+    allowedReloadUrls: process.env.ELECTRON_RENDERER_URL
+      ? [new URL(process.env.ELECTRON_RENDERER_URL).href, new URL('index.html', process.env.ELECTRON_RENDERER_URL).href]
+      : [pathToFileURL(resolveUiPath('renderer/index.html')).href]
+  })
 
   window.webContents.on('did-fail-load', (_e, code, desc, url) => {
     console.error('[did-fail-load]', code, desc, url)
@@ -1982,6 +2326,7 @@ function createWindow(onLoaded?: () => void): void {
   })
   window.webContents.on('render-process-gone', (_e, details) => {
     sessionBadge.setVisibleSession(null)
+    orchestrator.setVisibleSession(null)
     console.error('[render-process-gone]', details)
     if (details.reason === 'clean-exit' || isQuitting || windowClosing) return
     performanceMonitor?.record('renderer_gone', { reason: details.reason, exitCode: details.exitCode })
@@ -2012,6 +2357,7 @@ function createWindow(onLoaded?: () => void): void {
       detailWindow.close()
       mainWindow = null
       sessionBadge.setVisibleSession(null)
+      orchestrator.setVisibleSession(null)
     }
   })
 
@@ -2066,7 +2412,7 @@ const sessionBadge = new SessionAttentionBadge(
 function restoreSessionAttention(): Promise<void> {
   return sessionAttentionReady ||= (async () => {
     await startupSessionHydration
-    sessionBadge.restore(await sessionAttentionStore.load(), orchestrator.managedSessions(), badgeOwnerId)
+    sessionBadge.restore(await sessionAttentionStore.load(), orchestrator.managedSessions(), badgeOwnerId, session => badgeSessionStatus(session))
     for (const id of sessionBadge.pendingSessionIds()) {
       sessionBadge.reconcileRequests(id, await orchestrator.getEvents(id), 'main')
       sessionBadge.reconcileRequests(id, orchestrator.getSideEvents(id), 'side')
@@ -2085,6 +2431,7 @@ function refreshTeamRowIds(): void {
   // Shallow view: indexing must not clone whole team projects on every change.
   teamRowIds = teamRowSessionIds(teams.store.projectList())
   sessionBadge.remapOwners(badgeOwnerId)
+  refreshTeamBadges()
 }
 teams.on('changed', refreshTeamRowIds)
 refreshTeamRowIds()
@@ -2100,6 +2447,70 @@ function badgeOwnerId(sessionId: string): string {
   return badgeOwner(orchestrator.getSessionById(sessionId))?.id || sessionId
 }
 
+// Team lifecycle lives outside the native session snapshot: the project keeps working after
+// the Leader's turn ends and can finish while no member reports a status. Only the whole
+// project ending is a result the user still has to read.
+function isTeamMemberSession(session: Session | undefined): boolean {
+  return !!session?.teamBinding && !session.teamBinding.isLeader
+}
+
+function teamProjectOf(session: Session | undefined): TeamProject | undefined {
+  const projectId = session?.teamBinding?.teamProjectId
+  if (!projectId) return undefined
+  const project = teams.store.projectList().find(item => item.id === projectId)
+  return project && !project.archivedAt ? project : undefined
+}
+
+const ACTIVE_BADGE_STATUSES = ['running', 'queued', 'cancelling', 'waiting_members', 'awaiting-approval']
+
+/** The activity the unread ledger should see for this row, with team work folded in. */
+function badgeSessionStatus(session: Session | undefined, nativeStatus: Session['status'] = session?.status ?? 'idle'): string {
+  if (!session?.teamBinding || isTeamMemberSession(session)) return nativeStatus
+  const project = teamProjectOf(session)
+  if (!project) return nativeStatus
+  if (project.status === 'initializing') return 'queued'
+  const activity = sessionActivityStatus({ ...session, status: nativeStatus }, project, orchestrator.managedSessions())
+  if (activity !== 'idle') return activity
+  return project.status === 'failed' ? 'error'
+    : project.status === 'interrupted' ? 'interrupted'
+      : project.status === 'completed' ? 'completed' : activity
+}
+
+/** Team changes must reach the ledger even when no session status changes. */
+function refreshTeamBadges(): void {
+  if (!sessionAttentionLoaded) return
+  for (const project of teams.store.projectList()) {
+    if (project.archivedAt) continue
+    const leaderId = project.memberSessions?.[project.team?.leaderMemberId]
+    const leader = leaderId ? orchestrator.getSessionById(leaderId) : undefined
+    if (leader) sessionBadge.handleStatus(leader, badgeSessionStatus(leader), leader)
+  }
+}
+
+/** Leader turns only end the user's task once the whole project has nothing left to do. */
+function shouldRecordEventResult(session: Session | undefined, ev: UAEvent): boolean {
+  if (isTeamMemberSession(session)) return false
+  if (!session?.teamBinding?.isLeader) return true
+  const ended: Session['status'] = ev.type === 'error' || ev.state === 'failed' ? 'error' : 'idle'
+  return !ACTIVE_BADGE_STATUSES.includes(badgeSessionStatus(session, ended))
+}
+
+/** Bridge from orchestrator events to the unread ledger, team rules included. */
+function recordAttentionEvent(ev: UAEvent, owner: Session | undefined): void {
+  // TeamService returns member questions/elicitations to the Leader automatically, so asking
+  // the user to answer one would point at nobody. A streamed async question is only an
+  // `agent_message` on the wire, so classify it exactly like TeamService does before checking.
+  const normalized = asInteractionRequest(ev)
+  const returnedToLeader = isTeamMemberSession(owner) && normalized.type === 'approval_request' &&
+    ['question', 'elicitation'].includes(normalized.payload?.kind) && !isMcpToolApproval(normalized.payload?.params)
+  if (!returnedToLeader) sessionBadge.handleEvent(ev, badgeOwner(owner), 'main', { recordResult: shouldRecordEventResult(owner, ev) })
+}
+
+/** Bridge from native status transitions to the unread ledger. */
+function recordAttentionStatus(session: Session | undefined, status: Session['status']): void {
+  sessionBadge.handleStatus(session, badgeSessionStatus(session, status), badgeOwner(session), 'main', { recordResult: !isTeamMemberSession(session) })
+}
+
 // Fan-out orchestrator events to the renderer.
 handoffTaskStore.on('end', (event: import('../shared/types').UAEvent) => {
   void orchestrator.recordHandoffEnd(event).catch(error => recordRuntime('handoff', 'handoff_end_event_failed', error))
@@ -2108,7 +2519,7 @@ orchestrator.on('eventsReset', (snapshot: ZCodeEventsSnapshot) => {
   mainWindow?.webContents.send(ZCODE_IPC.eventsReset, snapshot)
 })
 orchestrator.on('sessionCreated', (session: Session) => {
-  sessionBadge.handleSession(session, badgeOwner(session))
+  sessionBadge.handleSession(session, badgeOwner(session), badgeSessionStatus(session), { recordResult: !isTeamMemberSession(session) })
   if (session.teamBinding) mainWindow?.webContents.send(IPC.sessionCreated, session)
   const id = session.handoffId
   if (!id || !handoffTaskStore.isActive(id)) return
@@ -2128,21 +2539,42 @@ orchestrator.on('sessionDeleted', (sessionId: string) => {
 })
 const uiEvents = new UIEventBatcher(events => {
   if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) mainWindow.webContents.send(IPC.event, events)
+}, 50, {
+  // Background transcripts only need a coarse live preview; the visible one stays real-time.
+  isVisible: sessionId => orchestrator.isSessionVisible(sessionId)
 })
+orchestrator.on('visibleSessionChanged', () => uiEvents.flush())
 orchestrator.on('event', (ev) => {
   performanceMonitor?.event()
   if (ev.payload?.recoveryIntermediate || ev.payload?.automaticRecovery) { uiEvents.push(ev); return }
   const owner = orchestrator.getSessionById(ev.sessionId)
-  sessionBadge.handleEvent(ev, badgeOwner(owner))
+  recordAttentionEvent(ev, owner)
+  if (owner && (!owner.config.modelSource || owner.config.modelSource.kind === 'native')) {
+    const quotaAgent = quotaEligibleAgents().find(agent => agent.id === owner.config.agentId)
+    if (quotaAgent) {
+      const providerId = quotaAgent.adapter === 'zcode' ? owner.config.zcodeModelSelection?.providerId : undefined
+      if (ev.type === 'turn_completed' && ev.payload?.nativeSubmission !== 'not-submitted') {
+        agentQuota.notifyTurnCompleted(quotaAgent, providerId)
+      } else if (
+        ev.type === 'agent_message' ||
+        ev.type === 'tool_call' ||
+        ev.type === 'command_exec' ||
+        (ev.type === 'system_notice' && ev.payload?.kind === 'usage')
+      ) {
+        agentQuota.notifyTurnActivity(quotaAgent, providerId)
+      }
+    }
+  }
   const requirementId = owner?.config.requirementId
   if (requirementId && isRequirementsEnabled()) {
     const teamEvent = !!owner?.teamBinding && ev.type === 'system_notice' && ev.payload.kind === 'team_event'
+    const sessionUpdatedAt = owner?.updatedAt ?? owner?.createdAt
     const sync = ev.type === 'user_message' || ev.type === 'goal_message' || teamEvent
-      ? requirements.recordInput(requirementId, ev, owner?.teamBinding || ev.payload.source === 'mcp' ? 'team' : 'user', owner?.config.projectId)
+      ? requirements.recordInput(requirementId, ev, owner?.teamBinding || ev.payload.source === 'mcp' ? 'team' : 'user', owner?.config.projectId, sessionUpdatedAt)
       : ev.type === 'file_change' || ev.type === 'diff_update'
         ? requirements.invalidateKnowledge(requirementId, owner?.config.projectId)
       : ev.type === 'turn_completed'
-        ? requirements.finishTurn(requirementId, ev)
+        ? requirements.finishTurn(requirementId, ev, sessionUpdatedAt)
         : undefined
     void sync?.then(() => {
       if (ev.type === 'turn_completed') requirementDistiller.schedule(requirementId, ev.sessionId)
@@ -2154,6 +2586,13 @@ orchestrator.on('event', (ev) => {
   const taskId = handoffWaits.get(ev.sessionId)
   if (taskId) handoffTaskStore.recordEvent(taskId, ev)
   uiEvents.push(ev)
+  // A clamped single-call wait returns while the task is still running, so the
+  //「等待」line must also end when the caller's own turn closes; otherwise a poll
+  // loop that stops would leave a stale status line behind.
+  if (ev.type === 'turn_completed' && owner?.waitingForHandoff) {
+    owner.waitingForHandoff = undefined
+    mainWindow?.webContents.send(IPC.sessionUpdated, { session: owner, hasLiveStreamer: false })
+  }
   const eventAgentId = orchestrator.getSessionById(ev.sessionId)?.config.agentId || 'app'
   if (ev.type === 'error') {
     recordRuntime(
@@ -2182,16 +2621,19 @@ orchestrator.on('event', (ev) => {
 })
 orchestrator.on('codexRateLimits', (snapshot: CodexRateLimits) => {
   const merged = rememberCodexRateLimits(snapshot)
-  agentQuota.remember('codex', merged)
+  agentQuota.remember('codex', merged, agents)
   mainWindow?.webContents.send(IPC.codexRateLimitsChanged, merged)
 })
+orchestrator.on('traexRateLimits', (snapshot: CodexRateLimits) => {
+  agentQuota.remember('traex', snapshot, agents)
+})
 orchestrator.on('claudeRateLimits', (snapshot: CodexRateLimits) => {
-  agentQuota.remember('claude', snapshot)
-  mainWindow?.webContents.send(IPC.claudeRateLimitsChanged, rememberClaudeRateLimits(snapshot))
+  const merged = rememberClaudeRateLimits(snapshot)
+  agentQuota.remember('claude', merged, agents)
+  mainWindow?.webContents.send(IPC.claudeRateLimitsChanged, merged)
 })
 orchestrator.on('statusChange', (s) => {
-  const badgeSession = orchestrator.getSessionById(s.sessionId)
-  sessionBadge.handleStatus(badgeSession, s.status, badgeOwner(badgeSession))
+  recordAttentionStatus(orchestrator.getSessionById(s.sessionId), s.status)
   try {
     if (s.status === 'error') {
       void nativeAutomationError(s.sessionId).then(message => {
@@ -2219,6 +2661,7 @@ orchestrator.on('statusChange', (s) => {
     })
     if (terminal) {
       handoffWaits.delete(s.sessionId)
+      handoffLabels.delete(handoffId)
       const done = orchestrator.getSessionById(s.sessionId)
       if (done?.handoffWaiting) {
         done.handoffWaiting = false
@@ -2313,7 +2756,7 @@ orchestrator.on('detailStatus', (p: { sessionId: string; status: string }) => {
   mainWindow?.webContents.send(IPC.detailStatus, p)
 })
 orchestrator.on('sessionUpdated', (update) => {
-  sessionBadge.handleSession(update.session, badgeOwner(update.session))
+  sessionBadge.handleSession(update.session, badgeOwner(update.session), badgeSessionStatus(update.session), { recordResult: !isTeamMemberSession(update.session) })
   void comments.syncPermissions(update.session).catch(error => recordRuntime('comments', 'permission_sync_failed', error))
   mainWindow?.webContents.send(IPC.sessionUpdated, update)
   feishuBridge.handleSessionUpdated(update.session)
@@ -2398,7 +2841,7 @@ function registerIpc(): void {
     }
     return sessionBadge.snapshot()
   })
-  ipcMain.handle(IPC.sessionBadgeVisible, (event, sessionId: unknown) => {
+  ipcMain.handle(IPC.sessionBadgeVisible, (event, sessionId: unknown, transcriptSessionId?: unknown) => {
     assertTrustedCapabilitySyncIpc(event)
     let visible: string | null = null
     if (sessionId !== null) {
@@ -2407,6 +2850,10 @@ function registerIpc(): void {
       visible = badgeOwner(session)?.id ?? session.id
     }
     sessionBadge.setVisibleSession(visible)
+    // A team member's transcript is displayed under the Leader's unread row, so the
+    // transcript id decides which stream stays real-time.
+    const transcript = typeof transcriptSessionId === 'string' ? orchestrator.getSessionById(transcriptSessionId) : undefined
+    orchestrator.setVisibleSession?.(transcript?.id ?? (typeof sessionId === 'string' ? sessionId : null))
   })
   ipcMain.handle(IPC.startupState, async (event) => {
     assertTrustedCapabilitySyncIpc(event)
@@ -2465,28 +2912,57 @@ function registerIpc(): void {
     await taskLifecycle.noteDecisions(id, orchestrator.taskDecisions(id)).catch(error => recordRuntime('task', 'decision_hint_write_failed', error))
     return orchestrator.taskDecisions(id)
   })
+  const visibleBoardTeam = (session: Session): boolean => {
+    try { return teams.binding(session.id).leader } catch { return false }
+  }
+  const boardSessions = (): Session[] => orchestrator.listSessions().filter(session => !deletingSessionIds.has(session.id))
+  const boardQuestion = new TaskBoardQuestionService({
+    sessions: boardSessions, decisions: id => orchestrator.taskDecisions(id),
+    loadEvents: id => orchestrator.getEvents(id),
+    visibleTeam: visibleBoardTeam, requests: () => router.store.pending()
+  })
   ipcMain.handle(TASK_IPC.board, async (event, query: TaskBoardQuery = {}) => {
     assertTrustedCapabilitySyncIpc(event)
     await awaitSessionHydration()
     const requests = await router.store.requests()
-    return projectTaskBoard(orchestrator.listSessions().filter(session => !deletingSessionIds.has(session.id)), id => orchestrator.taskDecisions(id), query, session => {
-      try { return teams.binding(session.id).leader } catch { return false }
-    }, requests)
+    return projectTaskBoard(boardSessions(), id => orchestrator.taskDecisions(id), query, visibleBoardTeam, requests, teams.store.projectList())
   })
-  handleUserSessionMutation(TASK_IPC.state, async (_event, id: string) => {
-    await orchestrator.getEvents(id)
-    const session = orchestrator.getSessionById(id)
-    if (session) {
-      const failed = !!session.taskState?.error
-      await taskLifecycle.store.retry(session)
-      if (failed) { await taskLifecycle.inputAccepted(id); taskLifecycle.store.publish(session); orchestrator.publishTaskState(session) }
-    }
-    return taskLifecycle.snapshot(id)
+  ipcMain.handle(TASK_IPC.boardQuestion, async event => {
+    assertTrustedCapabilitySyncIpc(event)
+    await awaitSessionHydration()
+    return boardQuestion.read()
   })
-  handleUserSessionMutation(TASK_IPC.decide, async (_event, id: string, input: TaskDecisionInput) => {
-    await orchestrator.getEvents(id)
-    await taskLifecycle.noteDecisions(id, orchestrator.taskDecisions(id))
-    return taskLifecycle.decide(id, input)
+  ipcMain.handle(TASK_IPC.cancelAction, (event, requestId: unknown) => {
+    assertTrustedCapabilitySyncIpc(event)
+    taskActionCancellations.cancel(event.sender.id, requestId)
+  })
+  handleUserSessionMutation(TASK_IPC.state, async (event, id: string, requestId?: unknown) => {
+    const scope = taskActionCancellations.begin(event.sender, requestId)
+    try {
+      throwIfArchiveAborted(scope.signal)
+      await awaitWithAbort(orchestrator.getEvents(id), scope.signal)
+      throwIfArchiveAborted(scope.signal)
+      const session = orchestrator.getSessionById(id)
+      if (session) {
+        const failed = !!session.taskState?.error
+        await awaitWithAbort(taskLifecycle.store.retry(session), scope.signal)
+        throwIfArchiveAborted(scope.signal)
+        if (failed) { await awaitWithAbort(taskLifecycle.inputAccepted(id), scope.signal); taskLifecycle.store.publish(session); orchestrator.publishTaskState(session) }
+      }
+      throwIfArchiveAborted(scope.signal)
+      return taskLifecycle.snapshot(id)
+    } finally { scope.end() }
+  })
+  handleUserSessionMutation(TASK_IPC.decide, async (event, id: string, input: TaskDecisionInput, requestId?: unknown) => {
+    const scope = taskActionCancellations.begin(event.sender, requestId)
+    try {
+      throwIfArchiveAborted(scope.signal)
+      await awaitWithAbort(orchestrator.getEvents(id), scope.signal)
+      throwIfArchiveAborted(scope.signal)
+      await awaitWithAbort(taskLifecycle.noteDecisions(id, orchestrator.taskDecisions(id)), scope.signal)
+      throwIfArchiveAborted(scope.signal)
+      return await taskLifecycle.decide(id, input, scope.signal)
+    } finally { scope.end() }
   })
   const taskDecisionResolver = new TaskDecisionResolver()
   handleUserSessionMutation(TASK_IPC.resolve, async (_event, id: string, input: TaskDecisionAnswer) => {
@@ -2503,13 +2979,13 @@ function registerIpc(): void {
     const input = JSON.stringify([role, saveGlobal])
     const prior = teamRoleReceipts.get(requestId)
     if (prior) { if (prior.input !== input) throw new Error('request_id_conflict'); return prior.role }
-    const prepared = prepareAgentRoleInput({ ...role, id: '' })
-    const entry = buildAgentRoleCatalog([prepared], agents)[0]
+    const prepared = teamMemberRole(prepareAgentRoleInput({ ...role, id: '' }))
+    const entry = buildAgentRoleCatalog([prepared], agents, true)[0]
     if (!entry?.executable) throw new Error(entry?.unavailableReason || 'role_unavailable')
-    if (saveGlobal) { roles.save(prepared); publishHandoffCatalog() }
-    teamRoleReceipts.set(requestId, { input, role: prepared })
+    if (saveGlobal) { roles.save(entry.role); publishHandoffCatalog() }
+    teamRoleReceipts.set(requestId, { input, role: entry.role })
     if (teamRoleReceipts.size > 1000) teamRoleReceipts.delete(teamRoleReceipts.keys().next().value!)
-    return prepared
+    return entry.role
   })
   teamHandle(TEAM_IPC.createProject, async (input: TeamCreateProjectInput) => {
     return runAppTaskCreation(input.taskRequestId, 'team', input, input.prompt, async (payload, registration) => {
@@ -2519,7 +2995,7 @@ function registerIpc(): void {
       if (input.taskScope) {
         if (input.taskScope.kind === 'requirement' && !isRequirementsEnabled()) throw new Error('需求功能已停用')
         await ensureRequirementOwnership()
-        const config = resolveTaskCreationScope({ agentId: '', workdir: '', projectId: input.spaceId, taskScope: input.taskScope }, id => requirements.get(id), id => !!projects.get(id))
+        const config = resolveTaskCreationScope({ agentId: '', workdir: '', projectId: input.spaceId, taskScope: input.taskScope }, id => requirements.get(id), id => !!projects.get(id), projectArchived)
         const { taskScope: _scope, ...plain } = input
         input = { ...plain, spaceId: config.projectId!, requirementId: config.requirementId }
       }
@@ -2539,10 +3015,22 @@ function registerIpc(): void {
     return teams.resume(id)
   })
   teamHandle(TEAM_IPC.archive, (id: string) => teams.archive(id))
-  teamHandle(TEAM_IPC.rename, (id: string, name: string) => teams.rename(id, name))
+  teamHandle(TEAM_IPC.rename, async (id: string, name: string) => {
+    const project = teams.store.project(id)
+    const leaderId = project.memberSessions[project.team.leaderMemberId]
+    const next = name.trim().slice(0, 80)
+    if (!next) throw new Error('invalid_project_name')
+    teams.rename(id, next)
+    await taskTitles.rename(leaderId, next)
+    return orchestrator.getSessionById(leaderId)
+  })
   teamHandle(TEAM_IPC.session, (id: string, memberId: string) => teams.memberSession(id, memberId))
   teamHandle(TEAM_IPC.respond, (id: string, interactionId: string, revision: number, answer: unknown) => teams.respond(id, interactionId, revision, answer))
   teamHandle(TEAM_IPC.artifact, (id: string, artifactId: string) => teams.artifact(id, artifactId))
+  teamHandle(TEAM_IPC.metrics, (id: string, options?: { forceRefresh?: boolean }) => teams.getProjectMetrics(id, options))
+  teamHandle(TEAM_IPC.metricsOverview, (options?: { range?: TeamMetricsOverviewRange; teamId?: string; forceRefresh?: boolean }) => teams.getMetricsOverview(options))
+  teamHandle(TEAM_IPC.board, (id: string) => teams.getBoard(id))
+  teamHandle(TEAM_IPC.boardDetail, (id: string, entryId: string, offset?: number) => teams.getBoardDetail(id, entryId, offset))
   ipcMain.handle(IPC.e2eEnabled, () => e2eEnabled)
   ipcMain.handle(IPC.e2eInjectEvents, (event, injected: UAEvent[]) => {
     if (!e2eEnabled || !Array.isArray(injected)) return false
@@ -2628,6 +3116,28 @@ function registerIpc(): void {
   ipcMain.handle(MCODE_IPC.install, async () => {
     const snapshot = await installMCode()
     await refreshDetectedAgent('mcode')
+    return snapshot
+  })
+  ipcMain.handle(STEPCODE_IPC.get, () => stepCodeSnapshot())
+  ipcMain.handle(STEPCODE_IPC.check, async (_event, input: StepCodeConnectionInput) => {
+    if (orchestrator.hasActiveAgentSessions('stepcode') || agentLifecycle.isUpdating('stepcode')) throw new Error('Step Code 有任务正在运行或正在更新，请结束后再修改连接')
+    const snapshot = await checkStepCodeConnection(input)
+    await refreshDetectedAgent('stepcode')
+    refreshStepCodeCredentialState()
+    return snapshot
+  })
+  ipcMain.handle(STEPCODE_IPC.signIn, async (_event, region: 'cn' | 'global') => {
+    if (orchestrator.hasActiveAgentSessions('stepcode') || agentLifecycle.isUpdating('stepcode')) throw new Error('Step Code 有任务正在运行或正在更新，请结束后再登录')
+    const snapshot = await signInStepCode(region, url => shell.openExternal(url))
+    await refreshDetectedAgent('stepcode')
+    refreshStepCodeCredentialState()
+    return snapshot
+  })
+  ipcMain.handle(STEPCODE_IPC.cancel, () => cancelStepCodeOperation())
+  ipcMain.handle(STEPCODE_IPC.reopen, () => reopenStepCodeSignIn())
+  ipcMain.handle(STEPCODE_IPC.install, async () => {
+    const snapshot = await installStepCode()
+    await refreshDetectedAgent('stepcode')
     return snapshot
   })
 
@@ -2828,7 +3338,7 @@ function registerIpc(): void {
   ipcMain.handle(IPC.capabilityMutationPlanRemove, (event, value: unknown) =>
     capabilitySyncIpc(event, () => {
       const input = value as { target?: unknown; selections?: unknown }
-      if (!input || !['codex', 'traex', 'qoder'].includes(String(input.target)) || !Array.isArray(input.selections) ||
+      if (!input || !['codex', 'traex', 'qoder', 'antigravity'].includes(String(input.target)) || !Array.isArray(input.selections) ||
           input.selections.length > 1000 || input.selections.some((id) => typeof id !== 'string')) throw new Error('invalid_selection')
       return capabilitySync.planRemoval(input.target as CapabilityProviderId, input.selections as string[]).then(publicCapabilityPlan)
     })
@@ -2893,6 +3403,22 @@ function registerIpc(): void {
     if (isQuitting) throw new Error('应用正在退出')
     await awaitSessionHydration()
     return personalAssistant.commands.openAppConversation()
+  })
+  ipcMain.handle(ASSISTANT_IPC.createAppTab, async (event, selection?: AssistantConversationSelection, requestId?: string) => {
+    assertTrustedCapabilitySyncIpc(event)
+    if (isQuitting) throw new Error('应用正在退出')
+    await awaitSessionHydration()
+    return personalAssistant.commands.createAppTab(selection, requestId)
+  })
+  ipcMain.handle(ASSISTANT_IPC.startAppTab, async (event, input: AssistantAppStartInput) => {
+    assertTrustedCapabilitySyncIpc(event)
+    if (isQuitting) throw new Error('应用正在退出')
+    await awaitSessionHydration()
+    return personalAssistant.commands.startAppTab(input)
+  })
+  handleUserSessionMutation(ASSISTANT_IPC.closeAppTab, async (_event, sessionId: string, options?: { createReplacement?: boolean }) => {
+    if (isQuitting) throw new Error('应用正在退出')
+    return personalAssistant.commands.closeAppTab(sessionId, options)
   })
   ipcMain.handle(ASSISTANT_IPC.feishu, event => { assertTrustedCapabilitySyncIpc(event); return assistantFeishuState() })
   ipcMain.handle(WEIXIN_IPC.state, event => { assertTrustedCapabilitySyncIpc(event); return assistantWeixinBridge.getState() })
@@ -3009,7 +3535,7 @@ function registerIpc(): void {
         const selection = parseNativeTurnSelectionRequest(value)
         return createWorkspaceSession(effectiveConfig, prompt, async (runtimeConfig, reservedSessionId) => {
           if (agentLifecycle.isUpdating(runtimeConfig.agentId)) throw new Error('agent_update_in_progress')
-          if (runtimeConfig.initializationTargetAgentId && (runtimeConfig.permissionMode !== 'ask' || runtimeConfig.initializationTargetAgentId === runtimeConfig.agentId)) {
+          if (runtimeConfig.initializationTargetAgentId && runtimeConfig.initializationTargetAgentId === runtimeConfig.agentId) {
             throw new Error('invalid_initialization_config')
           }
           const jobId = runtimeConfig.initializationTargetAgentId ? appSettings.beginInitialization(runtimeConfig.initializationTargetAgentId) : undefined
@@ -3143,8 +3669,12 @@ function registerIpc(): void {
   ipcMain.handle(REQUIREMENT_IPC.create, (event, input: RequirementInput) => {
     assertTrustedCapabilitySyncIpc(event)
     if (!isRequirementsEnabled()) throw new Error('需求功能已停用')
-    if (input?.projectId !== undefined && !projects.get(input.projectId)) throw new Error('所选空间不存在')
-    return requirements.create(input)
+    const assertCreateProject = (): void => {
+      if (input?.projectId !== undefined && !projects.get(input.projectId)) throw new Error('所选空间不存在')
+      if (input?.projectId !== undefined && projectArchived(input.projectId)) throw new Error('所选项目已归档，请重新选择')
+    }
+    assertCreateProject()
+    return requirements.create(input, assertCreateProject)
   })
   ipcMain.handle(REQUIREMENT_IPC.overview, (event, id: string, documentId?: string, query?: import('../shared/requirementTypes').RequirementOverviewQuery) => {
     assertTrustedCapabilitySyncIpc(event)
@@ -3186,14 +3716,22 @@ function registerIpc(): void {
     if (!isRequirementsEnabled()) throw new Error('需求功能已停用')
     await awaitSessionHydration()
     if (!patch || typeof patch !== 'object') throw new Error('需求更新无效')
-    if (patch.projectId !== undefined && !projects.get(patch.projectId)) throw new Error('所选空间不存在')
+    // Validate the FINAL state both upfront and inside the requirement index
+    // lock so a concurrent project archive cannot race a requirement restore.
+    const assertProjectAllowed = (current: Pick<import('../shared/requirementTypes').Requirement, 'projectId' | 'status'> | undefined): void => {
+      if (patch.projectId !== undefined && !projects.get(patch.projectId)) throw new Error('所选空间不存在')
+      const rejection = requirementProjectRejection({ current, patch, archived: projectArchived })
+      if (rejection === 'archived_project_binding') throw new Error('所选项目已归档，请重新选择')
+      if (rejection === 'archived_project_status') throw new Error('所属项目已归档，请先恢复项目或将需求换绑到未归档项目后再恢复')
+    }
+    assertProjectAllowed(requirements.get(id))
     const assertRenameIdle = (): void => {
       if (orchestrator.listSessions().some(s => s.config.requirementId === id && ['running', 'queued', 'awaiting-approval', 'cancelling'].includes(s.status))) {
         throw new Error('需求仍有运行中或排队中的会话，请结束后再改名')
       }
     }
     if (patch.name !== undefined) assertRenameIdle()
-    return requirements.update(id, patch, assertRenameIdle)
+    return requirements.update(id, patch, assertRenameIdle, assertProjectAllowed)
   })
   ipcMain.handle(REQUIREMENT_IPC.openDir, async (event, id: string) => {
     assertTrustedCapabilitySyncIpc(event)
@@ -3301,7 +3839,7 @@ function registerIpc(): void {
     assertTrustedCapabilitySyncIpc(event)
     assertWorktreeNotRemoving({ workdir: input.primaryDirectory })
     const project = projects.create(input)
-    publishHandoffCatalog()
+    publishProjectMutation()
     return project
   })
   ipcMain.handle(IPC.updateProject, async (event, id: string, input: ProjectInput): Promise<Project> => {
@@ -3322,7 +3860,7 @@ function registerIpc(): void {
     const updated = projects.update(id, input)
     const runtime = projects.resolveSessionConfig({ agentId: '', projectId: id, workdir: '' })
     orchestrator.reassignProject(id, runtime)
-    publishHandoffCatalog()
+    publishProjectMutation()
     return updated
   })
   ipcMain.handle(IPC.deleteProject, async (event, id: string): Promise<Project[]> => {
@@ -3347,8 +3885,31 @@ function registerIpc(): void {
     }
     await requirements.clearProjectBindings(id)
     projects.delete(id)
-    publishHandoffCatalog()
+    publishProjectMutation()
     return projects.list()
+  })
+  ipcMain.handle(IPC.setProjectArchived, async (event, id: string, archived: boolean): Promise<Project> => {
+    assertTrustedCapabilitySyncIpc(event)
+    if (typeof id !== 'string' || !id || typeof archived !== 'boolean') throw new Error('invalid_project_archive_request')
+    await awaitSessionHydration()
+    if (id === DEFAULT_PROJECT_ID) throw new Error('default_project_cannot_archive')
+    if (!projects.get(id)) throw new Error('project_not_found')
+    // Always settle legacy requirement ownership migration before any archive OR
+    // restore mutation so an in-flight startup migration can never finish after
+    // a restore and archive requirements under a restored project.
+    await ensureRequirementOwnership(true)
+    // Serialize per project: concurrent archive/unarchive calls must not
+    // interleave their two durable writes.
+    return projectArchiveQueue.run(id, async () => {
+      const { project } = await setProjectArchivedWithCascade({
+        project: (projectId) => projects.get(projectId),
+        setArchived: (projectId, next) => projects.setArchived(projectId, next),
+        archiveRequirements: (projectId) => requirements.archiveByProjects(() => projectArchived(projectId) ? [projectId] : [])
+      }, id, archived)
+      // Notifications run strictly after the transaction committed.
+      publishProjectMutation()
+      return project
+    })
   })
   ipcMain.handle(IPC.listQueues, async () => {
     await awaitSessionHydration()
@@ -3472,10 +4033,20 @@ function registerIpc(): void {
   })
 
   // G2-4: archive / unarchive / permanently delete a session.
-  handleUserSessionMutation(IPC.archiveSession, async (_e, sessionId: string) => {
-    await awaitSessionHydration()
-    if (orchestrator.getSessionById(sessionId)?.teamBinding) { const binding = teams.binding(sessionId); if (!binding.leader) throw new Error('team_member_read_only'); await teams.archive(binding.p.id); return orchestrator.getSessionById(sessionId) }
-    return orchestrator.setArchived(sessionId, true)
+  handleUserSessionMutation(IPC.archiveSession, async (event, sessionId: string, requestId?: unknown) => {
+    const scope = taskActionCancellations.begin(event.sender, requestId)
+    try {
+      throwIfArchiveAborted(scope.signal)
+      await awaitWithAbort(awaitSessionHydration(), scope.signal)
+      throwIfArchiveAborted(scope.signal)
+      if (orchestrator.getSessionById(sessionId)?.teamBinding) {
+        const binding = teams.binding(sessionId)
+        if (!binding.leader) throw new Error('team_member_read_only')
+        await teams.archive(binding.p.id, true, scope.signal)
+        return orchestrator.getSessionById(sessionId)
+      }
+      return await orchestrator.setArchived(sessionId, true, undefined, scope.signal)
+    } finally { scope.end() }
   })
   handleUserSessionMutation(IPC.unarchiveSession, async (_e, sessionId: string) => {
     await awaitSessionHydration()
@@ -3488,7 +4059,16 @@ function registerIpc(): void {
   // 需求4: rename + pin/unpin a session.
   handleUserSessionMutation(IPC.renameSession, async (_e, sessionId: string, title: string) => {
     await awaitSessionHydration()
-    if (orchestrator.getSessionById(sessionId)?.teamBinding) { const binding = teams.binding(sessionId); if (!binding.leader) throw new Error('team_member_read_only'); teams.rename(binding.p.id, title); return orchestrator.getSessionById(sessionId) }
+    if (orchestrator.getSessionById(sessionId)?.teamBinding) {
+      const binding = teams.binding(sessionId)
+      if (!binding.leader) throw new Error('team_member_read_only')
+      const leaderId = binding.p.memberSessions[binding.p.team.leaderMemberId]
+      const next = title.trim().slice(0, 80)
+      if (!next) return orchestrator.getSessionById(leaderId)
+      teams.rename(binding.p.id, next)
+      await taskTitles.rename(leaderId, next)
+      return orchestrator.getSessionById(leaderId)
+    }
     const session = orchestrator.getSessionById(sessionId)
     if (session && isTaskTitleEligible(session) && !session.readOnly) { await taskTitles.rename(sessionId, title); return session }
     return orchestrator.renameSession(sessionId, title)
@@ -3505,6 +4085,15 @@ function registerIpc(): void {
       return orchestrator.updateSessionConfig(sessionId, patch)
     }
   )
+
+  handleUserSessionMutation(IPC.providerSwitchPreflight, async (_e, sessionId: string, patch: Partial<SessionConfig>) => {
+    await awaitSessionAgentReady(sessionId)
+    return orchestrator.providerSwitchPreflight(sessionId, patch)
+  })
+  handleUserSessionMutation(IPC.providerSwitchExecute, async (_e, sessionId: string, patch: Partial<SessionConfig>) => {
+    await awaitSessionAgentReady(sessionId)
+    return orchestrator.providerSwitchWithSummary(sessionId, patch)
+  })
 
   handleUserSessionMutation(IPC.respondRequest, async (_e, sessionId: string, requestId: string, answer: unknown) => {
     // 需求3 验证：contextBridge 把 window.uniagent 冻结，渲染层无法劫持 respondRequest
@@ -3652,7 +4241,7 @@ function registerIpc(): void {
     publishHandoffCatalog()
     return res
   })
-  ipcMain.handle(IPC.listRoles, () => buildAgentRoleCatalog(projectRoles(), agents))
+  ipcMain.handle(IPC.listRoles, (_e, teamScope?: boolean) => buildAgentRoleCatalog(projectRoles(), agents, teamScope === true))
   ipcMain.handle(IPC.saveRole, (_e, role: AgentRole) => saveUniAgentRole(role))
   ipcMain.handle(IPC.deleteRole, (_e, id: string) => deleteUniAgentRole(id))
   // Doc11: self-test the injected handoff MCP server (used by the CDP harness to
@@ -4179,6 +4768,16 @@ function registerIpc(): void {
     return runAppUpdateCheck(force === true)
   })
   
+  ipcMain.handle(PLAN_QUOTA_IPC.get, (event, ...args: unknown[]) => {
+    assertTrustedCapabilitySyncIpc(event)
+    if (args.length) throw new Error('invalid_plan_quota_request')
+    return planQuota.get(appSettings.get().planQuota ?? DEFAULT_PLAN_QUOTA_CONFIG)
+  })
+  ipcMain.handle(PLAN_QUOTA_IPC.refresh, (event, ...args: unknown[]) => {
+    assertTrustedCapabilitySyncIpc(event)
+    if (args.length) throw new Error('invalid_plan_quota_request')
+    return planQuota.refresh(appSettings.get().planQuota ?? DEFAULT_PLAN_QUOTA_CONFIG)
+  })
   ipcMain.handle(IPC.getNativeTokenUsage, async (event, query: KabooUsageQuery): Promise<KabooProfileResult> => {
     assertTrustedCapabilitySyncIpc(event)
     // Native usage reads real on-disk agent history; the e2e harness isolates HOME
@@ -4217,6 +4816,7 @@ function registerIpc(): void {
     const codex = agents.find(agent => agent.id === 'codex' && agent.installed !== false)
     if (!codex) return null
     const snapshot = await refreshCodexRateLimits(codex.bin)
+    agentQuota.remember('codex', snapshot, agents)
     mainWindow?.webContents.send(IPC.codexRateLimitsChanged, snapshot)
     return snapshot
   })
@@ -4238,9 +4838,14 @@ function registerIpc(): void {
     if (typeof agentId !== 'string' || !agentId || agentId.length > 512 || typeof force !== 'boolean' || providerId !== undefined && (typeof providerId !== 'string' || !providerId || providerId.length > 512)) throw new Error('invalid_agent_quota_request')
     await startupProtocolSettled?.catch(() => {})
     if (isQuitting) return null
-    const enabled: readonly string[] = appSettings.get().enabledAgentIds ?? DEFAULT_ENABLED_AGENT_IDS
-    const agent = agents.find(agent => agent.id === agentId && agent.installed !== false && agent.lifecycle?.availability === 'available' && enabled.includes(agent.id))
+    const agent = quotaEligibleAgents().find(item => item.id === agentId)
     return agent ? agentQuota.get(agent, force, providerId as string | undefined) : null
+  })
+  ipcMain.handle(IPC.getCachedAgentQuotas, async (event, providerId: unknown = undefined) => {
+    assertTrustedCapabilitySyncIpc(event)
+    if (providerId !== undefined && (typeof providerId !== 'string' || !providerId || providerId.length > 512)) throw new Error('invalid_agent_quota_request')
+    if (isQuitting) return []
+    return agentQuota.getCachedSnapshots(quotaEligibleAgents(), providerId as string | undefined)
   })
   ipcMain.handle(ZCODE_IPC.quota, async (event, force: unknown = false, providerId: unknown = undefined) => {
     assertTrustedCapabilitySyncIpc(event)
@@ -4490,6 +5095,9 @@ const handoffSessions = new Map<string, string>()
 // session we flagged with `waitingForHandoff`. Consumed at terminal state to
 // clear the caller's "等待中" status line.
 const handoffCallers = new Map<string, string>()
+// taskId → first line of the dispatched prompt, so a poll-driven「等待」line can
+// name the task even when the caller is not the session that created it.
+const handoffLabels = new Map<string, string>()
 // session id → MCP stop requests waiting for the provider to acknowledge the
 // hard interrupt. Their cards are emitted only after a real terminal status.
 const handoffStops = new Map<string, { id: string; taskId: string }[]>()
@@ -4512,6 +5120,73 @@ setInterval(() => {
 function firstLine(text: string): string {
   const line = (text || '').split('\n').map((s) => s.trim()).find(Boolean) || '任务'
   return line.length > 40 ? line.slice(0, 39) + '…' : line
+}
+
+/**
+ * Publish a confirmed create/followup milestone into the CALLER's event stream.
+ *
+ * ACP clients never forward the MCP reply text (Antigravity completes a successful
+ * tools/call with `content: null`), so the renderer cannot learn the task id from
+ * the tool result. The main process already knows it, and `handoff_end` proves this
+ * channel works for every provider — `handoff_start` is its counterpart.
+ */
+function recordHandoffStartNotice(input: {
+  callerSessionId?: string
+  taskId: string
+  targetSessionId: string
+  agentId?: string
+  agentName?: string
+  roleName?: string
+  followup?: boolean
+  prompt: string
+}): void {
+  if (!input.callerSessionId) return
+  const caller = orchestrator.getSessionById(input.callerSessionId)
+  if (!caller || caller.id === input.targetSessionId) return
+  handoffLabels.set(input.taskId, firstLine(input.prompt))
+  const followup = input.followup === true
+  void orchestrator.recordHandoffNotice({
+    sessionId: caller.id,
+    seq: 0,
+    ts: Date.now(),
+    type: 'system_notice',
+    state: 'success',
+    payload: {
+      id: `handoff-start:${input.taskId}`,
+      kind: 'handoff_start',
+      taskId: input.taskId,
+      targetSessionId: input.targetSessionId,
+      agentId: input.agentId,
+      agentName: input.agentName,
+      ...(input.roleName ? { roleName: input.roleName } : {}),
+      followup,
+      delivery: followup ? 'delivered' : 'started',
+      prompt: firstLine(input.prompt)
+    }
+  }).catch(error => recordRuntime('handoff', 'handoff_start_event_failed', error))
+}
+
+/**
+ * A poll-driven wait (`uniagent_task(action=get, wait=true)`) never passed through
+ * the create/followup branches, so the caller was never flagged. The MCP server now
+ * announces each observe window here; the terminal statusChange clears it again.
+ */
+function materializeHandoffObserve(req: HandoffObserveReq): void {
+  if (req.active !== true) return
+  const caller = req.callerSessionId ? orchestrator.getSessionById(req.callerSessionId) : undefined
+  if (!caller || !req.taskId) return
+  const targetSessionId = handoffSessions.get(req.taskId) || ''
+  const target = targetSessionId ? orchestrator.getSessionById(targetSessionId) : undefined
+  const agentId = target?.config.agentId
+  caller.waitingForHandoff = {
+    handoffId: req.taskId,
+    awaitedSessionId: target?.id || '',
+    agentId: agentId || '',
+    agentName: agents.find((candidate) => candidate.id === agentId)?.name || agentId || '任务',
+    label: handoffLabels.get(req.taskId) || '任务'
+  }
+  handoffCallers.set(req.taskId, caller.id)
+  mainWindow?.webContents.send(IPC.sessionUpdated, { session: caller, hasLiveStreamer: false })
 }
 
 function handoffTargetMetadata(session?: Session): Pick<import('./handoff').HandoffResult, 'targetAgent'> {
@@ -4583,8 +5258,15 @@ function materializeHandoffStop(req: HandoffStopReq): void {
 }
 
 function materializeHandoff(req: HandoffInboxReq): void {
-  if (orchestrator.getSessionById(req.callerSessionId || '')?.teamBinding || orchestrator.getSessionById(req.targetSessionId || '')?.teamBinding) {
-    if (req.id) writeHandoffResult(req.id, { status: 'error', text: 'team_session_requires_team_tools', sessionId: req.targetSessionId || '' })
+  // Only some inbox variants carry a target session; team ownership still has
+  // to be rejected before any variant-specific work happens.
+  const targetSessionId = 'targetSessionId' in req && typeof req.targetSessionId === 'string' ? req.targetSessionId : ''
+  if (orchestrator.getSessionById(req.callerSessionId || '')?.teamBinding || orchestrator.getSessionById(targetSessionId)?.teamBinding) {
+    if (req.id) writeHandoffResult(req.id, { status: 'error', text: 'team_session_requires_team_tools', sessionId: targetSessionId })
+    return
+  }
+  if (req.action === 'observe') {
+    materializeHandoffObserve(req)
     return
   }
   if (req.action === 'stop') {
@@ -4672,7 +5354,17 @@ function materializeHandoff(req: HandoffInboxReq): void {
           text: handoffTaskStore.latestReply(req.id!) ?? orchestrator.latestAgentMessageText(target.id),
           sessionId: target.id,
           ...handoffTargetMetadata(target),
-          delivery: 'delivered'
+          delivery: 'delivered',
+          label: firstLine(req.prompt)
+        })
+        recordHandoffStartNotice({
+          callerSessionId: req.callerSessionId,
+          taskId: req.id!,
+          targetSessionId: target.id,
+          agentId: target.config.agentId,
+          agentName: agent?.name,
+          followup: true,
+          prompt: req.prompt
         })
       }).catch((error) => {
         if (req.id && handoffWaits.get(target.id) === req.id) handoffWaits.delete(target.id)
@@ -4712,7 +5404,12 @@ function materializeHandoff(req: HandoffInboxReq): void {
         callerSessionWorkdir: callerSession?.config.workdir,
         callerWorkdir: req.callerWorkdir
       })
-      const session = orchestrator.createSession({ ...config, requirementId: callerSession?.config.requirementId }, req.prompt, undefined, {
+      // Resolve the FINAL target (fixed role project or caller fallback) before
+      // creating anything, then apply the same archived-project/requirement guard
+      // as the plain handoff path.
+      const roleTarget = resolveSessionConfig({ ...config, requirementId: callerSession?.config.requirementId }, true)
+      assertHandoffTargetAvailable(roleTarget, { project: (projectId) => projects.get(projectId), requirement: (requirementId) => requirements.get(requirementId) })
+      const session = orchestrator.createSession(roleTarget, req.prompt, undefined, {
         handoffId: req.id,
         handoffWaiting: waiting
       })
@@ -4723,7 +5420,17 @@ function materializeHandoff(req: HandoffInboxReq): void {
           text: handoffTaskStore.latestReply(req.id) ?? orchestrator.latestAgentMessageText(session.id),
           sessionId: session.id,
           ...handoffTargetMetadata(session),
-          delivery: 'started'
+          delivery: 'started',
+          label: firstLine(req.prompt)
+        })
+        recordHandoffStartNotice({
+          callerSessionId: req.callerSessionId,
+          taskId: req.id,
+          targetSessionId: session.id,
+          agentId: agent.id,
+          agentName: agent.name,
+          roleName: config.roleSnapshot?.name,
+          prompt: req.prompt
         })
       }
       if (waiting && req.id && req.callerSessionId) {
@@ -4757,10 +5464,8 @@ function materializeHandoff(req: HandoffInboxReq): void {
     const parts = [preset?.prompt?.trim(), req.prompt.trim()].filter(Boolean)
     const prompt = parts.join('\n\n')
 
-    const modes = agent.capabilities.permissionModes
     const wantPerm = req.permission || preset?.permissionMode
-    const permissionMode =
-      wantPerm && modes.some((m) => m.id === wantPerm) ? wantPerm : modes[0]?.id || 'read-only'
+    const permissionMode = resolveAgentPermission(agent, wantPerm)
 
     const model = agent.capabilities.modelSelect
       ? req.model || preset?.model || agent.defaultModel || agent.models[0]?.id
@@ -4781,7 +5486,9 @@ function materializeHandoff(req: HandoffInboxReq): void {
     // 需求5 — a wait=true handoff blocks its caller until this session ends. Mark
     // the session so the sidebar shows a clickable「等待中」badge, and record the
     // handoff id so the terminal statusChange writes the result回传 file.
-    const session = orchestrator.createSession(resolveSessionConfig({ ...config, requirementId: req.callerSessionId ? orchestrator.getSessionById(req.callerSessionId)?.config.requirementId : undefined }, true), prompt, undefined, {
+    const targetConfig = resolveSessionConfig({ ...config, requirementId: req.callerSessionId ? orchestrator.getSessionById(req.callerSessionId)?.config.requirementId : undefined }, true)
+    assertHandoffTargetAvailable(targetConfig, { project: (projectId) => projects.get(projectId), requirement: (requirementId) => requirements.get(requirementId) })
+    const session = orchestrator.createSession(targetConfig, prompt, undefined, {
       handoffId: req.id,
       handoffWaiting: waiting
     })
@@ -4792,7 +5499,17 @@ function materializeHandoff(req: HandoffInboxReq): void {
         text: handoffTaskStore.latestReply(req.id) ?? orchestrator.latestAgentMessageText(session.id),
         sessionId: session.id,
         ...handoffTargetMetadata(session),
-        delivery: 'started'
+        delivery: 'started',
+        label: firstLine(req.prompt)
+      })
+      recordHandoffStartNotice({
+        callerSessionId: req.callerSessionId,
+        taskId: req.id,
+        targetSessionId: session.id,
+        agentId: agent.id,
+        agentName: agent.name,
+        roleName: session.config.roleSnapshot?.name,
+        prompt: req.prompt
       })
     }
     // Fix#4 — attribute a wait=true handoff back to its issuing (caller) session so
@@ -4906,11 +5623,21 @@ app.whenReady().then(() => {
   }))
   void restoreSessionAttention().catch(error => recordRuntime('session', 'attention_restore_failed', error))
   void startupSessionHydration.then(async () => {
+    // Repair any half-archive left by a crash between the project and
+    // requirement writes, and archive legacy requirements newly inferred to
+    // belong to an archived project. Runs even when the feature is off.
+    await ensureRequirementOwnership(true).catch(error => recordRuntime('requirement', 'ownership_migration_failed', error, 'warn'))
+    await reconcileRequirementsWithArchivedProjects()
     if (!isRequirementsEnabled()) return
+    const requirementsById = new Map(requirements.list().map(requirement => [requirement.id, requirement]))
     for (const session of orchestrator.listSessions()) {
       const id = session.config.requirementId
-      if (!id) continue
-      try { if (await requirements.recoverSession(id, session.id)) requirementDistiller.schedule(id, session.id) }
+      if (!id || !shouldRecoverRequirementSession(session, requirementsById.get(id))) continue
+      try {
+        if (await requirements.recoverSession(id, session.id, { sessionUpdatedAt: session.updatedAt ?? session.createdAt })) {
+          requirementDistiller.schedule(id, session.id)
+        }
+      }
       catch (error) {
         recordRuntime('agent', 'requirement_recovery_failed', error, 'warn', session.id)
         await requirements.setBackgroundStatus(id, { status: 'failed', reason: '来源恢复未完成，现有快照可能尚未包含最近输入' }).catch(() => {})
@@ -4918,7 +5645,9 @@ app.whenReady().then(() => {
     }
     const curation = appSettings.get().requirementCuration
     if (curation?.enabled && curation.agentId) await awaitAgentReady(curation.agentId)
-    for (const requirement of requirements.list()) await requirementDistiller.resume(requirement.id)
+    for (const requirement of requirements.list()) {
+      if (requirement.status !== 'archived') await requirementDistiller.resume(requirement.id)
+    }
   }).finally(() => { requirementRecoveryPending = false }).catch(() => {})
   // Make the handoff endpoint available early; its inbox is drained only after
   // Agent discovery, when queued tasks can be routed safely. Keep this failure
@@ -4964,22 +5693,19 @@ app.whenReady().then(() => {
         .filter(agent => agent.lifecycle?.detectionStatus !== 'detecting' || agent.lifecycle.availability === 'available')
       orchestrator.migrateLegacyPlanSessions()
       orchestrator.reconcileAgentConfigs()
-      void personalAssistant.enforceAgentSupport(agents)
-        .then(detached => { for (const id of detached) assistantFeishuThreads.remove(id) })
-        .catch(error => recordRuntime('personal-assistant', 'assistant_agent_support_failed', error, 'warn'))
       const readyCoreIds = new Set(agents.filter((agent) =>
-        agent.id !== 'grok' && agent.id !== 'kimi' && agent.id !== 'deepseek' && agent.id !== 'mcode' && agent.id !== 'nika' && agent.lifecycle?.availability === 'available'
+        agent.id !== 'grok' && agent.id !== 'kimi' && agent.id !== 'deepseek' && agent.id !== 'mcode' && agent.id !== 'stepcode' && agent.id !== 'nika' && agent.lifecycle?.availability === 'available'
       ).map((agent) => agent.id))
       // Register recovered FIFO tails before releasing core IPC callers.
       orchestrator.resumePendingQueues(readyCoreIds)
       for (const job of appSettings.pendingInitializations()) {
-        if (job.targetAgentId === 'grok' || job.targetAgentId === 'kimi' || job.targetAgentId === 'deepseek' || job.targetAgentId === 'mcode' || job.targetAgentId === 'nika') continue
+        if (job.targetAgentId === 'grok' || job.targetAgentId === 'kimi' || job.targetAgentId === 'deepseek' || job.targetAgentId === 'mcode' || job.targetAgentId === 'stepcode' || job.targetAgentId === 'nika') continue
         const session = job.sessionId ? orchestrator.listSessions().find((item) => item.id === job.sessionId) : undefined
         if (!session || ['idle', 'error', 'cancelled', 'archived'].includes(session.status)) {
           appSettings.settleInitialization(job.id, agents.find((agent) => agent.id === job.targetAgentId)?.lifecycle?.availability === 'available')
         }
       }
-      void reconcilePricing(agents.flatMap((agent) => agent.models.map((model) => model.id)))
+      void reconcilePricing(agents.flatMap((agent) => agent.models.map((model) => ({ id: model.id, label: model.label }))))
       publishHandoffCatalog()
       mainWindow?.webContents.send(IPC.lifecycleProgress, {
         agentId: '*',
@@ -5013,18 +5739,19 @@ app.whenReady().then(() => {
   startupProtocolSettled = Promise.all([startupSessionHydration, protocolResult])
     .then(([, result]) => {
       agents = agentLifecycle.snapshot().length ? agentLifecycle.snapshot() : result.snapshot
+      orchestrator.reconcileAgentConfigs()
       const readyProtocolIds = new Set(agents.filter((agent) =>
-        (agent.id === 'grok' || agent.id === 'kimi' || agent.id === 'deepseek' || agent.id === 'mcode' || agent.id === 'nika') && agent.lifecycle?.availability === 'available'
+        (agent.id === 'grok' || agent.id === 'kimi' || agent.id === 'deepseek' || agent.id === 'mcode' || agent.id === 'stepcode' || agent.id === 'nika') && agent.lifecycle?.availability === 'available'
       ).map((agent) => agent.id))
       orchestrator.resumePendingQueues(readyProtocolIds)
       for (const job of appSettings.pendingInitializations()) {
-        if (job.targetAgentId !== 'grok' && job.targetAgentId !== 'kimi' && job.targetAgentId !== 'deepseek' && job.targetAgentId !== 'mcode' && job.targetAgentId !== 'nika') continue
+        if (job.targetAgentId !== 'grok' && job.targetAgentId !== 'kimi' && job.targetAgentId !== 'deepseek' && job.targetAgentId !== 'mcode' && job.targetAgentId !== 'stepcode' && job.targetAgentId !== 'nika') continue
         const session = job.sessionId ? orchestrator.listSessions().find((item) => item.id === job.sessionId) : undefined
         if (!session || ['idle', 'error', 'cancelled', 'archived'].includes(session.status)) {
           appSettings.settleInitialization(job.id, readyProtocolIds.has(job.targetAgentId))
         }
       }
-      void reconcilePricing(agents.flatMap((agent) => agent.models.map((model) => model.id)))
+      void reconcilePricing(agents.flatMap((agent) => agent.models.map((model) => ({ id: model.id, label: model.label }))))
       publishHandoffCatalog()
       mainWindow?.webContents.send(IPC.lifecycleProgress, result.error ? {
         agentId: '*',
@@ -5038,6 +5765,9 @@ app.whenReady().then(() => {
       return agents
     })
 
+  void Promise.all([startupCoreReady, startupProtocolSettled]).then(() => personalAssistant.enforceAgentSupport(agents))
+    .then(detached => { for (const id of detached) assistantFeishuThreads.remove(id) })
+    .catch(error => recordRuntime('personal-assistant', 'assistant_agent_support_failed', error, 'warn'))
   void Promise.allSettled([startupCoreReady, startupProtocolSettled, capabilityRecoveryFlight]).then(() => cloudMonitor.start())
   void Promise.all([startupCoreReady, startupProtocolSettled, capabilityRecoveryFlight]).then(() => {
     startupTimings.initializedMs = Math.round(process.uptime() * 1000)
@@ -5055,7 +5785,13 @@ app.whenReady().then(() => {
     .then(() => {
       watchHandoffInbox(materializeHandoff)
       watchContextInbox(currentAssistantContext)
-      watchAutomationInbox(createNativeAutomation)
+      watchAutomationInbox({
+        list: async () => { await awaitSessionHydration(); return nativeAutomations.list() },
+        get: async (id) => { await awaitSessionHydration(); return nativeAutomations.get(id) },
+        create: createNativeAutomation,
+        update: updateNativeAutomation,
+        delete: deleteNativeAutomation
+      })
       watchFeishuSendInbox(sendMcpPayloadToFeishu)
       watchTeamInbox((req, signal) => teams.handleTool(req.token, req.tool, req.args, signal))
     })
@@ -5092,6 +5828,14 @@ app.whenReady().then(() => {
     if (e2eEnabled) return
     void agentUpdateStatusChecker.run().catch(() => { /* 后台检查失败不影响其它功能 */ })
   }).catch(() => { /* startup readiness failure is already surfaced above */ })
+  void startupProtocolSettled.then(() => {
+    if (e2eEnabled || isQuitting) return
+    quotaWarmUpTimer = setTimeout(() => {
+      quotaWarmUpTimer = undefined
+      if (!isQuitting) void agentQuota.warmUp(quotaEligibleAgents()).catch(() => {})
+    }, 1_500)
+    quotaWarmUpTimer.unref?.()
+  }).catch(() => {})
   void recovery.catch(() => {
     mainWindow?.webContents.send(IPC.lifecycleProgress, {
       agentId: '*', phase: 'failed', message: '能力恢复失败；同步功能暂不可用'
@@ -5140,9 +5884,10 @@ app.on('before-quit', (event) => {
   appQuitPending = true
   requirementDistiller.dispose()
   isQuitting = true
+  sessionStore.flush()
   detailWindow.close()
   worktreeArchive.close()
-  const restartClosing = Promise.allSettled([appRestart.close(), comments.close(), taskLifecycle.store.flush(), taskTitles.close(), taskTitleTrials.close(), quickReplies.close(), taskTitleRuntime.close(), router.close(), sessionAttentionStore.flush()]).then(() => taskGenerationConversations.close())
+  const restartClosing = Promise.allSettled([appRestart.close(), comments.close(), taskLifecycle.store.flush(), taskTitles.close(), taskTitleTrials.close(), quickReplies.close(), taskTitleRuntime.close(), router.close(), sessionAttentionStore.flush(), teams.flushMetrics()]).then(() => taskGenerationConversations.close())
   const acpClosing = closeACPConnections().catch(error => recordRuntime('acp', 'shutdown_failed', error, 'warn'))
   configurePreventSleep(false)
   assistantFeishuInstaller?.cancel()
@@ -5151,16 +5896,26 @@ app.on('before-quit', (event) => {
   idleAgentUpdater.stop()
   teams.close()
   if (appUpdateTimer) clearInterval(appUpdateTimer)
+  if (quotaWarmUpTimer) {
+    clearTimeout(quotaWarmUpTimer)
+    quotaWarmUpTimer = undefined
+  }
   stopRequirementInbox?.()
   handoffTaskStore.close()
   handoffWaits.clear()
   
   orchestrator.disposeAll()
   uiEvents.flush()
+  diagnostics.flush()
   feishuBridge.dispose()
   assistantFeishuBridge.dispose()
   const weixinClosing = assistantWeixinBridge.close()
   // Electron does not await before-quit promises. Restore Codex configuration
   // and clean up only the helpers owned by this application before exiting.
-  void Promise.allSettled([restartClosing, acpClosing, weixinClosing, modelSources.close(),  cliAgentSetup.close(), cancelMCodeOperation(),  zcodeInstallation.cancel(), assistantFeishuInstallFlight?.catch(() => {}), sessionFeishuInstallFlight?.catch(() => {}), uniagentManagement.close(), personalAssistant.close(), kimiOnboarding.close(), closeKimiLoginAttempts(), closeKimiWebServices(), closeDeepSeekHost(), codexSources.close(), closeClaudeSourceRuntimes(), grokQuota.close(), agentQuota.close(), orchestrator.closeZCodeRuntime(), orchestrator.closeSessionLogs(), performanceMonitor?.close(), cloudMonitor.close()]).finally(() => { appQuitReady = true; app.quit() })
+  void Promise.allSettled([restartClosing, acpClosing, weixinClosing, closeAntigravityHistoryWorker(), modelSources.close(),  cliAgentSetup.close(), cancelMCodeOperation(), cancelStepCodeOperation(),  zcodeInstallation.cancel(), assistantFeishuInstallFlight?.catch(() => {}), sessionFeishuInstallFlight?.catch(() => {}), uniagentManagement.close(), personalAssistant.close(), kimiOnboarding.close(), closeKimiLoginAttempts(), closeKimiWebServices(), closeDeepSeekHost(), codexSources.close(), closeClaudeSourceRuntimes(), grokQuota.close(), agentQuota.close().finally(() => planQuota.close()), orchestrator.closeZCodeRuntime(), orchestrator.disposeAllAndWait(), orchestrator.closeSessionLogs(), performanceMonitor?.close(), cloudMonitor.close()]).finally(() => {
+    // Shutdown handlers may still change session metadata (canceled recovery, interruption);
+    // flush once more after all of them settle, before the process exits.
+    sessionStore.flush()
+    appQuitReady = true; app.quit()
+  })
 })

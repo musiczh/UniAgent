@@ -35,6 +35,9 @@ export type PreviewMarkdownPart =
   | { mermaid: string }
 
 const ATTACHMENT_IMAGE = new RegExp('^attachment://([^/?#]+)(?:[?#].*)?$', 'i')
+// Keep quote matching in prose so it cannot consume a delimiter inside code, links or HTML.
+const INLINE_COMPATIBILITY = /(?<!\$)\$\\(?:rightarrow|to)\$(?!\$)|(?<!\*)\*\*[ \t]*(「[^」*`\[<\r\n]+」)[ \t]*\*\*(?!\*)/
+const LEADING_INLINE_COMPATIBILITY = new RegExp(`^(?:${INLINE_COMPATIBILITY.source})`)
 
 /** UniAgent has no attachment:// registry; map image-only references to the
  * conventional mockup directory in the current project instead. */
@@ -110,6 +113,23 @@ export function parsePreviewMarkdown(text: string): PreviewMarkdownPart[] {
       }
     },
     extensions: [{
+      name: 'inlineCompatibility',
+      level: 'inline',
+      start(source) {
+        return source.search(INLINE_COMPATIBILITY)
+      },
+      tokenizer(source, tokens) {
+        if (this.lexer.state.inRawBlock) return
+        const match = LEADING_INLINE_COMPATIBILITY.exec(source)
+        if (!match) return
+        const [raw, quotedText] = match
+        // The lexer passes a slice, so also check the preceding delimiter outside it.
+        if (tokens.at(-1)?.raw.endsWith(raw[0])) return
+        return quotedText
+          ? { type: 'strong', raw, text: quotedText, tokens: this.lexer.inlineTokens(quotedText) }
+          : { type: 'text', raw, text: '→' }
+      },
+    }, {
       name: 'htmlPreview',
       level: 'block',
       start(source) {

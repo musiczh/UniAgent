@@ -16,6 +16,29 @@ export function isKimiWebServiceFailure(error: unknown): error is KimiWebError {
     || error.kind === 'http' && (error.code || 0) >= 500)
 }
 
+/** KAP 1.0.0 replaced `backend: "v2"` with `kimi_agent_protocol_version`; both identify the official host. */
+export function isValidKimiWebServerMeta(meta: unknown): boolean {
+  return isObject(meta) && meta.dangerous_bypass_auth === false &&
+    (meta.backend === 'v2' ||
+      typeof meta.kimi_agent_protocol_version === 'string' && meta.kimi_agent_protocol_version.length > 0)
+}
+
+/**
+ * KAP 1.0.0 dropped the REST `/goal` and `/tasks` reads, so either the goal endpoint
+ * or the turns endpoint must exist to prove the official protocol is present.
+ */
+export function assertKimiWebOpenApi(spec: Record<string, any>): void {
+  const paths = isObject(spec?.paths) ? spec.paths as Record<string, any> : {}
+  const has = (path: string, method: string): boolean => !!paths[path]?.[method]
+  for (const [path, method] of [
+    ['/api/v1/sessions/{session_id}/profile', 'post'],
+    ['/api/v1/sessions/{session_id}/prompts', 'post'],
+    ['/api/v1/sessions/{session_id}/prompts/{tail}', 'post']
+  ] as const) if (!has(path, method)) throw new KimiWebError('official_api_unsupported')
+  if (!has('/api/v1/sessions/{session_id}/goal', 'get') &&
+    !has('/api/v1/sessions/{session_id}/agents/{agent_id}/turns', 'get')) throw new KimiWebError('official_api_unsupported')
+}
+
 export interface KimiWebFrame {
   type: string
   session_id?: string
@@ -42,6 +65,11 @@ export class KimiWebTransport {
   onFailure?: (error: KimiWebError) => Promise<boolean>
   transcriptProtocol = false
   turnsProtocol = false
+  fileUpload = false
+  goalEndpoint = true
+  tasksEndpoint = true
+  batchPromptSteer = false
+  sessionCancelAction = false
   private readonly origin: string
   private readonly token: string
   readonly timeoutMs: number
@@ -60,11 +88,16 @@ export class KimiWebTransport {
   }
 
   async request<T = unknown>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown, acceptedCodes: readonly number[] = [0]): Promise<T> {
-    const session = method === 'GET' && this.transcriptProtocol && path.match(/^\/api\/v1\/sessions\/([^/]+)\/(status|snapshot)$/)
-    if (session) {
+    const session = method === 'GET' && this.transcriptProtocol && path.match(/^\/api\/v1\/sessions\/([^/]+)\/(status|snapshot|goal|tasks)$/)
+    // KAP 1.0.0 removed the REST goal/tasks reads; the state stream carries both.
+    const streamBacked = !!session && (session[2] === 'status' || session[2] === 'snapshot' ||
+      (session[2] === 'goal' && !this.goalEndpoint) || (session[2] === 'tasks' && !this.tasksEndpoint))
+    if (session && streamBacked) {
       try {
         const stream = await this.stateStream(decodeURIComponent(session[1]))
         await stream.refreshState()
+        if (session[2] === 'goal') return stream.state!.goal() as T
+        if (session[2] === 'tasks') return { items: stream.state!.tasks() } as T
         return (session[2] === 'status' ? stream.state!.status() : stream.state!.snapshot()) as T
       } catch (error) {
         if (error instanceof KimiWebError) error.recovered = await this.recoverFailure(error)
@@ -72,9 +105,22 @@ export class KimiWebTransport {
       }
     }
     const value = await this.fetchJson(method, path, body)
-    if (!isObject(value) || !Number.isInteger(value.code) || !Object.hasOwn(value, 'data')) throw new KimiWebError('protocol')
-    if (!acceptedCodes.includes(value.code as number)) throw new KimiWebError('remote', value.code as number)
-    return value.data as T
+    return parseEnvelope<T>(value, acceptedCodes)
+  }
+
+  async uploadFile(data: Uint8Array, options: { name: string; mediaType: string }): Promise<{ id: string; name: string; media_type: string; size: number }> {
+    const form = new FormData()
+    const name = options.name || 'attachment'
+    form.append('name', name) // Must precede `file` so @fastify/multipart populates part.fields.name
+    form.append('file', new Blob([Buffer.from(data)], { type: options.mediaType || 'application/octet-stream' }), name)
+    const value = await this.fetchJson('POST', '/api/v1/files', form)
+    const result = parseEnvelope<any>(value, [0])
+    if (!isObject(result) || typeof result.id !== 'string' || !result.id) throw new KimiWebError('protocol')
+    return result as { id: string; name: string; media_type: string; size: number }
+  }
+
+  async deleteFile(fileId: string): Promise<void> {
+    await this.request('DELETE', `/api/v1/files/${encodeURIComponent(fileId)}`, undefined, [0, 40407, 40409])
   }
 
   async specification(path: '/openapi.json' | '/asyncapi.json'): Promise<Record<string, any>> {
@@ -84,6 +130,11 @@ export class KimiWebTransport {
       this.turnsProtocol = !!(value as any).paths?.['/api/v1/sessions/{session_id}/agents/{agent_id}/turns']?.get
       this.transcriptProtocol = this.turnsProtocol || !!(value as any).paths?.['/api/v1/sessions/{session_id}/transcript/ops']?.get
         && !(value as any).paths?.['/api/v1/sessions/{session_id}/snapshot']?.get
+      this.fileUpload = !!(value as any).paths?.['/api/v1/files']?.post
+      this.goalEndpoint = !!(value as any).paths?.['/api/v1/sessions/{session_id}/goal']?.get
+      this.tasksEndpoint = !!(value as any).paths?.['/api/v1/sessions/{session_id}/tasks']?.get
+      this.batchPromptSteer = !!(value as any).paths?.['/api/v1/sessions/{session_id}/prompts:steer']?.post
+      this.sessionCancelAction = !!(value as any).paths?.['/api/v1/sessions/{session_id}:cancel']?.post
     }
     return value
   }
@@ -93,7 +144,7 @@ export class KimiWebTransport {
     const probe = new KimiWebTransport({ origin: this.origin, token: this.token, timeoutMs: Math.min(this.timeoutMs, 3000) })
     try {
       const meta = await probe.request<any>('GET', '/api/v1/meta')
-      if (meta.backend !== 'v2' || meta.dangerous_bypass_auth !== false) throw new KimiWebError('server_identity_invalid')
+      if (!isValidKimiWebServerMeta(meta)) throw new KimiWebError('server_identity_invalid')
     } finally { await probe.closeAndWait() }
   }
 
@@ -108,11 +159,12 @@ export class KimiWebTransport {
     const controller = new AbortController()
     this.requests.add(controller)
     const timer = setTimeout(() => controller.abort(), this.timeoutMs)
+    const isForm = body instanceof FormData
     try {
       const response = await fetch(this.origin + path, {
         method,
-        headers: { Authorization: `Bearer ${this.token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
-        body: body === undefined ? undefined : JSON.stringify(body),
+        headers: { Authorization: `Bearer ${this.token}`, ...(body === undefined || isForm ? {} : { 'Content-Type': 'application/json' }) },
+        body: body === undefined ? undefined : isForm ? body : JSON.stringify(body),
         redirect: 'error',
         signal: controller.signal
       })
@@ -492,3 +544,14 @@ class KimiWebStream implements KimiWebSubscription {
 }
 
 function isObject(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === 'object' && !Array.isArray(value) }
+
+function parseEnvelope<T>(value: unknown, acceptedCodes: readonly number[] = [0]): T {
+  if (!isObject(value) || !Number.isInteger(value.code) || !Object.hasOwn(value, 'data')) throw new KimiWebError('protocol')
+  if (!acceptedCodes.includes(value.code as number)) {
+    if (value.code === 50001 && typeof value.msg === 'string' && /request body is too large/i.test(value.msg)) {
+      throw new KimiWebError('payload_too_large', 50001)
+    }
+    throw new KimiWebError('remote', value.code as number)
+  }
+  return value.data as T
+}

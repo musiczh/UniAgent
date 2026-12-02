@@ -3,6 +3,8 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { HandoffPreset } from '../shared/types'
 import { resolveUserDataHome } from './userData.ts'
+import { defaultPermissionForAgent } from '../shared/agentChoices'
+import { migrateStoredPermissionDefaults, PermissionDefaultsMigrationError } from './permissionDefaults'
 
 /**
  * Doc11 — handoff preset store (可复用任务模板). Persists reusable "create task"
@@ -50,12 +52,19 @@ export class PresetStore {
     try {
       if (existsSync(this.file)) {
         const raw = JSON.parse(readFileSync(this.file, 'utf8'))
-        if (Array.isArray(raw)) return raw.filter(isPreset)
+        if (Array.isArray(raw)) {
+          migrateStoredPermissionDefaults(this.file, raw, items => {
+            for (const item of items) if (isPreset(item)) item.permissionMode = defaultPermissionForAgent(item.agentId)
+          })
+          return raw.filter(isPreset)
+        }
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof PermissionDefaultsMigrationError) throw error
       /* fall through */
     }
     // First run: seed defaults so the feature is discoverable.
+    migrateStoredPermissionDefaults(this.file, [], () => {})
     this.writeAll(DEFAULT_PRESETS)
     return [...DEFAULT_PRESETS]
   }

@@ -12,8 +12,8 @@ const result = await renderEventStream([], 'idle', 'task-scope-ui', {
     import {SessionHeader} from './src/renderer/App';
     import {COLOR_THEMES} from './src/shared/colorThemes';
     import {applyColorTheme} from './src/renderer/colorTheme';
-    const projects=[{id:'a',name:'空间 A',primaryDirectory:'/a',additionalDirectories:[],isDefault:true},{id:'b',name:'空间 B',primaryDirectory:'/b',additionalDirectories:[]}];
-    const requirements=[{id:'r',name:'所属需求',projectId:'b',dir:'/req',status:'active'},{id:'lost',name:'待绑定需求',status:'active'}];
+    const projects=[{id:'a',name:'空间 A',primaryDirectory:'/a',additionalDirectories:[],isDefault:true},{id:'b',name:'空间 B',primaryDirectory:'/b',additionalDirectories:[]},{id:'z',name:'已归档项目',primaryDirectory:'/z',additionalDirectories:[],archived:true}];
+    const requirements=[{id:'r',name:'所属需求',projectId:'b',dir:'/req',status:'active'},{id:'lost',name:'待绑定需求',status:'active'},{id:'arch',name:'归档项目需求',projectId:'z',dir:'/arch',status:'active'}];
     const selections=[],updates=[],errors=[],navigations=[],operations=[];let mounts=0,unmounts=0;
     window.addEventListener('error',e=>errors.push(e.message));window.addEventListener('unhandledrejection',e=>errors.push(String(e.reason)));
     window.uniagent=new Proxy({getSessionWorktreeStatus:async()=>({treeId:'scope-tree',directory:'/trees/task-example/UniAgent',sourceBranch:'master',branch:'task/example',changedFiles:0,unmergedCommits:0,commits:[],checkedAt:1}),getSessionInfo:async()=>({native:[],local:[],errors:[]}),listProjects:async()=>projects,updateRequirement:async(id,patch)=>{updates.push({id,patch});return {...requirements[0],...patch}},listRequirements:async()=>requirements}, {get:(t,k)=>k in t?t[k]:String(k).startsWith('on')?()=>()=>{}:async()=>[]});
@@ -25,20 +25,27 @@ const result = await renderEventStream([], 'idle', 'task-scope-ui', {
     function TaskFixture(){const [context,setContext]=useState({session,projects,requirements});window.updateTaskScope=patch=>setContext(current=>({...current,...patch}));return React.createElement('div',{className:'session-view',style:{height:640}},React.createElement(SessionHeader,{...context,agents:[agent],onNavigate:location=>navigations.push(location),onReturn:()=>operations.push('return'),onOpenFiles:()=>operations.push('files'),onForkLatest:()=>operations.push('fork'),onOpenSide:()=>operations.push('side'),onOpenComments:()=>operations.push('comments'),onRefreshNativeSession:()=>operations.push('refresh')}),React.createElement(SessionTaskContent,{session:context.session,events},React.createElement(Draft)))}
     const host=document.body.appendChild(document.createElement('div'));host.style.cssText='position:absolute;inset:0;background:var(--bg);width:1024px;height:700px';
     const root=createRoot(host);root.render(React.createElement(PickerFixture));
-    window.taskScopeFixture={session,projects,requirements,host,selections,updates,errors,navigations,operations,themes:COLOR_THEMES,applyTheme:applyColorTheme,mountEditor:()=>root.render(React.createElement(RequirementEditor,{requirement:requirements[0],onClose:()=>{},onSaved:()=>{}})),mountTask:()=>root.render(React.createElement(TaskFixture)),mounts:()=>mounts,unmounts:()=>unmounts};
+    window.taskScopeFixture={session,projects,requirements,host,selections,updates,errors,navigations,operations,themes:COLOR_THEMES,applyTheme:applyColorTheme,mountEditor:()=>root.render(React.createElement(RequirementEditor,{key:'editor-r',requirement:requirements[0],onClose:()=>{},onSaved:()=>{}})),mountArchivedOwner:()=>root.render(React.createElement(RequirementEditor,{key:'editor-arch',requirement:requirements.find(r=>r.id==='arch'),onClose:()=>{},onSaved:()=>{}})),mountTask:()=>root.render(React.createElement(TaskFixture)),mounts:()=>mounts,unmounts:()=>unmounts};
   `,
   inspect: `(async()=>{
     const f=window.taskScopeFixture;const {session,projects,requirements}=f;const tick=()=>new Promise(r=>setTimeout(r,20));const wait=async(p,label)=>{for(let i=0;i<100;i++){if(p())return;await tick()}throw Error(label+': '+JSON.stringify(f.errors))};
     await wait(()=>f.host.querySelector('summary'),'picker');
     const open=async()=>{f.host.querySelector('summary').click();await wait(()=>f.host.querySelector('[role="listbox"]'),'open picker')};
     await open();
-    let options=[...f.host.querySelectorAll('[role="option"]')];options.find(e=>e.textContent.includes('所属需求')).click();
+    let options=[...f.host.querySelectorAll('[role="option"]')];
+    const pickerOptions=options.map(e=>e.textContent);
+    const archivedProjectHidden=!pickerOptions.some(text=>text.includes('已归档项目'));
+    const archivedOwnerHint=pickerOptions.some(text=>text.includes('归档项目需求')&&text.includes('主项目已归档 · 点击设置'));
+    options.find(e=>e.textContent.includes('所属需求')).click();
     await wait(()=>f.selections.length===1,'select requirement');
     const reqTrigger=f.host.querySelector('summary').textContent;
     await open();options=[...f.host.querySelectorAll('[role="option"]')];const selectedReq=options.filter(e=>e.getAttribute('aria-selected')==='true').map(e=>e.textContent);
     options.find(e=>e.textContent.includes('空间 A')).click();await wait(()=>f.selections.length===2,'select space');const spaceTrigger=f.host.querySelector('summary').textContent;
+    f.mountArchivedOwner();
+    await wait(()=>document.querySelector('[aria-label="需求主项目"] option[value="z"]'),'archived editor');
+    const archivedEditor={option:document.querySelector('[aria-label="需求主项目"] option[value="z"]').textContent,disabled:document.querySelector('[aria-label="需求主项目"] option[value="z"]').disabled,selected:document.querySelector('[aria-label="需求主项目"]').value,saveDisabled:[...document.querySelectorAll('.project-editor-actions button')].find(button=>button.textContent.includes('保存')).disabled,activeOptions:[...document.querySelectorAll('[aria-label="需求主项目"] option')].filter(option=>option.value&&option.value!=='z').map(option=>option.value)};
     f.mountEditor();
-    await wait(()=>document.querySelector('[aria-label="需求主项目"] option[value="a"]'),'editor projects');
+    await wait(()=>document.querySelector('[aria-label="需求主项目"]')?.value==='b','editor projects');
     const select=document.querySelector('[aria-label="需求主项目"]');select.value='a';select.dispatchEvent(new Event('change',{bubbles:true}));await tick();document.querySelector('.project-editor').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));await wait(()=>f.updates.length===1,'save owner');
     f.mountTask();await wait(()=>f.host.querySelector('textarea'),'task view');
     const textarea=f.host.querySelector('textarea'),scroll=f.host.querySelector('.original-scroll');scroll.scrollTop=120;scroll.dispatchEvent(new Event('scroll',{bubbles:true}));await tick();const before=scroll.scrollTop;
@@ -92,12 +99,19 @@ const result = await renderEventStream([], 'idle', 'task-scope-ui', {
       const badge=f.host.querySelector('.task-worktree-badge');
       worktreeCases.push({text:badge?.textContent||null,title:badge?.title,icon:!!badge?.querySelector('.ui-icon-fork'),color:badge?getComputedStyle(badge).color:null,visible:!!badge&&badge.getBoundingClientRect().width>0,status:!!f.host.querySelector('.session-header .task-execution-status')});
     }
-    return {initialOwnership,cases,caseLinks,bounds,longName,toolbarActions,narrowToolbar,selections:f.selections,reqTrigger,spaceTrigger,selectedReq,update:f.updates[0],regions,noTaskTabs,worktreeLabel,worktreeCases,palette,retained,inlineOwnership,navigations:f.navigations,operations:f.operations,errors:f.errors};
+    return {initialOwnership,cases,caseLinks,bounds,longName,toolbarActions,narrowToolbar,selections:f.selections,reqTrigger,spaceTrigger,selectedReq,archivedProjectHidden,archivedOwnerHint,archivedEditor,update:f.updates[0],regions,noTaskTabs,worktreeLabel,worktreeCases,palette,retained,inlineOwnership,navigations:f.navigations,operations:f.operations,errors:f.errors};
   })()`
 })
 assert.deepEqual(result.selections, [{ kind: 'requirement', id: 'r' }, { kind: 'space', id: 'a' }])
 assert.match(result.reqTrigger, /所属需求/);assert.doesNotMatch(result.reqTrigger, /空间 A/)
 assert.match(result.spaceTrigger, /空间 A/);assert.doesNotMatch(result.spaceTrigger, /所属需求/)
+assert.equal(result.archivedProjectHidden, true, '归档项目不出现在新建任务的项目选择器')
+assert.equal(result.archivedOwnerHint, true, '主项目已归档的需求在未绑定列表中提示重新设置')
+assert.equal(result.archivedEditor.option, '已归档项目（已归档，请重新选择）')
+assert.equal(result.archivedEditor.disabled, true, '归档项目只能作为历史绑定展示，不能重新选择')
+assert.equal(result.archivedEditor.selected, 'z', '编辑需求时保留历史绑定值')
+assert.equal(result.archivedEditor.saveDisabled, false, '仅改名时保留已归档的原始绑定')
+assert.deepEqual(result.archivedEditor.activeOptions, ['a', 'b'], '需求主项目下拉只列出未归档项目')
 assert.equal(result.selectedReq.length, 1, 'only the requirement is selected, not its execution space')
 assert.deepEqual(result.update, { id: 'r', patch: { projectId: 'a' } }, 'rebinding submits only changed ownership')
 assert.deepEqual(result.regions, { header: 'drag', title: 'no-drag' }, 'clickable title excludes native window drag')

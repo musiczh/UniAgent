@@ -17,7 +17,7 @@ import { INTERNAL_DISTRIBUTION } from '../src/shared/distribution'
 const root = mkdtempSync(join(tmpdir(),'settings-definition-'))
 const store = new AppSettingsStore(root)
 let assistant = {id:'personal',enabled:true,defaultAgentId:'codex',autoReviewEnabled:false,createdAt:1,updatedAt:1} as PersonalAssistant
-let agents = [{id:'codex',name:'Codex',adapter:'codex',installed:true,defaultModel:'small',models:[{id:'small',label:'Small',efforts:['low','high'],imageInput:true}],capabilities:{modelSelect:true,startupSystemPrompt:true,permissionModes:[{id:'ask',label:'询问'}],attachments:true,streaming:true},lifecycle:{availability:'available'}}] as AgentDef[]
+let agents = [{id:'codex',name:'Codex',adapter:'codex',installed:true,defaultModel:'small',models:[{id:'small',label:'Small',efforts:['low','high'],imageInput:true}],capabilities:{modelSelect:true,startupSystemPrompt:true,permissionModes:[{id:'ask',label:'询问'},{id:'full-access',label:'完全放开'}],attachments:true,streaming:true},lifecycle:{availability:'available'}}] as AgentDef[]
 let writes = 0, routerWrites = 0
 const deps: SettingsServiceDeps = {
   appSettings:()=>store.get(),patchSettings:patch=>{writes++;validateDefinedAppPatch(patch as Record<string,unknown>);return store.set(patch)},
@@ -42,6 +42,11 @@ try {
   const directory = await read('/')
   assert.equal(directory.kind,'directory');assert.ok(directory.children.some((item:any)=>item.path==='/general'))
   assert.deepEqual(directory.children.map((item:any)=>item.path),DISTRIBUTION_SETTINGS_CATEGORIES.map(category=>'/'+category.id),'root directory follows the settings navigation')
+  assert.equal(DISTRIBUTION_SETTINGS_CATEGORIES.find(category=>category.id==='projects')?.label,'项目','设置导航使用「项目」文案')
+  const feishuDefinition = settingSection('/assistants/feishu')
+  assert.equal(feishuDefinition.fields.defaultProjectId.label,'默认项目')
+  assert.match(feishuDefinition.fields.defaultProjectId.description || '',/现有项目/)
+  assert.match(feishuDefinition.fields.defaultWorkdir.description || '',/由默认项目管理/)
   assert.equal((await read('/history')).readOnly,true,'workflow pages disclose their dedicated entry rather than pretending to be JSON settings')
   assert.equal(JSON.stringify(directory).includes('defaultTaskWorktree'),false,'root discovery must not dump every setting')
   const general = await read('/general')
@@ -100,6 +105,27 @@ try {
 
   await update('/requirement-tasks/router',{agentId:'codex',model:'small',effort:'low'})
   assert.equal(routerWrites,1);assert.equal(store.get().router!.version,2)
+  const routerPath = '/requirement-tasks/router'
+  const trae = { kind: 'third-party', sourceId: 'trae' } as const
+  const ferry = { kind: 'third-party', sourceId: 'ferry' } as const
+  const originalModels = agents[0].models
+  agents[0].models = [...originalModels,
+    { id: 'small', label: 'Trae Small', efforts: ['high'], imageInput: true, modelSource: trae },
+    { id: 'ferry-gpt', label: 'Ferry GPT', efforts: ['high'], imageInput: true, modelSource: ferry }]
+  assert.equal((await read(routerPath + '/modelSource')).schema.type, 'object')
+  assert.ok((await read(routerPath + '/model')).schema.choices.some((item: any) => item.modelSource?.sourceId === 'trae'))
+  await update(routerPath, { model: 'small', modelSource: trae, effort: 'high' })
+  assert.deepEqual(store.get().router!.modelSource, trae)
+  assert.deepEqual((await read(routerPath + '/effort')).schema.choices.map((item: any) => item.value), ['high'])
+  await assert.rejects(update(routerPath, { effort: 'low' }), /invalid_effort/)
+  await assert.rejects(update(routerPath, { modelSource: { kind: 'third-party', sourceId: 'missing' } }), /invalid_model/)
+  await update(routerPath, { model: 'ferry-gpt', modelSource: ferry, effort: 'high' })
+  assert.deepEqual(store.get().router!.modelSource, ferry)
+  const reopenedService = new SettingsService({ ...deps, appSettings: () => new AppSettingsStore(root).get() })
+  assert.deepEqual((await reopenedService.read(routerPath) as any).value.modelSource, ferry)
+  await update(routerPath, { model: 'small', effort: 'low' })
+  assert.equal(store.get().router!.modelSource, undefined, 'changing models without a source resolves the native choice')
+  agents[0].models = originalModels
   await assert.rejects(update('/requirement-tasks/router',{version:100}),/not_writable/)
   const existingAgent=agents[0]
   agents=[{...existingAgent,models:[]},...agents.slice(1)]

@@ -3,6 +3,7 @@ import { mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { atomicWriteFile } from './sessionStore'
 import { sanitizeTaskTitleText, type TaskTitleResult } from '../shared/taskTitle'
+import { isNewTurnReplyExecutionBoundary, joinReplyTexts } from '../shared/turnReplies'
 import type { UAEvent } from '../shared/types'
 
 export interface TaskTitleContextTurn {
@@ -18,6 +19,13 @@ export interface TaskTitleContext {
   id: string
   turns: TaskTitleContextTurn[]
   checkpoint?: { through: number; summary: string }
+}
+
+function normalizeTurns(turns: TaskTitleContextTurn[]): void {
+  for (const turn of turns) {
+    if (turn.result && (typeof turn.result.title !== 'string' || typeof turn.result.description !== 'string')) delete turn.result
+    else if (turn.result && 'needsClarification' in (turn.result as unknown as Record<string, unknown>)) turn.result = { title: turn.result.title, description: turn.result.description }
+  }
 }
 
 /** Loaded on first use, independently of startup's small metadata projection. */
@@ -39,6 +47,7 @@ export class TaskTitleContextStore {
           || turn.finalResponse !== undefined && typeof turn.finalResponse !== 'string')
         || value.checkpoint && (!Number.isSafeInteger(value.checkpoint.through) || value.checkpoint.through < 0
           || value.checkpoint.through > value.turns.length || typeof value.checkpoint.summary !== 'string')) throw new Error('任务生成会话记录格式错误')
+      normalizeTurns(value.turns)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       value = { formatVersion: 1, taskId: id, id: randomUUID(), turns: [] }
@@ -52,6 +61,7 @@ export class TaskTitleContextStore {
     const operation = prior.catch(() => {}).then(async () => {
       const context = await this.current(id)
       await mutate(context)
+      normalizeTurns(context.turns)
       await mkdir(this.directory, { recursive: true, mode: 0o700 })
       await this.write(this.path(id), JSON.stringify(context))
       this.records.set(id, context)
@@ -74,11 +84,18 @@ export class TaskTitleContextStore {
 export function taskTitleHistory(events: readonly UAEvent[], taskId: string, before = Infinity): TaskTitleContextTurn[] {
   const turns: TaskTitleContextTurn[] = []
   let hasFinal = false
+  // Replies after the last real execution boundary belong to one final answer.
+  let trailingReplies = new Map<string, string>()
+  // Execution bodies already started in this turn; late terminal snapshots are not boundaries.
+  let seenExecutions = new Set<string>()
   for (const event of events) {
     if (event.sessionId !== taskId || event.seq >= before || event.payload.automaticRecovery || event.payload.recoveryIntermediate || event.payload.delivery === 'async') continue
     if (['user_message', 'goal_message'].includes(event.type) && event.payload.source !== 'mcp') {
       turns.push({ inputId: `${taskId}:${event.seq}:${event.ts}`, input: String(event.payload.displayText || event.payload.text || '') })
       hasFinal = false
+      trailingReplies = new Map()
+      // A steer keeps the turn's already started background executions.
+      if (event.payload.appendedToTurn !== true) seenExecutions = new Set()
     } else if (event.type === 'agent_message' && event.payload.kind !== 'thinking' && !['failed', 'cancelled'].includes(event.state || '')
       && typeof event.payload.text === 'string' && event.payload.text.trim()) {
       const turn = turns.at(-1)
@@ -86,6 +103,14 @@ export function taskTitleHistory(events: readonly UAEvent[], taskId: string, bef
       turn.initialResponse ||= event.payload.text
       if (event.payload.phase === 'final_answer') hasFinal = true
       if (!hasFinal || event.payload.phase === 'final_answer') turn.finalResponse = event.payload.text
+      if (event.payload.phase !== 'commentary' && !hasFinal) {
+        const key = String(event.payload.messageId || event.payload.id || event.seq)
+        trailingReplies.set(key, event.payload.text)
+        turn.finalResponse = joinReplyTexts([...trailingReplies.values()])
+      }
+    } else if (turns.length > 0 && isNewTurnReplyExecutionBoundary(event, seenExecutions)) {
+      // Real execution work separates earlier narration from a later final answer.
+      trailingReplies = new Map()
     }
   }
   return turns

@@ -1,15 +1,41 @@
+import { readFile, stat } from 'node:fs/promises'
+import { basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Attachment, TurnUsage, UAEvent } from '../shared/types.ts'
 import { buildTextPromptBlocks } from './acp/acpPromptBlocks.ts'
 import type { KimiWebContent, KimiWebQuestionAnswer } from './kimiWebRuntime.ts'
 
-export async function buildKimiWebContent(prompt: string, attachments?: Attachment[]): Promise<KimiWebContent[]> {
-  const blocks = await buildTextPromptBlocks(prompt, attachments, { imageAttachments: true, fileAttachments: true, provider: 'kimi' })
-  return blocks.map((block): KimiWebContent => {
-    if (block.type === 'image') return { type: 'image', source: { kind: 'base64', media_type: block.mimeType, data: block.data } }
-    if (block.type === 'resource') return { type: 'file', path: fileURLToPath(block.resource.uri), ...(block.resource.mimeType ? { media_type: block.resource.mimeType } : {}) }
-    return { type: 'text', text: block.text }
-  })
+export interface KimiWebContentOptions {
+  uploadImage?: (data: Uint8Array, meta: { name: string; mediaType: string }) => Promise<string>
+}
+
+export async function buildKimiWebContent(prompt: string, attachments?: Attachment[], options?: KimiWebContentOptions): Promise<KimiWebContent[]> {
+  if (!options?.uploadImage) {
+    const blocks = await buildTextPromptBlocks(prompt, attachments, { imageAttachments: true, fileAttachments: true, provider: 'kimi' })
+    return blocks.map((block): KimiWebContent => {
+      if (block.type === 'image') return { type: 'image', source: { kind: 'base64', media_type: block.mimeType, data: block.data } }
+      if (block.type === 'resource') return { type: 'file', path: fileURLToPath(block.resource.uri), ...(block.resource.mimeType ? { media_type: block.resource.mimeType } : {}) }
+      return { type: 'text', text: block.text }
+    })
+  }
+  const content: KimiWebContent[] = prompt ? [{ type: 'text', text: prompt }] : []
+  for (const attachment of attachments || []) {
+    if (attachment.kind === 'image') {
+      const metadata = await stat(attachment.path)
+      if (!metadata.isFile()) throw new Error('Kimi Code 图片附件不是普通文件')
+      const mediaType = attachment.mime?.startsWith('image/') ? attachment.mime : 'image/png'
+      const name = attachment.name || basename(attachment.path) || 'image.png'
+      const file_id = await options.uploadImage(await readFile(attachment.path), { name, mediaType })
+      content.push({ type: 'image', source: { kind: 'file', file_id }, name })
+      continue
+    }
+    const blocks = await buildTextPromptBlocks('', [attachment], { imageAttachments: false, fileAttachments: true, provider: 'kimi' })
+    for (const block of blocks) {
+      if (block.type === 'resource') content.push({ type: 'file', path: fileURLToPath(block.resource.uri), ...(block.resource.mimeType ? { media_type: block.resource.mimeType } : {}) })
+      else content.push({ type: 'text', text: block.text })
+    }
+  }
+  return content
 }
 export function projectKimiWebUsage(value: any): TurnUsage | undefined {
   if (!value || !['inputOther', 'inputCacheRead', 'inputCacheCreation', 'output'].some(key => Number.isFinite(value[key]))) return undefined
@@ -92,7 +118,8 @@ export function kimiWebTranscriptEvents(items: any[]): TranscriptEvent[] {
       const prompt = typeof turn.prompt === 'string' ? stripKimiPromptCaptions(turn.prompt) : ''
       events.push({ type: 'user_message', state: 'success', ts: startedAt, payload: { id: `${turnId}-user`, text: prompt } })
     }
-    events.push({ type: 'turn_started', ts: startedAt, payload: { id: turnId, turnId: turn.turnId, nativeTurnId: turn.turnId } })
+    const originKind = typeof turn.origin?.kind === 'string' && turn.origin.kind ? turn.origin.kind : undefined
+    events.push({ type: 'turn_started', ts: startedAt, payload: { id: turnId, turnId: turn.turnId, nativeTurnId: turn.turnId, ...(originKind ? { originKind } : {}) } })
     let hasError = false
     for (const step of turn.steps || []) for (const frame of step.frames || []) {
       const id = `kimi-native-frame-${frame.frameId}`
@@ -103,7 +130,17 @@ export function kimiWebTranscriptEvents(items: any[]): TranscriptEvent[] {
       if (frame.kind === 'tool') events.push({ type: 'tool_call', state: frame.state === 'running' ? 'running' : frame.state === 'error' ? 'failed' : 'success', ts, payload: { id: frame.toolCallId, name: frame.name, input: frame.input, output: frame.output, result: frame.output } })
       if (frame.kind === 'notice') {
         hasError ||= frame.level === 'error'
-        events.push({ type: frame.level === 'error' ? 'error' : 'system_notice', state: frame.level === 'error' ? 'failed' : 'success', ts, payload: { id, message: frame.message } })
+        events.push({
+          type: frame.level === 'error' ? 'error' : 'system_notice',
+          state: frame.level === 'error' ? 'failed' : 'success',
+          ts,
+          payload: {
+            id,
+            message: frame.message,
+            ...(frame.taskId ? { taskId: frame.taskId } : {}),
+            ...(frame.notification ? { kind: 'task_notification' } : {})
+          }
+        })
       }
     }
     if (turn.error && !hasError) events.push({ type: 'error', state: 'failed', ts: endedAt, payload: { id: `${turnId}-error`, message: turn.error } })

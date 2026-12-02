@@ -6,17 +6,19 @@ import { isCliSetupId, type CliSetupId, type CliSetupInput, type CliSetupSnapsho
 import { findAgentExecutable, runSetupCommand } from './agentSetupProcess.ts'
 import { qoderOperation, qoderRegionForBin } from './qoderSdk.ts'
 import { loadNativeCredentials, nativeCredentialEnv, saveNativeCredential } from './agentSetupCredentials.ts'
+import { authenticateAntigravity, probeAntigravity } from './antigravityService.ts'
 
-const binaries = { codex: 'codex', traex: 'traecli', claude: 'claude', grok: 'grok', qoder: 'qoderclicn' }
+const binaries = { codex: 'codex', traex: 'traecli', claude: 'claude', grok: 'grok', qoder: 'qoderclicn', antigravity: 'agy' }
 const installers: Partial<Record<CliSetupId, string>> = {
   codex: 'https://chatgpt.com/codex/install.sh', claude: 'https://claude.ai/install.sh',
-  qoder: 'https://qoder.com.cn/install', grok: 'https://x.ai/cli/install.sh'
+  qoder: 'https://qoder.com.cn/install', grok: 'https://x.ai/cli/install.sh',
+  antigravity: 'https://antigravity.google/cli/install.sh'
 }
 export function trustedAgentLoginUrl(id: CliSetupId, value: string): string | undefined {
   try {
     const url = new URL(value)
     const suffixes = ({ codex: ['openai.com', 'chatgpt.com'], claude: ['claude.ai', 'claude.com', 'anthropic.com'],
-      qoder: ['qoder.cn', 'qoder.com.cn', 'qoder.com', 'aliyun.com'], grok: ['x.ai', 'grok.com'] } as Partial<Record<CliSetupId, string[]>>)[id] || []
+      qoder: ['qoder.cn', 'qoder.com.cn', 'qoder.com', 'aliyun.com'], grok: ['x.ai', 'grok.com'], antigravity: ['accounts.google.com', 'antigravity.google'] } as Partial<Record<CliSetupId, string[]>>)[id] || []
     if (url.protocol !== 'https:' || url.username || url.password || !suffixes.some(domain => url.hostname === domain || url.hostname.endsWith('.' + domain))) return
     return url.href
   } catch { return }
@@ -28,6 +30,8 @@ type Dependencies = {
   run: typeof runSetupCommand
   request: typeof fetch
   saveKey: typeof saveNativeCredential
+  antigravityAuth: typeof authenticateAntigravity
+  antigravityProbe: typeof probeAntigravity
 }
 type Attempt = { snapshot: CliSetupSnapshot; controller?: AbortController; flight?: Promise<CliSetupSnapshot>; url?: string }
 export class CliAgentSetup {
@@ -35,7 +39,7 @@ export class CliAgentSetup {
   onChanged: (id: CliSetupId, snapshot: CliSetupSnapshot) => void = () => {}
   private readonly deps: Dependencies
   constructor(options: Pick<Dependencies, 'inspect' | 'openBrowser'> & Partial<Dependencies>) {
-    this.deps = { find: findAgentExecutable, run: runSetupCommand, request: fetch, saveKey: saveNativeCredential, ...options }
+    this.deps = { find: findAgentExecutable, run: runSetupCommand, request: fetch, saveKey: saveNativeCredential, antigravityAuth: authenticateAntigravity, antigravityProbe: probeAntigravity, ...options }
   }
   private attempt(id: CliSetupId): Attempt {
     if (!isCliSetupId(id)) throw new Error('不支持的 Agent')
@@ -99,6 +103,7 @@ export class CliAgentSetup {
   signIn(id: CliSetupId, input: CliSetupInput = {}): Promise<CliSetupSnapshot> {
     if (!isCliSetupId(id) || !input || !['browser', 'sso', 'key'].includes(input.method || 'browser')) return Promise.reject(new Error('登录参数无效'))
     if (input.method === 'key' && (id === 'traex' || typeof input.apiKey !== 'string' || !input.apiKey.trim())) return Promise.reject(new Error('请填写 API Key；TraeX 使用企业身份登录'))
+    if (id === 'antigravity' && input.account !== undefined && !['personal', 'enterprise'].includes(input.account)) return Promise.reject(new Error('Antigravity 账号类型无效'))
     return this.perform(id, input.method === 'key' ? 'verifying' : 'login', async signal => {
       await loadNativeCredentials()
       const existing = await this.deps.inspect(id)
@@ -116,17 +121,20 @@ export class CliAgentSetup {
           signal.throwIfAborted()
           await this.deps.saveKey(owner, key)
         }
-        else if (id === 'claude' || id === 'grok') {
-          const headers: Record<string, string> = id === 'claude'
+        else if (id === 'claude' || id === 'grok' || id === 'antigravity') {
+          const headers: Record<string, string> = id === 'antigravity' ? { 'x-goog-api-key': key } : id === 'claude'
             ? { 'x-api-key': key, 'anthropic-version': '2023-06-01' } : { Authorization: `Bearer ${key}` }
-          const response = await this.deps.request(id === 'claude' ? 'https://api.anthropic.com/v1/models' : 'https://api.x.ai/v1/models', {
+          const response = await this.deps.request(id === 'antigravity' ? 'https://generativelanguage.googleapis.com/v1beta/models' : id === 'claude' ? 'https://api.anthropic.com/v1/models' : 'https://api.x.ai/v1/models', {
             redirect: 'error',
             headers,
             signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)])
           }).catch(() => { throw new Error('连接验证失败，请检查网络后重试；原配置已保留') })
           if (!response.ok) { await response.body?.cancel(); throw new Error('API Key 或模型访问权限校验失败；原配置已保留') }
-          const catalog = await response.json().catch(() => { throw new Error('模型目录格式无效；原配置已保留') }) as { data?: unknown[] }
-          if (!Array.isArray(catalog.data) || !catalog.data.some(model => model && typeof model === 'object' && 'id' in model && typeof model.id === 'string' && model.id.length > 0)) throw new Error('该连接未提供可用模型；原配置已保留')
+          const catalog = await response.json().catch(() => { throw new Error('模型目录格式无效；原配置已保留') }) as { data?: unknown[]; models?: Array<{ name?: string }> }
+          const valid = id === 'antigravity' ? Array.isArray(catalog.models) && catalog.models.some(model => typeof model?.name === 'string' && model.name.startsWith('models/'))
+            : Array.isArray(catalog.data) && catalog.data.some(model => model && typeof model === 'object' && 'id' in model && typeof model.id === 'string' && model.id.length > 0)
+          if (!valid) throw new Error('该连接未提供可用模型；原配置已保留')
+          if (id === 'antigravity') await this.deps.antigravityProbe(bin, { ...env, GEMINI_API_KEY: key })
           signal.throwIfAborted()
           await this.deps.saveKey(id, key)
         }
@@ -140,7 +148,7 @@ export class CliAgentSetup {
           const url = trustedAgentLoginUrl(id, match[0])
           if (!url || attempt.url === url) continue
           attempt.url = url; this.publish(id, { canReopen: true })
-          if (id === 'qoder') void this.deps.openBrowser(url).catch(() => this.publish(id, { message: '浏览器未打开，请点击“重新打开浏览器”' }))
+          if (id === 'qoder' || id === 'antigravity') void this.deps.openBrowser(url).catch(() => this.publish(id, { message: '浏览器未打开，请点击“重新打开浏览器”' }))
           
         }
         const code = buffer.match(/(?:user[_ ]code|verification code|device code|验证码|Code)\s*[:：]\s*([A-Z0-9-]{4,16})\b/i)?.[1]
@@ -148,7 +156,8 @@ export class CliAgentSetup {
       }
       let args = id === 'claude' ? ['auth', 'login'] : ['login']
       
-      await this.deps.run(bin, args, { env, signal, output })
+      if (id === 'antigravity') await this.deps.antigravityAuth(bin, input.account || 'personal', env, signal, output)
+      else await this.deps.run(bin, args, { env, signal, output })
     })
   }
   async reopen(id: CliSetupId): Promise<void> {

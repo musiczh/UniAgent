@@ -64,10 +64,14 @@ export function buildPublicWebsite(html, { version, desktopImage, connectionImag
   html = html.replace('再选择 TraeX。', '再选择目标 Agent。')
     .replace(/Codex、TraeX 与 Claude Code/g, 'Codex 与 Claude Code').replace(/Codex 与 TraeX/g, 'Codex 与 Claude Code')
     .replace(/TraeX、?/g, '').replace(/、\s*与/g, '与')
-  html = html.replace('九种 Agent，一个工作台。', '七种 Agent，一个工作台。')
-    .replace('十种 Agent，一个工作台。', '八种 Agent，一个工作台。')
-    .replace('统一十种 Agent', '统一八种 Agent')
-    .replace('新增第八种 Agent，', '新增 Agent，')
+  const agentCount = (html.match(/<div class="agent">/g) || []).length
+  const zhCount = { 7: '七', 8: '八', 9: '九', 10: '十', 11: '十一', 12: '十二' }[agentCount]
+  if (zhCount) {
+    html = html
+      .replace(/(?:十一|十二|[七八九十])种 Agent，一个工作台。/, `${zhCount}种 Agent，一个工作台。`)
+      .replace(/统一(?:十一|十二|[七八九十])种 Agent/, `统一${zhCount}种 Agent`)
+  }
+  html = html.replace('新增第八种 Agent，', '新增 Agent，')
   html = html.replace(/(<a id="latest-download"[\s\S]*?href=")[^"]*(")/, `$1${PUBLIC_REPO}/releases/download/v${version}/${PUBLIC_ARTIFACT_PREFIX}-${version}-arm64.dmg$2`)
     .replace(/(<a id="latest-download"[\s\S]*?download=")[^"]*(")/, `$1${PUBLIC_ARTIFACT_PREFIX}-${version}-arm64.dmg$2`)
     .replace(/(<a id="latest-download"[\s\S]*?data-manifest=")[^"]*(")/, `$1${PUBLIC_SITE}latest.json$2`)
@@ -77,13 +81,13 @@ export function buildPublicWebsite(html, { version, desktopImage, connectionImag
     .replace('飞书会话 · 查看进展，随时接手', '飞书连接设置 · 组件演示，使用示例数据')
     .replace('aria-label="UniAgent 实际截图"', 'aria-label="UniAgent 界面示例"')
     .replace('UniAgent 实际产品截图放大图。', 'UniAgent 公共组件演示放大图，内容为示例数据。')
-  if (!html.includes('id="public-distribution-styles"')) html = html.replace('</head>', '<style id="public-distribution-styles">\n#feishu .two-col{grid-template-columns:1fr 1fr}.mobile-proof{width:100%;max-width:480px}.mobile-proof-frame{border-radius:12px}\n@media(max-width:740px){#feishu .two-col{grid-template-columns:1fr}}\n</style>\n</head>')
+  if (!html.includes('id="public-distribution-styles"')) html = html.replace('</head>', '<style id="public-distribution-styles">\n#feishu .two-col{grid-template-columns:1fr 1fr}.mobile-proof{width:100%;max-width:480px}.mobile-proof-frame{border-radius:12px}\n.support .agent-list{grid-template-columns:repeat(5,minmax(0,1fr))}\n@media(max-width:1000px){.support .agent-list{grid-template-columns:repeat(3,minmax(0,1fr))}}\n@media(max-width:740px){#feishu .two-col{grid-template-columns:1fr}.support .agent-list{grid-template-columns:repeat(2,minmax(0,1fr))}}\n</style>\n</head>')
   html = html.replace(/^[ \t]+$/gm, '')
   // Rename visible branding while preserving repository URLs, script and style code.
   html = html.split(/(<(?:script|style)\b[\s\S]*?<\/(?:script|style)>|<[^>]+>)/gi)
     .map(part => part.startsWith('<') ? part : part.replace(/\bUniAgent\b(?! Public)/g, PUBLIC_APP_NAME)).join('')
     .replace('content="UniAgent 多 Agent', `content="${PUBLIC_APP_NAME} 多 Agent`)
-  const privateContent = html.match(/https?:\/\/[^\s'"<>]*(?:byted|byteintl|nika\.fan)[^\s'"<>]*|Kaboo|Bonsai|TraeX|\bNika\b|本地大模型|本地模型|九种 Agent|十种 Agent|第八种 Agent/g)
+  const privateContent = html.match(/https?:\/\/[^\s'"<>]*(?:byted|byteintl|nika\.fan)[^\s'"<>]*|Kaboo|Bonsai|TraeX|\bNika\b|本地大模型|本地模型|九种 Agent|十二种 Agent|第八种 Agent/g)
   if (privateContent) throw new Error('Private website content remains: ' + [...new Set(privateContent)].map(value => value.slice(0, 100)).join(', '))
   const anchor = html.match(/<a id="latest-download"[\s\S]*?<\/a>/)?.[0]
   if (!anchor?.includes(`/releases/download/v${version}/`)) throw new Error('Public download fallback is not in sync')

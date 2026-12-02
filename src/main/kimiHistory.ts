@@ -6,6 +6,12 @@ import { acquireKimiWebService } from './kimiWebService.ts'
 import { KimiWebError, type KimiWebTransport } from './kimiWebTransport.ts'
 import { normalizeKimiWebTurns } from './kimiWebTranscriptState.ts'
 
+/** KAP 1.0.0 moved the working directory out of `metadata`; older builds only had `metadata.cwd`. */
+export function sessionCwd(row: any): string | undefined {
+  for (const value of [row?.metadata?.cwd, row?.cwd, row?.workspace_root]) if (typeof value === 'string' && value) return value
+  return undefined
+}
+
 export async function listKimiWebSessions(bin = 'kimi', cwd?: string, env: NodeJS.ProcessEnv = {}): Promise<SessionSummary[]> {
   const lease = await acquireKimiWebService({ bin, cwd: cwd || process.cwd(), env })
   try {
@@ -14,7 +20,7 @@ export async function listKimiWebSessions(bin = 'kimi', cwd?: string, env: NodeJ
     for (;;) {
       const page = await lease.transport.request<any>('GET', `/api/v1/sessions?page_size=100${before ? '&before_id=' + encodeURIComponent(before) : ''}`)
       if (!Array.isArray(page.items) || typeof page.has_more !== 'boolean') throw new KimiWebError('session_list_invalid')
-      for (const row of page.items) if (typeof row.id === 'string' && (!cwd || row.metadata?.cwd === cwd)) rows.push({ id: row.id, title: row.title || '(Kimi 会话)', cwd: row.metadata?.cwd, updatedAt: Date.parse(row.updated_at) || 0, agentId: 'kimi' })
+      for (const row of page.items) if (typeof row.id === 'string' && (!cwd || sessionCwd(row) === cwd)) rows.push({ id: row.id, title: row.title || '(Kimi 会话)', cwd: sessionCwd(row), updatedAt: Date.parse(row.updated_at) || 0, agentId: 'kimi' })
       if (!page.has_more) return rows
       before = page.items.at(-1)?.id
       if (!before || cursors.has(before)) throw new KimiWebError('session_cursor_repeated')
@@ -43,8 +49,9 @@ export async function forkKimiWebSession(id: string, bin = 'kimi', cwd?: string,
     const status = await lease.transport.request<any>('GET', base + '/status')
     if (status.busy) throw new KimiWebError('fork_requires_idle')
     const session = await lease.transport.request<any>('POST', base + ':fork', {})
-    if (typeof session.id !== 'string' || session.id === id || typeof session.metadata?.cwd !== 'string') throw new KimiWebError('fork_unconfirmed')
-    return { nativeId: session.id, cwd: session.metadata.cwd, kimiThinking: session.agent_config?.thinking, dataHome: lease.home }
+    const cwd = sessionCwd(session)
+    if (typeof session.id !== 'string' || session.id === id || !cwd) throw new KimiWebError('fork_unconfirmed')
+    return { nativeId: session.id, cwd, kimiThinking: session.agent_config?.thinking, dataHome: lease.home }
   } finally { await lease.release() }
 }
 
@@ -152,7 +159,7 @@ export async function loadKimiSessionEvents(
     const events = kimiWebTranscriptEvents(transcript.items).map((event, seq) => ({ sessionId: '', seq, ...event, ts: event.ts ?? fallbackTime }))
     return {
       events,
-      cwd: typeof session.metadata?.cwd === 'string' ? session.metadata.cwd : cwd,
+      cwd: sessionCwd(session) ?? cwd,
       model: typeof model === 'string' && model ? model : undefined,
       kimiThinking: typeof (status?.thinkingEffort || session.agent_config?.thinking) === 'string' ? status?.thinkingEffort || session.agent_config.thinking : undefined,
       contextWindow: typeof status?.maxContextTokens === 'number' && status.maxContextTokens > 0 ? status.maxContextTokens : undefined

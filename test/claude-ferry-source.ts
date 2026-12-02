@@ -56,6 +56,7 @@ try {
   assert.equal(withoutFerry[0], native)
   assert.equal(withoutFerry.some(model => model.modelSource?.sourceId === 'ferry'), false, '未安装或未启动 Ferry 时保留原有来源')
   assert.deepEqual(requests, [])
+  assert.throws(() => service.assertReady(config), /Ferry 未运行/, 'Ferry 未启动时错误要说明未运行')
 
   await writeFile(runtimeFile, JSON.stringify({ pid: process.pid, port, version: '0.1.98', token: 'fixture-control-secret' }))
   const models = await service.refreshModels([native])
@@ -100,7 +101,7 @@ try {
   assert.equal(unavailable[0], native)
   assert.equal(unavailable.filter(model => model.modelSource?.sourceId === 'mimo').length, 2)
   service.assertReady({ ...config, model: 'sonnet' })
-  assert.throws(() => service.assertReady(config), /Ferry/, '网关失败只阻止 Ferry，不能回退到原生连接')
+  assert.throws(() => service.assertReady(config), /Ferry 网关返回错误/, '网关失败只阻止 Ferry，不能回退到原生连接，并要带上网关错误')
   await assert.rejects(service.connection(config), /Ferry/)
 
   status = 200
@@ -111,9 +112,35 @@ try {
   for (const invalid of [0, 65536, '8790']) {
     await writeFile(runtimeFile, JSON.stringify({ port: invalid }))
     await service.refreshModels([native])
-    assert.throws(() => service.assertReady(config), /Ferry/)
+    assert.throws(() => service.assertReady(config), /Ferry 运行状态异常/)
   }
-  console.log('Claude Ferry：三类来源共存、真实能力、独立运行时、故障隔离与刷新恢复通过')
+  await writeFile(runtimeFile, JSON.stringify({ port }))
+  status = 401
+  await service.refreshModels([native])
+  assert.throws(() => service.assertReady(config), /Ferry 未登录或登录已过期/, '登录失效要和未启动区分开')
+  status = 200
+  catalog = { data: [{ id: 'ferry-foreign' }] }
+  await service.refreshModels([native])
+  assert.throws(() => service.assertReady(config), /没有可用模型/, '没有可用 Ferry 模型时要提示未登录')
+  catalog = { data: [{ id: 'claude-gpt-6-1-sol', display_name: 'Ferry GPT-6.1-Sol', capabilities: { effort: { supported: false } } }] }
+  const restored = await service.refreshModels([native])
+  assert.equal(restored.filter(model => model.modelSource?.sourceId === 'ferry').length, 1, '重新登录后无需重启即可恢复')
+  service.assertReady(config)
+  status = 404
+  await service.refreshModels([native])
+  assert.throws(() => service.assertReady(config), /没有模型目录接口/, '404 要提示 Ferry 版本可能不兼容')
+  status = 200
+  await service.refreshModels([native])
+  const leaked = 'control-secret-must-not-leak'
+  await writeFile(runtimeFile, `{"port":${port},"token":"${leaked}"`)
+  await service.refreshModels([native])
+  assert.throws(() => service.assertReady(config), error => {
+    const message = error instanceof Error ? error.message : String(error)
+    assert.match(message, /运行状态异常/)
+    assert.ok(!message.includes(leaked), '错误信息不能包含状态文件内容')
+    return true
+  })
+  console.log('Claude Ferry：三类来源共存、真实能力、独立运行时、故障隔离、刷新恢复与失败原因通过')
 } finally {
   configureClaudeSourceRuntime(undefined)
   await new Promise<void>(resolve => server.close(() => resolve()))

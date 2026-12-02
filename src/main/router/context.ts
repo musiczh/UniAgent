@@ -113,7 +113,7 @@ export class RouterContextService {
         origin: { kind: 'requirement' as const, objectId: row.id }, sourceKind: source.kind }))].sort((a, b) => b.at - a.at).slice(0, 3) }
   }
   async detail(id: string): Promise<RouterObject | undefined> {
-    const session = this.sources.sessions().find(row => row.id === id && isTaskTitleEligible(row))
+    const session = this.sources.sessions().find(row => row.id === id && isTaskTitleEligible(row) && !row.teamBinding)
     if (!session) return undefined
     if (!this.detailed.has(id)) { this.detailed.add(id); this.tasks.delete(id) }
     const requirement = (await this.sources.requirements()).find(row => row.id === session.config.requirementId)
@@ -136,12 +136,13 @@ export class RouterContextService {
       sources.push(source(project.id, 'reference', JSON.stringify({ uri: path, notice: '项目定义未读取，不能仅凭某个局部需求推断完整项目范围；必要时按实际目录补读项目资料。' }), project.updatedAt, '项目资料入口（未读）', { kind: 'reference', uri: path }))
     }
     return { id: project.id, kind: 'space', title: project.name, summary: sources[0].text, projectId: project.id, version: String(project.updatedAt), sources,
+      archived: !!project.archived,
       lastBusinessUpdatedAt: Math.max(project.updatedAt, ...children.map(row => row.lastBusinessUpdatedAt || 0)),
       recentChanges: children.flatMap(row => row.recentChanges || []).sort((a, b) => b.at - a.at).slice(0, 3) }
   }
   async objects(): Promise<RouterObject[]> {
     const spaces = this.sources.projects(), requirements = await this.sources.requirements(), owners = new Map(requirements.map(row => [row.id, row.projectId]))
-    const sessions = this.sources.sessions().filter(isTaskTitleEligible), tasks: RouterObject[] = []
+    const sessions = this.sources.sessions().filter(row => isTaskTitleEligible(row) && !row.teamBinding), tasks: RouterObject[] = []
     // Bound history hydration; newly available metadata never waits for a model call.
     for (let index = 0; index < sessions.length; index += 4) tasks.push(...await Promise.all(sessions.slice(index, index + 4).map(session => this.task(session, owners.get(session.config.requirementId || '')))))
     const rows = await Promise.all(requirements.map(row => this.requirement(row, tasks)))

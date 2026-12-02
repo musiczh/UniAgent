@@ -35,6 +35,21 @@ try {
     store.saveOrThrow([{ ...base, status }])
     assert.equal(store.load()[0].status, ['completed', 'error', 'interrupted', 'cancelled'].includes(status) ? status : 'idle')
   }
+  const teamLeader: Session = { ...base, id: 'team-leader', teamBinding: { teamProjectId: 'tp', memberId: 'leader', isLeader: true } }
+  const teamMember: Session = { ...base, id: 'team-member', teamBinding: { teamProjectId: 'tp', memberId: 'member', isLeader: false } }
+  store.saveOrThrow([teamLeader, teamMember])
+  const teamRows = JSON.parse(readFileSync(file, 'utf8'))
+  assert.equal(teamRows[0].teamBinding.isLeader, true)
+  assert.equal('isLeader' in teamRows[1].teamBinding, false, 'non-Leader bindings persist without a false flag')
+  const restoredTeam = store.load()
+  assert.equal(restoredTeam.find(row => row.id === 'team-leader')?.teamBinding?.isLeader, true)
+  assert.equal(restoredTeam.find(row => row.id === 'team-member')?.teamBinding?.isLeader, undefined)
+  store.saveOrThrow([base, teamLeader])
+  const malformedTeam = JSON.parse(readFileSync(file, 'utf8'))
+  malformedTeam[1].teamBinding.isLeader = 'yes'
+  writeFileSync(file, JSON.stringify(malformedTeam))
+  assert.deepEqual(store.load().map(row => row.id), ['one'], 'malformed isLeader values are rejected without dropping valid siblings')
+  store.saveOrThrow([base])
   const valid = JSON.parse(readFileSync(file, 'utf8'))[0]
   writeFileSync(file, JSON.stringify([null, { ...valid, config: { agentId: 'codex' } }, valid, { ...valid, createdAt: -1 }]))
   assert.equal(store.load().length, 1, 'a corrupt sibling must not erase a valid session')

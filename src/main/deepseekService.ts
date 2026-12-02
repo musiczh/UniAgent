@@ -9,7 +9,8 @@ import { promisify } from 'node:util'
 import { resolveUserDataHome } from './userData.ts'
 import { decryptLocalSecret, encryptLocalSecret, isLocalSecret } from './localSecretStore'
 import { migrateLegacySecrets } from './legacySecretMigration'
-import { ACPRunner, assertACPProviderConfig } from './acp/acpRunner.ts'
+import { ACPRunner } from './acp/acpRunner.ts'
+import { flushACPProcessRecords } from './acp/acpProcessLifecycle.ts'
 import { DEEPSEEK_BASE_URL, DEEPSEEK_PACKAGE, DEEPSEEK_VERIFIED_VERSION, deepseekBaseUrl, type DeepSeekConnectionInput, type DeepSeekConnectionSnapshot, type DeepSeekInstallPhase } from '../shared/deepseek.ts'
 import { ALL_EFFORTS, type AgentDef, type ModelDef, type SessionConfig } from '../shared/types.ts'
 import type { CodexSourceQuota } from '../shared/codexSources'
@@ -19,7 +20,7 @@ import { DeepSeekHostService, probeDeepSeekHost } from './deepseekHostService.ts
 import { DeepSeekAccountService } from './deepseekAccountService.ts'
 import { ensureDeepSeekNode, privateNodeBin } from './deepseekNodeRuntime.ts'
 import type { DeepSeekHostClient } from './deepseekHostClient.ts'
-import { deepseekHostContract } from './deepseekHostContract.ts'
+import { assertDeepSeekHostConfig, deepseekHostContract } from './deepseekHostContract.ts'
 import { prepareDeepSeekHostContext, registerDeepSeekHostContext } from './deepseekHostContext.ts'
 
 const execFileP = promisify(execFile)
@@ -63,7 +64,8 @@ async function startManagedHost(activating = false): Promise<DeepSeekHostClient>
     managedHostIdentity = identity
   }
   const client = await managedHost.start()
-  registerDeepSeekHostContext(client, home, async sessionId => (await import('./handoff.ts')).handoffMcpServers(sessionId))
+  registerDeepSeekHostContext(client, home, async sessionId => (await import('./handoff.ts')).handoffMcpServers(sessionId),
+    () => managedHost?.refreshTrackedProcesses())
   return client
 }
 export async function readDeepSeekConnection(): Promise<DeepSeekConnectionSnapshot> {
@@ -105,8 +107,13 @@ export async function closeDeepSeekHost(): Promise<void> {
   await installFlight?.catch(() => undefined)
   await accountService?.close()
   await managedHostFlight?.catch(() => undefined)
-  await managedHost?.stop()
-  managedHost = undefined
+  try {
+    await managedHost?.stop()
+  } finally {
+    managedHost = undefined
+    // before-quit must not finish with a stale record that a later startup would treat as a live owner.
+    await flushACPProcessRecords().catch(() => undefined)
+  }
 }
 function activeRuntimeDir(root: string): string {
   const pointer = join(root, 'active-runtime.json')
@@ -294,7 +301,7 @@ export function deepseekRuntimeEnv(home = paths().home, runtime = paths().runtim
 }
 export function deepseekSessionRuntimeEnv(sessionId: string, config: SessionConfig): NodeJS.ProcessEnv {
   if (!sessionId || typeof sessionId !== 'string') throw new Error('DeepSeek 会话 ID 无效')
-  assertACPProviderConfig('deepseek', config)
+  assertDeepSeekHostConfig(config)
   return runtimeEnvironment(paths().home)
 }
 let installFlight: Promise<DeepSeekConnectionSnapshot> | undefined
@@ -302,7 +309,7 @@ async function probeRuntime(agent: AgentDef, bin: string) {
   const nodeBin = privateNodeBin(paths().root)
   const { stdout } = await execFileP(bin, ['--version'], { timeout: 15_000, env: { ...process.env, ...(nodeBin ? { PATH: nodeBin + delimiter + (process.env.PATH || '') } : {}) } })
   const dir = await mkdtemp(join(tmpdir(), 'uniagent-dsh-probe-'))
-  const runner = new ACPRunner('deepseek-probe', { n: 0 }, { ...agent, bin }, { agentId: agent.id, workdir: dir, permissionMode: 'ask' }, undefined, deepseekRuntimeEnv(join(dir, 'home'), dirname(dirname(dirname(bin)))))
+  const runner = new ACPRunner('deepseek-probe', { n: 0 }, { ...agent, bin }, { agentId: agent.id, workdir: dir, permissionMode: 'full-access' }, undefined, deepseekRuntimeEnv(join(dir, 'home'), dirname(dirname(dirname(bin)))))
   try { return { contract:(await runner.probeSession(false)).contract, version:stdout.trim().split('\n')[0] } }
   finally { await runner.disposeAndWait(); await rm(dir, { recursive:true, force:true, maxRetries:5, retryDelay:500 }) }
 }
@@ -356,10 +363,13 @@ export function installDeepSeek(version = DEEPSEEK_VERIFIED_VERSION): Promise<De
           throw new Error('DeepSeek 更新后未提供可用模型，请检查登录状态后重试')
         }
       } catch (error) {
-        await (managedHost as DeepSeekHostService | undefined)?.stop()
-        managedHost = undefined
+        // Roll the pointer back first: a failing shutdown must never strand the App on the
+        // candidate runtime that just failed verification.
         if (existsSync(currentRuntime)) await activate(currentRuntime.slice(root.length + 1))
         else await rm(join(root, 'active-runtime.json'), { force: true })
+        const candidate = managedHost as DeepSeekHostService | undefined
+        // Keep the reference when the candidate Host will not close, so the next start retries.
+        if (candidate && await candidate.stop().then(() => true, () => false)) managedHost = undefined
         throw error
       }
     } finally {

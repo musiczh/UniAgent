@@ -2,8 +2,9 @@ import type { TeamProject } from '@shared/teamTypes'
 import { teamCanArchive } from '../teamSessions'
 import { useRequirements } from '../useRequirements'
 import { confirmArchiveRequirement } from './RequirementPicker'
+import { confirmArchiveProject } from '../projectArchive'
 import type { Requirement } from '@shared/requirementTypes'
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react'
 import type { AgentDef, Project, Session, SessionConfig } from '@shared/types'
 import { isToolSession, sessionDedupKey } from '@shared/types'
 import { isSessionBusy, type SessionActivityStatus } from '@shared/sessionStatus'
@@ -103,7 +104,11 @@ export function SessionList({
   const { requirements, error: requirementLoadError } = useRequirements()
   const [requirementError, setRequirementError] = useState('')
   const [archivingRequirement, setArchivingRequirement] = useState<string | null>(null)
+  const [projectError, setProjectError] = useState('')
+  const [archivingProject, setArchivingProject] = useState<string | null>(null)
+  const projectArchiveLock = useRef(false)
   const [showArchivedRequirements, setShowArchivedRequirements] = useState(false)
+  const [showArchivedProjects, setShowArchivedProjects] = useState(false)
   const [showArchived, setShowArchived] = useState(false)
   const [showTools, setShowTools] = useState(false)
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({ [ASSISTANT_SESSION_GROUP_KEY]: true })
@@ -113,7 +118,7 @@ export function SessionList({
   const [multiSelect, setMultiSelect] = useState(false)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   // 需求4: right-click context menu anchored to a row (rename / pin / archive…).
-  const [menu, setMenu] = useState<{ kind: 'session' | 'requirement'; id: string; x: number; y: number } | null>(null)
+  const [menu, setMenu] = useState<{ kind: 'session' | 'requirement' | 'project'; id: string; x: number; y: number } | null>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const menuTriggerRef = useRef<HTMLDivElement | null>(null)
   // 需求4: inline rename editor — holds the session id being renamed.
@@ -181,9 +186,11 @@ export function SessionList({
     }
     loadProjects()
     window.addEventListener('uniagent-projects-changed', loadProjects)
+    const offProjects = window.uniagent.onProjectsChanged?.(loadProjects)
     return () => {
       disposed = true
       window.removeEventListener('uniagent-projects-changed', loadProjects)
+      offProjects?.()
     }
   }, [])
 
@@ -661,6 +668,110 @@ export function SessionList({
     catch (e) { setRequirementError(e instanceof Error ? e.message : String(e)) }
     finally { setArchivingRequirement(null) }
   }
+  async function changeProjectArchived(project: Project): Promise<void> {
+    if (projectArchiveLock.current || archivingProject) return
+    closeMenu()
+    const archived = !project.archived
+    if (archived && !confirmArchiveProject(project, requirements.filter(requirement => requirement.projectId === project.id && requirement.status !== 'archived').length)) return
+    projectArchiveLock.current = true; setArchivingProject(project.id); setProjectError('')
+    try {
+      await window.uniagent.setProjectArchived(project.id, archived)
+      window.dispatchEvent(new Event('uniagent-projects-changed'))
+    } catch (e) { setProjectError(e instanceof Error ? e.message : String(e)) }
+    finally { projectArchiveLock.current = false; setArchivingProject(null) }
+  }
+  const openProjectMenu = (project: Project, event: MouseEvent<HTMLDivElement>): void => {
+    if (project.isDefault || archivingProject) return
+    event.preventDefault(); event.stopPropagation()
+    menuTriggerRef.current = event.currentTarget
+    setMenu({ kind: 'project', id: project.id, x: event.clientX, y: event.clientY })
+  }
+  const openProjectMenuFromKey = (project: Project, event: KeyboardEvent<HTMLDivElement>): void => {
+    if (project.isDefault || archivingProject) return
+    if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return
+    event.preventDefault(); event.stopPropagation()
+    menuTriggerRef.current = event.currentTarget
+    const rect = event.currentTarget.getBoundingClientRect()
+    setMenu({ kind: 'project', id: project.id, x: rect.left, y: rect.bottom })
+  }
+  const projectGroupsActive = projectGroups.filter(group => !group.project.archived)
+  const projectGroupsArchived = projectGroups.filter(group => group.project.archived)
+  const renderProjectGroup = (project: Project, list: Session[], archivedGroup = false): JSX.Element => {
+    const key = 'project:' + project.id
+    const isCollapsed = !!collapsed[key]
+    const isPinned = pinnedProjectGroups.includes(project.id)
+    const directorySummary = [project.primaryDirectory, ...project.additionalDirectories].filter(Boolean).join('\n')
+    const groupDragProps = dragProps(
+      { kind: 'group', id: project.id, scope: 'groups:project' },
+      projectGroups.map((group) => group.project.id),
+      PROJECT_GROUP_ORDER_KEY,
+      setProjectGroupOrder
+    )
+    return (
+      <div
+        key={key}
+        data-sort-kind="group"
+        data-sort-key={key}
+        className={`sl-group ${
+          dragging?.kind === 'group' && dragging.id === project.id ? 'dragging' : ''
+        }`}
+        onDragOver={groupDragProps.onDragOver}
+        onDrop={groupDragProps.onDrop}
+      >
+        <div
+          className="sl-group-head"
+          {...groupDragProps}
+          tabIndex={0}
+          title={directorySummary || project.name}
+          onContextMenu={(event) => openProjectMenu(project, event)}
+          onKeyDown={(event) => openProjectMenuFromKey(project, event)}
+          onClick={() => setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }))}
+        >
+          <span className="sl-group-caret">
+            <Chevron open={!isCollapsed} />
+          </span>
+          <span className="sl-group-icon" aria-hidden>
+            <FolderIcon size={14} />
+          </span>
+          <span className="sl-group-name" title={directorySummary || project.name}>
+            {project.name}
+          </span>
+          <span className="sl-group-count">{list.length}</span>
+          <button
+            className={`sl-group-pin ${isPinned ? 'pinned' : ''}`}
+            type="button"
+            title={isPinned ? '取消固定分组' : '固定分组'}
+            aria-label={isPinned ? `取消固定 ${project.name} 分组` : `固定 ${project.name} 分组`}
+            aria-pressed={isPinned}
+            onClick={(e) => {
+              e.stopPropagation()
+              toggleStoredItem(PINNED_PROJECT_GROUPS_KEY, pinnedProjectGroups, project.id, setPinnedProjectGroups)
+            }}
+          >
+            <UiIcon name="pin" size={13} />
+          </button>
+          {!archivedGroup && <button
+            className="sl-group-add"
+            type="button"
+            title={`在 ${project.name} 新建任务`}
+            aria-label={`在 ${project.name} 新建任务`}
+            onClick={(e) => {
+              e.stopPropagation()
+              onQuickCreate?.({ projectId: project.id })
+            }}
+          >
+            <UiIcon name="plus" size={14} />
+          </button>}
+        </div>
+        {!isCollapsed && (
+          <div className="sl-group-body">
+            {/* Keep the per-row Agent icon because one project can mix Agents. */}
+            {list.map((s) => renderRow(s, { indent: true, scope: key }))}
+          </div>
+        )}
+      </div>
+    )
+  }
   const viewEmpty = view === 'byRequirement' ? false : view === 'all'
     ? active.length === 0
     : view === 'byAgent'
@@ -681,7 +792,7 @@ export function SessionList({
         ]}
       />
 
-      {(deletionError || requirementError || (view === 'byRequirement' && requirementLoadError)) && <div className="requirement-error" role="alert">{deletionError || requirementError || requirementLoadError}</div>}
+      {(deletionError || requirementError || projectError || (view === 'byRequirement' && requirementLoadError)) && <div className="requirement-error" role="alert">{deletionError || requirementError || projectError || requirementLoadError}</div>}
       {batchMode && (
         <div className="sl-batch-bar">
           <span className="sl-batch-count">已选 {selected.size} 项</span>
@@ -689,7 +800,7 @@ export function SessionList({
             <button
               className="sl-batch-btn"
               disabled={selected.size === 0 || [...selected].some(id => { const session = sessions.find(s => s.id === id); return !session || !canArchive(session) })}
-              title="专家团需先停止并结束所有成员任务才能归档"
+              title="agent团队需先停止并结束所有成员任务才能归档"
               onClick={() => {
                 runExit([...selected], 'archive', (ids) => onArchiveMany(ids))
                 clearSelection()
@@ -698,7 +809,7 @@ export function SessionList({
               归档
             </button>
             <button
-              className="sl-batch-btn danger" disabled={selected.size === 0 || [...selected].some(id => { const session = sessions.find(s => s.id === id); return !session || !canDelete(session) })} title="运行中的专家团需先停止才能删除"
+              className="sl-batch-btn danger" disabled={selected.size === 0 || [...selected].some(id => { const session = sessions.find(s => s.id === id); return !session || !canDelete(session) })} title="运行中的agent团队需先停止才能删除"
               onClick={() => {
                 void deleteRows([...selected])
               }}
@@ -802,79 +913,13 @@ export function SessionList({
             )
             })
           ) : (
-            projectGroups.map(({ project, sessions: list }) => {
-            const key = 'project:' + project.id
-            const isCollapsed = !!collapsed[key]
-            const isPinned = pinnedProjectGroups.includes(project.id)
-            const directorySummary = [project.primaryDirectory, ...project.additionalDirectories].filter(Boolean).join('\n')
-            const groupDragProps = dragProps(
-              { kind: 'group', id: project.id, scope: 'groups:project' },
-              projectGroups.map((group) => group.project.id),
-              PROJECT_GROUP_ORDER_KEY,
-              setProjectGroupOrder
-            )
-            return (
-              <div
-                key={key}
-                data-sort-kind="group"
-                data-sort-key={key}
-                className={`sl-group ${
-                  dragging?.kind === 'group' && dragging.id === project.id ? 'dragging' : ''
-                }`}
-                onDragOver={groupDragProps.onDragOver}
-                onDrop={groupDragProps.onDrop}
-              >
-                <div
-                  className="sl-group-head"
-                  {...groupDragProps}
-                  title={directorySummary || project.name}
-                  onClick={() => setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }))}
-                >
-                  <span className="sl-group-caret">
-                    <Chevron open={!isCollapsed} />
-                  </span>
-                  <span className="sl-group-icon" aria-hidden>
-                    <FolderIcon size={14} />
-                  </span>
-                  <span className="sl-group-name" title={directorySummary || project.name}>
-                    {project.name}
-                  </span>
-                  <span className="sl-group-count">{list.length}</span>
-                  <button
-                    className={`sl-group-pin ${isPinned ? 'pinned' : ''}`}
-                    type="button"
-                    title={isPinned ? '取消固定分组' : '固定分组'}
-                    aria-label={isPinned ? `取消固定 ${project.name} 分组` : `固定 ${project.name} 分组`}
-                    aria-pressed={isPinned}
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      toggleStoredItem(PINNED_PROJECT_GROUPS_KEY, pinnedProjectGroups, project.id, setPinnedProjectGroups)
-                    }}
-                  >
-                    <UiIcon name="pin" size={13} />
-                  </button>
-                  <button
-                    className="sl-group-add"
-                    type="button"
-                    title={`在 ${project.name} 新建任务`}
-                    aria-label={`在 ${project.name} 新建任务`}
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      onQuickCreate?.({ projectId: project.id })
-                    }}
-                  >
-                    <UiIcon name="plus" size={14} />
-                  </button>
-                </div>
-                {!isCollapsed && (
-                  <div className="sl-group-body">
-                    {/* Keep the per-row Agent icon because one project can mix Agents. */}
-                    {list.map((s) => renderRow(s, { indent: true, scope: key }))}
-                  </div>
-                )}
-              </div>
-            )
-            })
+            <>
+              {projectGroupsActive.map(({ project, sessions: list }) => renderProjectGroup(project, list))}
+              {projectGroupsArchived.length > 0 && <div className="sl-archive">
+                <button type="button" className={'sl-archive-head' + (showArchivedProjects ? ' is-open' : '')} aria-expanded={showArchivedProjects} onClick={() => setShowArchivedProjects(value => !value)}><span className="sl-archive-caret"><Chevron open={showArchivedProjects} /></span><span>已归档项目</span><span className="sl-group-count">{projectGroupsArchived.length}</span></button>
+                {showArchivedProjects && <div className="sl-archive-body">{projectGroupsArchived.map(({ project, sessions: list }) => renderProjectGroup(project, list, true))}</div>}
+              </div>}
+            </>
           )}
         </div>
       )}
@@ -999,7 +1044,8 @@ export function SessionList({
         (() => {
           const s = menu.kind === 'session' ? sessions.find((x) => x.id === menu.id) : undefined
           const requirement = menu.kind === 'requirement' ? requirements.find((r) => r.id === menu.id) : undefined
-          if (!s && !requirement) return null
+          const project = menu.kind === 'project' ? projects.find((p) => p.id === menu.id) : undefined
+          if (!s && !requirement && !project) return null
           return (
             <>
               {/* Click-away + right-click-away layer closes the menu. */}
@@ -1015,7 +1061,7 @@ export function SessionList({
                 ref={menuRef}
                 className="ctx-menu"
                 role="menu"
-                aria-label={requirement ? '需求操作' : '会话操作'}
+                aria-label={requirement ? '需求操作' : project ? '项目操作' : '会话操作'}
                 style={{ left: menu.x, top: menu.y }}
                 onKeyDown={(e) => {
                   if (e.key === 'Escape') {
@@ -1035,7 +1081,15 @@ export function SessionList({
                   }
                 }}
               >
-                {requirement ? <>
+                {project ? <>
+                  {project.archived
+                    ? <button type="button" role="menuitem" className="ctx-item" disabled={!!archivingProject} onClick={() => void changeProjectArchived(project)}>
+                      <UiIcon name="refresh" size={15} /> 恢复项目
+                    </button>
+                    : <button type="button" role="menuitem" className="ctx-item danger" disabled={!!archivingProject} onClick={() => void changeProjectArchived(project)}>
+                      <UiIcon name="archive" size={15} /> 归档项目
+                    </button>}
+                </> : requirement ? <>
                   <button type="button" role="menuitem" className="ctx-item" onClick={() => { closeMenu(); onOpenRequirement?.(requirement.docPath, requirement.dir) }}>
                     <UiIcon name="file" size={15} /> 打开需求上下文
                   </button>
@@ -1089,7 +1143,7 @@ export function SessionList({
                 <button
                   type="button"
                   role="menuitem"
-                  className="ctx-item danger" disabled={!canDelete(s!)} title={s!.teamBinding && !canDelete(s!) ? '运行中的专家团需先停止才能删除' : undefined}
+                  className="ctx-item danger" disabled={!canDelete(s!)} title={s!.teamBinding && !canDelete(s!) ? '运行中的agent团队需先停止才能删除' : undefined}
                   onClick={() => {
                     closeMenu()
                     void deleteRows([s!.id])

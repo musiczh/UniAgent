@@ -5,6 +5,7 @@ import type { EventEmitter } from 'node:events'
 import { parseCodexModelKey } from '../shared/codexModelIdentity'
 import type { LocalModelsSnapshot } from '../shared/localModels'
 import { taskTitleHistory } from './taskTitleContext'
+import { isNewTurnReplyExecutionBoundary, joinReplyTexts } from '../shared/turnReplies'
 
 export interface TaskTitleSelectionChange { agentId: string; modelSource?: CodexModelSourceRef; model?: string }
 type TitleSelection = Pick<TaskTitleGenerationConfig, 'agentId' | 'model' | 'modelSource'>
@@ -72,6 +73,17 @@ type PendingInput = {
   latestReply?: { id?: string; text: string }
   finalResponse?: string
   previousResponse?: string
+  /** Replies since the last real execution boundary; one logical final answer. */
+  trailingReplies: Map<string, string>
+  /** Execution bodies already started in this turn; their late terminal snapshots are not boundaries. */
+  seenExecutions: Set<string>
+}
+
+/** Final answer text: an explicit final answer wins, else the merged trailing replies. */
+function pendingResponse(input: PendingInput): string | undefined {
+  return input.finalResponse ||
+    (input.trailingReplies.size > 0 ? joinReplyTexts([...input.trailingReplies.values()]) : undefined) ||
+    input.latestReply?.text
 }
 
 /** Ordinary managed tasks use the independent service, even while unconfigured or disabled. */
@@ -92,12 +104,25 @@ export class TaskTitleIntegration {
     if (event.type === 'user_message' || event.type === 'goal_message') {
       const previous = this.inputs.get(event.sessionId)
       if (previous?.event.seq === event.seq && previous.event.ts === event.ts) return
-      if (event.payload.automaticRecovery || event.payload.recoveryIntermediate || event.payload.source === 'mcp') {
+      const internalTeamEvent = !!session.teamBinding && event.payload.source === 'mcp' &&
+        typeof event.payload.text === 'string' && event.payload.text.startsWith('[team_event：')
+      if (event.payload.automaticRecovery || event.payload.recoveryIntermediate || event.payload.source === 'mcp' && !internalTeamEvent) {
         this.inputs.delete(event.sessionId)
         return
       }
+      if (internalTeamEvent) {
+        if (!previous) return
+        previous.turnId = undefined
+        if (!previous.reply) previous.completed = false
+        return
+      }
       this.inputs.set(event.sessionId, { event, accepted: false, completed: false,
-        previousResponse: previous?.finalResponse || previous?.latestReply?.text,
+        previousResponse: previous ? pendingResponse(previous) : undefined,
+        trailingReplies: new Map(),
+        // A user append (steer) keeps the turn's already started background executions.
+        seenExecutions: event.payload.appendedToTurn === true
+          ? new Set<string>(previous?.seenExecutions ?? [])
+          : new Set<string>(),
         ...(event.payload.appendedToTurn === true ? { turnId: previous?.turnId } : {}) })
       return
     }
@@ -106,11 +131,16 @@ export class TaskTitleIntegration {
     if (!input) return
     const turnId = typeof event.payload.turnId === 'string' && event.payload.turnId.trim() || undefined
     if (event.type === 'turn_started') {
-      if (turnId && input.turnId && input.turnId !== turnId) input.reply = undefined
+      if (turnId && input.turnId && input.turnId !== turnId) {
+        input.reply = undefined
+        input.seenExecutions.clear()
+      }
       if (turnId) input.turnId = turnId
       return
     }
     if (turnId && input.turnId && turnId !== input.turnId) return
+    const isNewBoundary = isNewTurnReplyExecutionBoundary(event, input.seenExecutions)
+    if (isNewBoundary && !input.finalResponse) input.trailingReplies.clear()
     if (event.type === 'agent_message' && event.payload.kind !== 'thinking' && !['failed', 'cancelled'].includes(event.state || '')) {
       const id = typeof event.payload.id === 'string' ? event.payload.id : undefined
       const latest = input.latestReply
@@ -119,6 +149,7 @@ export class TaskTitleIntegration {
       if (latestText.trim()) {
         input.latestReply = { id, text: latestText }
         if (event.payload.phase === 'final_answer') input.finalResponse = latestText
+        if (event.payload.phase !== 'commentary') input.trailingReplies.set(id ?? 'last', latestText)
       }
       if (input.completed) return
       const text = typeof event.payload.text === 'string' ? event.payload.text
@@ -132,7 +163,7 @@ export class TaskTitleIntegration {
     }
     if (event.type === 'turn_completed' || input.reply && ['tool_call', 'command_exec', 'file_change', 'approval_request', 'reasoning'].includes(event.type)) input.completed = true
     if (event.type === 'turn_completed' && input.accepted && !['failed', 'cancelled'].includes(event.state || '')) {
-      const response = input.finalResponse || input.latestReply?.text
+      const response = pendingResponse(input)
       if (response) this.service.completed?.(event.sessionId, response, `${event.sessionId}:${input.event.seq}:${input.event.ts}`)
     }
   }

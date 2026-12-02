@@ -306,13 +306,21 @@ export class QueuedSendStack extends Component<{ queue: QueueItem[]; children: R
   }
 }
 
-type MotionSnapshot = { rect: DOMRect; copy: HTMLElement; signature: string }
+type MotionSnapshot = { rect: DOMRect; copy: HTMLElement; signature: string; visible: boolean }
+
+function elementVisibleInScrollContainer(element: HTMLElement, rect: DOMRect): boolean {
+  const scrollParent = element.closest('.task-board-column-scroll')
+  if (!scrollParent) return true
+  const bounds = scrollParent.getBoundingClientRect()
+  return rect.bottom > bounds.top && rect.top < bounds.bottom && rect.right > bounds.left && rect.left < bounds.right
+}
 
 /** Observe actual DOM changes, including child request state, without remounting inputs. */
-export function useLayoutMotion(ref: RefObject<HTMLElement>, enabled = true, selector = '[data-motion-key]', move = true): void {
+export function useLayoutMotion(ref: RefObject<HTMLElement>, enabled = true, selector = '[data-motion-key]', move = true, ignoredControls?: string): void {
   useLayoutEffect(() => {
     const root = ref.current
     if (!root || !enabled) return
+    const ignoredMutations = ignoredControls ? `[data-motion-ignore], ${ignoredControls}` : '[data-motion-ignore]'
     let previous = new Map<string, MotionSnapshot>(), frame = 0, initial = true
     const running = new Map<string, { element: HTMLElement; cancel: () => void }>()
     const entries = new Map<string, FlowEntry>()
@@ -332,7 +340,7 @@ export function useLayoutMotion(ref: RefObject<HTMLElement>, enabled = true, sel
         if (element.closest('.router-history-segment')) {
           entries.get(key)?.cancel()
           const rect = element.getBoundingClientRect()
-          next.set(key, { rect, copy: visualCopy(element, rect), signature: element.textContent || '' })
+          next.set(key, { rect, copy: visualCopy(element, rect), signature: element.textContent || '', visible: elementVisibleInScrollContainer(element, rect) })
           continue
         }
         let entry = entries.get(key)
@@ -344,12 +352,16 @@ export function useLayoutMotion(ref: RefObject<HTMLElement>, enabled = true, sel
         const rect = element.getBoundingClientRect()
         if (entry) rect.height = entry.targetHeight
         if (!rect.width || !rect.height) continue
-        const signature = element.textContent + '|' + [...element.querySelectorAll('button,input')].map(node => `${(node as HTMLButtonElement).disabled}:${(node as HTMLInputElement).checked}`).join(',')
+        const visible = elementVisibleInScrollContainer(element, rect)
+        const signatureRoot = ignoredControls && element.querySelector(ignoredControls) ? element.cloneNode(true) as HTMLElement : element
+        if (signatureRoot !== element && ignoredControls) signatureRoot.querySelectorAll(ignoredControls).forEach(node => node.remove())
+        const controls = signatureRoot.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLFieldSetElement>(ignoredControls ? 'button,input,fieldset' : 'button,input')
+        const signature = signatureRoot.textContent + '|' + [...controls].map(node => `${node.disabled}:${'checked' in node && node.checked}`).join(',')
         const old = previous.get(key)
         const reuse = old && old.signature === signature
         const copy = reuse ? old.copy : visualCopy(element, rect)
         if (reuse) Object.assign(copy.style, { left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.width}px`, height: `${rect.height}px` })
-        next.set(key, { rect, copy, signature })
+        next.set(key, { rect, copy, signature, visible })
         if (initial || reduceMotion()) continue
         const from = interrupted.get(key) || old?.rect
         if (entry) continue
@@ -357,19 +369,23 @@ export function useLayoutMotion(ref: RefObject<HTMLElement>, enabled = true, sel
           const nextEntry = animateFlowEntry(element, 360, 0, () => entries.delete(key)); entries.set(key, nextEntry)
           continue
         }
-        const moved = move && from && (Math.abs(from.left - rect.left) > 1 || Math.abs(from.top - rect.top) > 1)
+        const movedX = move && !!from && Math.abs(from.left - rect.left) > 1
+        const movedY = move && !!from && Math.abs(from.top - rect.top) > 1
+        const moved = movedX || movedY
         const resized = old && Math.abs(old.rect.height - rect.height) > 1
         if (!old || moved || resized || old.signature !== signature) {
           let target = element, restore = (): void => {}
-          if (moved) {
+          if (movedX) {
             target = visualCopy(element, rect)
             document.body.appendChild(target)
             const opacity = element.style.opacity
             element.style.opacity = '0'
             restore = () => { target.remove(); element.style.opacity = opacity }
           }
-          const animation = target.animate(moved ? [
+          const animation = target.animate(movedX ? [
             { transform: `translate(${from!.left - rect.left}px,${from!.top - rect.top}px)` }, { transform: 'translate(0,0)' }
+          ] : movedY ? [
+            { transform: `translate(0px,${from!.top - rect.top}px)` }, { transform: 'translate(0,0)' }
           ] : !old ? [
             { opacity: 0, transform: 'translateY(8px)' }, { opacity: 1, transform: 'translateY(0)' }
           ] : [
@@ -381,7 +397,7 @@ export function useLayoutMotion(ref: RefObject<HTMLElement>, enabled = true, sel
           void animation.finished.then(() => { restore(); if (running.get(key) === row) running.delete(key) }, () => {})
         }
       }
-      if (!initial && !reduceMotion()) for (const [key, old] of previous) if (!next.has(key)) {
+      if (!initial && !reduceMotion()) for (const [key, old] of previous) if (!next.has(key) && old.visible) {
         const copy = old.copy
         document.body.appendChild(copy)
         const animation = copy.animate([{ opacity: 1 }, { opacity: 0, transform: 'translateY(-6px)' }], { duration: 160, easing: 'ease-out' })
@@ -396,7 +412,7 @@ export function useLayoutMotion(ref: RefObject<HTMLElement>, enabled = true, sel
     const observer = new MutationObserver(records => {
       const relevant = records.some(record => {
         const target = record.target instanceof Element ? record.target : record.target.parentElement
-        if (target?.closest('[data-motion-ignore]')) return false
+        if (target?.closest(ignoredMutations)) return false
         return !!target?.closest(selector) || [...record.addedNodes, ...record.removedNodes].some(node =>
           node instanceof HTMLElement && (node.matches(selector) || !!node.querySelector(selector) ||
             !!node.dataset.motionKey && previous.has(node.dataset.motionKey) ||
@@ -411,5 +427,5 @@ export function useLayoutMotion(ref: RefObject<HTMLElement>, enabled = true, sel
     })
     observer.observe(root, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class', 'hidden', 'disabled', 'aria-busy', 'aria-expanded'] })
     return () => { observer.disconnect(); cancelAnimationFrame(frame); for (const row of running.values()) row.cancel(); for (const entry of entries.values()) entry.cancel() }
-  }, [ref, enabled, selector, move])
+  }, [ref, enabled, selector, move, ignoredControls])
 }

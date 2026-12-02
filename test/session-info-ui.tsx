@@ -17,6 +17,9 @@ const result = await renderEventStream([], 'idle', 'session-info-ui', {
     const a={id:'a',title:'原生会话信息入口',nativeSessionId:'native-a',status:'idle',createdAt:1,
       taskMetadata:{title:'任务信息标题',description:'保留任务描述，\\n第二段完整显示。'},config:{agentId:'codex',workdir:'/workspace/a',permissionMode:'ask'}};
     const b={...a,id:'b',title:'另一个会话',taskMetadata:undefined,nativeSessionId:'native-b',config:{...a.config,agentId:'grok',workdir:'/workspace/b'}};
+    const leader={...a,id:'leader',title:'团队原生标题',teamBinding:{teamProjectId:'tp',memberId:'leader',isLeader:true},config:{...a.config,projectId:'p',requirementId:'r'}};
+    const projects=[{id:'p',name:'团队项目',primaryDirectory:'/workspace',additionalDirectories:[],createdAt:1,updatedAt:1}];
+    const requirements=[{id:'r',name:'团队需求',projectId:'p',status:'active',createdAt:1,updatedAt:1}];
     const agent=id=>({id,name:id,adapter:id,models:[],capabilities:{permissionModes:[],sessionFork:false}});
     const agents=[agent('codex'),agent('grok')];
     window.uniagent=new Proxy({
@@ -26,10 +29,11 @@ const result = await renderEventStream([], 'idle', 'session-info-ui', {
     const host=document.body.appendChild(document.createElement('div'));host.id='session-info-fixture';
     host.style.cssText='position:absolute;top:0;left:0;width:700px;height:500px';
     const root=createRoot(host);
+    let generationClicks=0;
     const mount=(session=a,team=false)=>root.render(team
       ?React.createElement(MemberSession,{sessionId:session.id,sessions:[session],agents,events:[],loading:false,onBack:noop,onForkLatest:noop,
         p:{name:'团队项目',team:{leaderMemberId:'leader',members:[{id:'leader',role:{name:'成员角色'}}]},memberSessions:{leader:session.id},assignments:[],messages:[],interactions:[],inbox:[]}})
-      :React.createElement('div',{className:'session-view'},React.createElement(SessionHeader,{session,agents})));
+      :React.createElement('div',{className:'session-view'},React.createElement(SessionHeader,{session,agents,projects,requirements,onOpenGeneration:session.teamBinding?()=>{generationClicks++}:undefined})));
     const fullInfo=session=>{
       const info=sessionInfoSnapshot(session);
       info.native.find(field=>field.id==='workdir').path=session.config.workdir;
@@ -38,7 +42,7 @@ const result = await renderEventStream([], 'idle', 'session-info-ui', {
       info.local.push({id:'diagnosticLog',label:'诊断日志',value:'/logs/'+session.id+'.jsonl',path:'/logs/'+session.id+'.jsonl'});
       return info;
     };
-    window.infoFixture={a,b,requests,reveals,copies,errors,host,mount,fullInfo,
+    window.infoFixture={a,b,leader,requests,reveals,copies,errors,host,mount,fullInfo,generationClicks:()=>generationClicks,
       failCopy:value=>copyFails=value,failReveal:value=>revealFails=value};
     mount();
   `,
@@ -93,10 +97,16 @@ const result = await renderEventStream([], 'idle', 'session-info-ui', {
     const draft={...f.b,id:'draft',title:'尚未创建原生会话',nativeSessionId:undefined};f.mount(draft);await wait(()=>trigger()?.textContent.includes(draft.title),'draft mount');
     request=await open();request.resolve({native:[{id:'workdir',label:'工作目录',value:'/workspace/b'}],local:[{id:'sessionId',label:'会话 ID',value:'draft'}],errors:[]});
     await wait(()=>field('sessionId')==='draft','draft data');const draftFields=fields(),emptyDescription=field('taskDescription'),emptyCopyDisabled=pop().querySelector('[data-field=taskDescription] button').disabled;
+    f.mount(f.leader);await wait(()=>trigger()?.textContent.includes('任务信息标题')&&f.host.querySelector('.page-type-badge.task')&&f.host.querySelector('[aria-label="任务归属"]'),'team Leader task chrome');
+    const leaderChrome={badge:f.host.querySelector('.page-type-badge.task')?.textContent,ownership:f.host.querySelector('[aria-label="任务归属"]')?.textContent};
+    request=await open();request.resolve(f.fullInfo(f.leader));await wait(()=>field('taskTitle')==='任务信息标题','team Leader task info');
+    const leaderInfo={...leaderChrome,title:field('taskTitle'),description:field('taskDescription'),generation:!![...pop().querySelectorAll('button')].find(button=>button.textContent.includes('查看生成会话'))};
+    [...pop().querySelectorAll('button')].find(button=>button.textContent.includes('查看生成会话')).click();await tick();
+    const generationClicks=f.generationClicks();
     f.mount(f.a,true);await wait(()=>f.host.querySelector('.team-session-title')&&!pop(),'team mount');
     request=await open();request.resolve(f.fullInfo(f.a));await wait(()=>field('nativeSessionId')==='native-a','team info');
     const team={native:field('nativeSessionId'),title:trigger().textContent,taskAbsent:!field('taskTitle')};
-    return {idleCalls,initial,resolved,live,copies:f.copies,reveals:f.reveals,layout,escapeFocus,closeFocus,outsideFocus,failed,partialState,stableAfterOld,otherProvider,draftFields,emptyDescription,emptyCopyDisabled,team,errors:f.errors};
+    return {idleCalls,initial,resolved,live,copies:f.copies,reveals:f.reveals,layout,escapeFocus,closeFocus,outsideFocus,failed,partialState,stableAfterOld,otherProvider,draftFields,emptyDescription,emptyCopyDisabled,leaderInfo,generationClicks,team,errors:f.errors};
   })()`
 })
 
@@ -116,6 +126,8 @@ assert.ok(result.copies[1].includes(result.resolved.description) && result.copie
 assert.equal(result.emptyDescription, '当前记录中暂无任务描述。')
 assert.equal(result.emptyCopyDisabled, true)
 assert.equal(result.team.taskAbsent, true)
+assert.deepEqual(result.leaderInfo, { badge: '任务', ownership: '团队需求', title: '任务信息标题', description: '保留任务描述，\n第二段完整显示。', generation: true })
+assert.equal(result.generationClicks, 1, 'team Leader can open the generation conversation from task info')
 assert.equal(result.copies[0], 'native-a')
 assert.ok(result.copies[1].includes('long-directory/'.repeat(18) + 'history.jsonl'), 'copy all preserves the complete untruncated path')
 assert.ok(result.copies[1].includes('会话 ID: a') && result.copies[1].includes('诊断日志: /logs/a.jsonl'))

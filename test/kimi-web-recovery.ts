@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { KimiWebRunner } from '../src/main/kimiWebRunner.ts'
+import { appendEventSnapshot } from '../src/shared/eventSnapshots.ts'
 const runner: any = new KimiWebRunner('local', { n: 0 }, { id: 'kimi', adapter: 'kimi' } as any, { agentId: 'kimi', workdir: '/tmp' })
 const events: any[] = [], done: any[] = []
 let items: any[] = []
@@ -106,5 +107,112 @@ for (const state of ['missing', 'busy', 'active', 'queued']) {
   assert.equal(resumedEvents.filter(event => event.payload.code === 'recovery_turn_unconfirmed').length, state === 'missing' ? 1 : 0)
   assert.deepEqual(resumed.segments, before, 'recovering an unconfirmed turn must retain its displayed partial result')
   await resumed.disposeAndWait()
+}
+
+// 多步骤回合轮询重放：Step 0 已完成后，运行中多次 recover() 与滞后 in_flight_turn
+// 不得重复发射已终结段，也不得把旧旁白覆盖到后续步骤或顶到缓冲末尾。
+{
+  const multi: any = new KimiWebRunner('multi-step-replay', { n: 0 }, { id: 'kimi', adapter: 'kimi' } as any, { agentId: 'kimi', workdir: '/tmp' })
+  const emitted: any[] = []
+  multi.on('event', (event: any) => emitted.push(event))
+  let currentTranscript: any[] = []
+  multi.runtime = {
+    transcript: async () => ({ items: currentTranscript }),
+    getGoal: async () => null,
+    closeAndWait: async () => {}
+  }
+
+  await multi.onFrame({ type: 'turn.started', payload: { turnId: 't1' } })
+  await multi.onFrame({ type: 'thinking.delta', payload: { turnId: 't1', delta: '第一步思考' } })
+  await multi.onFrame({ type: 'assistant.delta', payload: { turnId: 't1', delta: '中间旁白' } })
+  await multi.onFrame({ type: 'tool.call.started', payload: { turnId: 't1', toolCallId: 'read-0', name: 'Read', args: { path: 'a.ts' } } })
+  await multi.onFrame({ type: 'tool.result', payload: { turnId: 't1', toolCallId: 'read-0', output: 'ok' } })
+  await multi.onFrame({ type: 'turn.step.started', payload: { turnId: 't1', step: 1 } })
+  await multi.onFrame({ type: 'thinking.delta', payload: { turnId: 't1', delta: '第二段思考完整内容' } })
+  await multi.onFrame({ type: 'assistant.delta', payload: { turnId: 't1', delta: '最终完整结论：方案如下' } })
+
+  // 轮询 1：Step 0 已完成，Step 1 仍在运行，且 in_flight_turn 滞后为 Step 0 文本与不完整思考前缀
+  const countBeforePoll1 = emitted.length
+  currentTranscript = [{
+    kind: 'turn',
+    turnId: 't1',
+    state: 'running',
+    origin: { kind: 'user' },
+    prompt: 'check',
+    steps: [
+      {
+        ordinal: 0,
+        state: 'completed',
+        frames: [
+          { kind: 'thinking', frameId: 'think-0', text: '第一步思考' },
+          { kind: 'text', role: 'assistant', frameId: 'text-0', text: '中间旁白' },
+          { kind: 'tool', frameId: 'tool-0', toolCallId: 'read-0', name: 'Read', state: 'done', output: 'ok' }
+        ]
+      },
+      {
+        ordinal: 1,
+        state: 'running',
+        frames: [
+          { kind: 'thinking', frameId: 'think-1', text: '第二段思考完整内容' },
+          { kind: 'text', role: 'assistant', frameId: 'text-1', text: '最终完整结论：方案如下' }
+        ]
+      }
+    ]
+  }]
+  await multi.recover({
+    as_of_seq: 20,
+    epoch: 'e1',
+    session: {},
+    pending_approvals: [],
+    pending_questions: [],
+    in_flight_turn: { turn_id: 't1', assistant_text: '中间旁白', thinking_text: '第二段' }
+  })
+  const countAfterPoll1 = emitted.length
+
+  // 继续流式追加 Step 1 最终答复，随后轮询 2 收到相同已完成 Step 0 与滞后前缀的 in_flight_turn
+  await multi.onFrame({ type: 'assistant.delta', payload: { turnId: 't1', delta: '，详情见下。' } })
+  const countBeforePoll2 = emitted.length
+  currentTranscript[0].steps[1].frames[1].text = '最终完整结论：方案如下，详情见下。'
+  await multi.recover({
+    as_of_seq: 21,
+    epoch: 'e1',
+    session: {},
+    pending_approvals: [],
+    pending_questions: [],
+    in_flight_turn: { turn_id: 't1', assistant_text: '最终完整结论', thinking_text: '第二段思考完整内容' }
+  })
+  const poll2Events = emitted.slice(countBeforePoll2)
+
+  // 回合完成：两个步骤均 completed
+  const countBeforeFinal = emitted.length
+  currentTranscript[0].state = 'completed'
+  currentTranscript[0].steps[1].state = 'completed'
+  await multi.recover({
+    as_of_seq: 22,
+    epoch: 'e1',
+    session: {},
+    pending_approvals: [],
+    pending_questions: [],
+    in_flight_turn: null
+  })
+  const finalEvents = emitted.slice(countBeforeFinal)
+
+  const step0NarrationSuccess = emitted.filter(e => e.type === 'agent_message' && e.state === 'success' && e.payload?.text === '中间旁白')
+  assert.equal(step0NarrationSuccess.length, 1, 'settled Step 0 agent_message must be emitted as success only once')
+  const step0ReasoningSuccess = emitted.filter(e => e.type === 'reasoning' && e.state === 'success' && e.payload?.text === '第一步思考')
+  assert.equal(step0ReasoningSuccess.length, 1, 'settled Step 0 reasoning must be emitted as success only once')
+  const step0ToolSuccess = emitted.slice(countBeforePoll1).filter(e => e.type === 'tool_call' && e.payload?.id === 'read-0' && e.state === 'success')
+  assert.equal(step0ToolSuccess.length, 1, 'settled Step 0 tool_call must not be re-emitted on later polls')
+  const step0NarrationId = step0NarrationSuccess[0].payload.id
+  assert.equal([...poll2Events, ...finalEvents].some(e => e.payload?.id === step0NarrationId || e.payload?.id === 'read-0'), false, 'Step 0 settled items must not re-emit in poll 2 or final recover')
+  assert.equal(emitted.slice(countAfterPoll1).some(e => e.type === 'agent_message' && e.payload?.id === step0NarrationId && e.state === 'running'), false, 'lagging in_flight_turn must not revert settled narration to running')
+  assert.equal(emitted.some(e => e.type === 'agent_message' && e.payload?.text === '最终完整结论'), false, 'lagging in_flight_turn must not truncate longer streamed Step 1 reply')
+
+  const buffered: any[] = []
+  for (const ev of emitted) appendEventSnapshot(buffered, ev)
+  const bufferedMessages = buffered.filter(e => e.type === 'agent_message')
+  assert.deepEqual(bufferedMessages.map(e => e.payload.text), ['中间旁白', '最终完整结论：方案如下，详情见下。'])
+  assert.equal(bufferedMessages.filter(e => e.payload.text === '中间旁白').length, 1)
+  await multi.disposeAndWait()
 }
 console.log('Kimi Web recovery: authoritative terminal, stable text identity, duplicate replay and cancellation passed')

@@ -19,7 +19,8 @@ const copies: Record<string, KimiErrorCopy> = {
   hello_timeout: { label: '连接超时', hint: '连接本地 Kimi 服务超时，请点「重试」重新检测。' },
   recovery_limit: { label: '自动恢复已达上限', hint: 'Kimi 服务在 5 分钟内已自动重启 2 次，会话已保留且未重发任务。请稍后重新检测。' },
   recovery_failed: { label: '自动恢复失败', hint: 'Kimi 本地服务重启后仍未通过健康检查，会话已保留且未重发任务。请检查本地 CLI 后重新检测。' },
-  shutdown_incomplete: { label: '服务回收未完成', hint: '无法确认原 Kimi 服务及所属进程已退出，已停止自动重启。会话已保留，请检查本地服务。' }
+  shutdown_incomplete: { label: '服务回收未完成', hint: '无法确认原 Kimi 服务及所属进程已退出，已停止自动重启。会话已保留，请检查本地服务。' },
+  payload_too_large: { label: '请求体过大', hint: '请求内容超出 Kimi 本地服务大小限制，请精简输入或分批发送附件。' }
 }
 export function kimiErrorCopy(message?: string): KimiErrorCopy | undefined {
   const kind = /^kimi_web_([a-z_]+)/.exec(message?.trim() || '')?.[1]

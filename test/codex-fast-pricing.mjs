@@ -70,7 +70,7 @@ try {
       async start() {}
       async request(method, params) {
         this.calls.push({ method, params })
-        if (method === 'thread/start' || method === 'thread/resume') return { thread: { id: params?.threadId || 'thread-1' } }
+        if (method === 'thread/start' || method === 'thread/resume') return { thread: { id: params?.threadId || 'thread-1' }, model: params.model, modelProvider: params.modelProvider }
         if (method === 'turn/start') return { turn: { id: `turn-${++this.turn}` } }
         return {}
       }

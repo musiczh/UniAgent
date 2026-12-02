@@ -7,7 +7,7 @@ import { acquireKimiWebService, closeKimiWebServices } from '../src/main/kimiWeb
 import { KimiWebError } from '../src/main/kimiWebTransport.ts'
 import { KimiWebServer } from '../src/main/kimiWebServer.ts'
 import { probeKimiWeb } from '../src/main/kimiWebContract.ts'
-import { ACPRecoveryError, closeACPConnections, inspectACPProcess, prepareACPConnections } from '../src/main/acp/acpProcessLifecycle.ts'
+import { ACPRecoveryError, closeACPConnections, flushACPProcessRecords, inspectACPProcess, prepareACPConnections, rememberACPProcesses } from '../src/main/acp/acpProcessLifecycle.ts'
 
 // Regression: discovery must reuse a live kimi web service even though kimi
 // rewrites its process title to "kimi-code" (ps can never show the executable
@@ -45,10 +45,10 @@ const expectError = async (flight: Promise<unknown>): Promise<string> => {
 // A kimi web service that behaves like the official CLI: it rewrites its
 // process title, registers itself under server/instances and only answers
 // authenticated loopback requests. `banner` selects the ready signal style.
-const fixtureSource = (banner: 'ready' | 'banner'): string => `
+const fixtureSource = (banner: 'ready' | 'banner', version = '2.2.0', instanceName?: string, startedAt?: number): string => `
 const fs = require('node:fs'), http = require('node:http'), path = require('node:path');
 process.title = 'kimi-code';
-const home = process.env.KIMI_CODE_HOME, serverId = 'fixture-' + process.pid;
+const home = process.env.KIMI_CODE_HOME, serverId = 'fixture-' + process.pid, instanceFile = ${JSON.stringify(instanceName || '')} || serverId;
 let stalled = false;
 process.on('message', value => { stalled = value === 'stall'; process.send('ack'); });
 fs.writeFileSync(path.join(home, 'server.token'), 'fixture-secret', { mode: 0o600 });
@@ -57,24 +57,33 @@ const server = http.createServer((req, res) => {
   if (stalled) return;
   if (req.headers.authorization !== 'Bearer fixture-secret') { res.writeHead(401); return res.end(JSON.stringify({ code: 40101, data: null })); }
   res.setHeader('content-type', 'application/json');
-  if (req.url === '/api/v1/meta') res.end(JSON.stringify({ code: 0, data: { server_version: '2.2.0', server_id: serverId + '-meta', backend: 'v2', dangerous_bypass_auth: false } }));
+  if (req.url === '/api/v1/meta') res.end(JSON.stringify({ code: 0, data: { server_version: ${JSON.stringify(version)}, server_id: serverId + '-meta', backend: 'v2', dangerous_bypass_auth: false } }));
   else if (req.url === '/openapi.json') res.end(JSON.stringify({ paths }));
   else if (req.url === '/asyncapi.json') res.end(JSON.stringify({ asyncapi: '3.0.0' }));
   else res.end(JSON.stringify({ code: 0, data: {} }));
 });
 server.listen(0, '127.0.0.1', () => {
-  fs.writeFileSync(path.join(home, 'server', 'instances', serverId + '.json'), JSON.stringify({ server_id: serverId, pid: process.pid, host: '127.0.0.1', port: server.address().port, started_at: Date.now(), heartbeat_at: Date.now(), host_version: '2.2.0' }));
+  const ts = ${typeof startedAt === 'number' ? String(startedAt) : 'Date.now()'};
+  fs.writeFileSync(path.join(home, 'server', 'instances', instanceFile + '.json'), JSON.stringify({ server_id: serverId, pid: process.pid, host: '127.0.0.1', port: server.address().port, started_at: ts, heartbeat_at: ts, host_version: ${JSON.stringify(version)} }));
   process.stdout.write(${banner === 'banner' ? `'Kimi server: http://127.0.0.1:' + server.address().port + '#fixture\\n'` : `'ready\\n'`});
 });
 process.on('SIGTERM', () => server.close(() => process.exit(0)));
 `
-const startFixture = async (home: string, banner: 'ready' | 'banner'): Promise<{ pid: number; child: ChildProcess }> => {
-  const fixture = join(home, '..', `fixture-${banner}.cjs`)
-  writeFileSync(fixture, fixtureSource(banner), { mode: 0o700 })
-  const child = spawn(process.execPath, [fixture], { env: { ...process.env, KIMI_CODE_HOME: home }, stdio: ['ignore', 'pipe', 'ignore', 'ipc'] })
+const startFixture = async (
+  home: string,
+  banner: 'ready' | 'banner',
+  opts: { version?: string; instanceName?: string; startedAt?: number; detached?: boolean } = {}
+): Promise<{ pid: number; child: ChildProcess; file: string }> => {
+  const file = join(home, '..', `fixture-${banner}-${opts.instanceName || children.length}.cjs`)
+  writeFileSync(file, fixtureSource(banner, opts.version, opts.instanceName, opts.startedAt), { mode: 0o700 })
+  const child = spawn(process.execPath, [file], {
+    env: { ...process.env, KIMI_CODE_HOME: home },
+    stdio: ['ignore', 'pipe', 'ignore', 'ipc'],
+    detached: opts.detached === true
+  })
   children.push(child)
   await waitReady(child)
-  return { pid: child.pid!, child }
+  return { pid: child.pid!, child, file }
 }
 
 const versionBin = (root: string): string => binPath(root, '#!/bin/sh\necho not-a-version\n')
@@ -203,6 +212,110 @@ try {
       assert.ok(alive(pid), 'borrowed service must survive closeKimiWebServices')
     } finally { process.kill(pid, 'SIGTERM') }
     console.log('closeKimiWebServices left the borrowed service running')
+  }
+
+  // 6. Multi-instance discovery: always connect to the newest version/started_at;
+  // only auto-kill older instances when EVERY live instance was created by UniAgent.
+  const recordOwned = async (pid: number) => {
+    const inspected = await inspectACPProcess(pid)
+    assert.ok(inspected.ok && inspected.process)
+    rememberACPProcesses(inspected.process, [inspected.process], 'kimi')
+    await flushACPProcessRecords()
+  }
+
+  // 6a. Both external: pick 2.6.2 (even if 2.3.3 sorts alphabetically first), keep old alive.
+  {
+    const { root, home } = fixtureHome()
+    const oldInst = await startFixture(home, 'ready', { version: '2.3.3', instanceName: '01-old', startedAt: 1000, detached: true })
+    const newInst = await startFixture(home, 'ready', { version: '2.6.2', instanceName: '02-new', startedAt: 2000, detached: true })
+    try {
+      const lease = await acquireKimiWebService({ bin: versionBin(root), cwd: root, env: { KIMI_CODE_HOME: home }, timeoutMs: 5000 })
+      assert.equal(lease.version, '2.6.2', 'must prefer newest host_version regardless of filename order')
+      assert.ok(alive(oldInst.pid), 'external older instance must not be killed')
+      assert.ok(alive(newInst.pid))
+      await closeKimiWebServices()
+    } finally {
+      if (alive(oldInst.pid)) process.kill(oldInst.pid, 'SIGTERM')
+      if (alive(newInst.pid)) process.kill(newInst.pid, 'SIGTERM')
+    }
+  }
+
+  // 6b. Mixed (UniAgent old + external new): pick 2.6.2, keep UniAgent old alive because not all are UniAgent-created.
+  {
+    const { root, home } = fixtureHome()
+    const oldInst = await startFixture(home, 'ready', { version: '2.3.3', instanceName: '01-old', startedAt: 1000, detached: true })
+    await recordOwned(oldInst.pid)
+    const newInst = await startFixture(home, 'ready', { version: '2.6.2', instanceName: '02-new', startedAt: 2000, detached: true })
+    try {
+      const lease = await acquireKimiWebService({ bin: versionBin(root), cwd: root, env: { KIMI_CODE_HOME: home }, timeoutMs: 5000 })
+      assert.equal(lease.version, '2.6.2')
+      assert.ok(alive(oldInst.pid), 'mixed external/UniAgent instances must leave older instance alive')
+      await closeKimiWebServices()
+    } finally {
+      if (alive(oldInst.pid)) process.kill(oldInst.pid, 'SIGTERM')
+      if (alive(newInst.pid)) process.kill(newInst.pid, 'SIGTERM')
+    }
+  }
+
+  // 6c. Mixed (external old + UniAgent new): pick 2.6.2, keep external old alive.
+  {
+    const { root, home } = fixtureHome()
+    const oldInst = await startFixture(home, 'ready', { version: '2.3.3', instanceName: '01-old', startedAt: 1000, detached: true })
+    const newInst = await startFixture(home, 'ready', { version: '2.6.2', instanceName: '02-new', startedAt: 2000, detached: true })
+    await recordOwned(newInst.pid)
+    try {
+      const lease = await acquireKimiWebService({ bin: versionBin(root), cwd: root, env: { KIMI_CODE_HOME: home }, timeoutMs: 5000 })
+      assert.equal(lease.version, '2.6.2')
+      assert.ok(alive(oldInst.pid), 'external older instance must remain untouched when newer is UniAgent-owned')
+      await closeKimiWebServices()
+    } finally {
+      if (alive(oldInst.pid)) process.kill(oldInst.pid, 'SIGTERM')
+      if (alive(newInst.pid)) process.kill(newInst.pid, 'SIGTERM')
+    }
+  }
+
+  // 6d. All UniAgent-created (via acp-processes records): pick 2.6.2 and automatically kill old 2.3.3.
+  {
+    const { root, home } = fixtureHome()
+    const oldInst = await startFixture(home, 'ready', { version: '2.3.3', instanceName: '01-old', startedAt: 1000, detached: true })
+    const newInst = await startFixture(home, 'ready', { version: '2.6.2', instanceName: '02-new', startedAt: 2000, detached: true })
+    await recordOwned(oldInst.pid)
+    await recordOwned(newInst.pid)
+    try {
+      const lease = await acquireKimiWebService({ bin: versionBin(root), cwd: root, env: { KIMI_CODE_HOME: home }, timeoutMs: 5000 })
+      assert.equal(lease.version, '2.6.2')
+      await waitDead(oldInst.pid)
+      assert.ok(alive(newInst.pid), 'newest UniAgent instance must remain alive')
+      await closeKimiWebServices()
+    } finally {
+      if (alive(oldInst.pid)) process.kill(oldInst.pid, 'SIGTERM')
+      if (alive(newInst.pid)) process.kill(newInst.pid, 'SIGTERM')
+    }
+  }
+
+  // 6e. All UniAgent-created via KimiWebServer.start (same version, different started_at): pick newer and auto-kill older.
+  {
+    const { root, home } = fixtureHome()
+    const oldScript = join(root, 'owned-old.cjs')
+    const newScript = join(root, 'owned-new.cjs')
+    writeFileSync(oldScript, fixtureSource('banner', '2.6.2', '01-old', 1000), { mode: 0o700 })
+    writeFileSync(newScript, fixtureSource('banner', '2.6.2', '02-new', 2000), { mode: 0o700 })
+    const oldServer = await KimiWebServer.start({ bin: process.execPath, argsPrefix: [oldScript], cwd: root, env: { KIMI_CODE_HOME: home }, timeoutMs: 5000 })
+    const newServer = await KimiWebServer.start({ bin: process.execPath, argsPrefix: [newScript], cwd: root, env: { KIMI_CODE_HOME: home }, timeoutMs: 5000 })
+    const oldPid = oldServer.processIdentity!.pid
+    const newPid = newServer.processIdentity!.pid
+    try {
+      const lease = await acquireKimiWebService({ bin: versionBin(root), cwd: root, env: { KIMI_CODE_HOME: home }, timeoutMs: 5000 })
+      assert.equal(lease.version, '2.6.2')
+      await waitDead(oldPid)
+      assert.ok(alive(newPid), 'newer KimiWebServer instance must remain alive')
+      const portOfNew = JSON.parse(readFileSync(join(home, 'server', 'instances', '02-new.json'), 'utf8')).port
+      assert.equal((lease.transport as any).origin, `http://127.0.0.1:${portOfNew}`)
+      await closeKimiWebServices()
+    } finally {
+      await oldServer.closeAndWait().catch(() => {})
+      await newServer.closeAndWait().catch(() => {})
+    }
   }
 
   console.log('Kimi web service discovery: live reuse, stale registration and quit cleanup passed')

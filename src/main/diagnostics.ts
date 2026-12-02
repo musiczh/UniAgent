@@ -262,10 +262,20 @@ export class DiagnosticsStore extends EventEmitter {
   private file: string
   private entries: DiagnosticEntry[] = []
   private loaded = false
+  private persistTimer?: ReturnType<typeof setTimeout>
+  private dirty = false
+  private lastEmitAt = new Map<string, number>()
+  private readonly persistDelayMs: number
+  private readonly duplicateEmitCooldownMs: number
 
-  constructor(fileOverride?: string) {
+  constructor(
+    fileOverride?: string,
+    options?: { persistDelayMs?: number; duplicateEmitCooldownMs?: number }
+  ) {
     super()
     this.file = fileOverride || join(resolveUserDataHome(), 'migration-diagnostics.jsonl')
+    this.persistDelayMs = Math.max(0, options?.persistDelayMs ?? 1000)
+    this.duplicateEmitCooldownMs = Math.max(0, options?.duplicateEmitCooldownMs ?? 30_000)
   }
 
   private ensureLoaded(): void {
@@ -306,6 +316,30 @@ export class DiagnosticsStore extends EventEmitter {
     }
   }
 
+  flush(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer)
+      this.persistTimer = undefined
+    }
+    if (!this.dirty) return
+    this.dirty = false
+    this.persist()
+  }
+
+  private schedulePersist(): void {
+    this.dirty = true
+    if (this.persistDelayMs <= 0) {
+      this.flush()
+      return
+    }
+    if (this.persistTimer) return
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = undefined
+      this.flush()
+    }, this.persistDelayMs)
+    this.persistTimer.unref?.()
+  }
+
   /**
    * Record one diagnostic. Deduped by (agentId, code, field): a repeat bumps the
    * existing row's count + timestamp instead of adding a new line. Returns the
@@ -325,7 +359,8 @@ export class DiagnosticsStore extends EventEmitter {
         ((input.category || 'session_import') === 'session_import' || e.message === message)
     )
     let entry: DiagnosticEntry
-    if (dupIdx >= 0) {
+    const isDuplicate = dupIdx >= 0
+    if (isDuplicate) {
       entry = this.entries[dupIdx]
       entry.count += 1
       entry.ts = Date.now()
@@ -336,25 +371,33 @@ export class DiagnosticsStore extends EventEmitter {
       // Move it to the front (newest activity first).
       this.entries.splice(dupIdx, 1)
       this.entries.unshift(entry)
-    } else {
-      entry = {
-        id: 'd_' + nanoid(8),
-        ts: Date.now(),
-        level: input.level,
-        category: input.category || 'session_import',
-        source: input.source || 'session-import',
-        agentId: input.agentId,
-        sessionId: input.sessionId,
-        code: input.code,
-        message,
-        field,
-        sample: input.sample !== undefined ? redactDiagnosticText(trimSample(input.sample)) : undefined,
-        count: 1
+      this.schedulePersist()
+      const lastEmit = this.lastEmitAt.get(entry.id)
+      if (lastEmit === undefined || entry.ts - lastEmit >= this.duplicateEmitCooldownMs) {
+        this.lastEmitAt.set(entry.id, entry.ts)
+        this.emit('diagnostic', entry)
       }
-      this.entries.unshift(entry)
-      if (this.entries.length > MAX_ENTRIES) this.entries.length = MAX_ENTRIES
+      return entry
     }
-    this.persist()
+    entry = {
+      id: 'd_' + nanoid(8),
+      ts: Date.now(),
+      level: input.level,
+      category: input.category || 'session_import',
+      source: input.source || 'session-import',
+      agentId: input.agentId,
+      sessionId: input.sessionId,
+      code: input.code,
+      message,
+      field,
+      sample: input.sample !== undefined ? redactDiagnosticText(trimSample(input.sample)) : undefined,
+      count: 1
+    }
+    this.entries.unshift(entry)
+    if (this.entries.length > MAX_ENTRIES) this.entries.length = MAX_ENTRIES
+    this.dirty = true
+    this.flush()
+    this.lastEmitAt.set(entry.id, entry.ts)
     this.emit('diagnostic', entry)
     return entry
   }
@@ -366,6 +409,12 @@ export class DiagnosticsStore extends EventEmitter {
 
   clear(): void {
     this.ensureLoaded()
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer)
+      this.persistTimer = undefined
+    }
+    this.dirty = false
+    this.lastEmitAt.clear()
     this.entries = []
     this.persist()
   }
@@ -374,6 +423,12 @@ export class DiagnosticsStore extends EventEmitter {
     this.ensureLoaded()
     if (!ids.length) return
     const selected = new Set(ids)
+    for (const id of selected) this.lastEmitAt.delete(id)
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer)
+      this.persistTimer = undefined
+    }
+    this.dirty = false
     this.entries = this.entries.filter((entry) => !selected.has(entry.id))
     this.persist()
   }

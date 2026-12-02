@@ -83,12 +83,12 @@ const result = await renderEventStream([], 'idle', 'model-source-quota-ui', {
     const actions=document.querySelector('.model-source-quota-detail .quota-actions').getBoundingClientRect(),details=document.querySelector('.quota-detail-result').getBoundingClientRect();
     result.windowActionsLeft=Math.abs(actions.left-details.left)<1;result.windowActionsAbove=actions.bottom<=details.top;
     button('返回数据源').click();await wait(()=>document.querySelectorAll('.quota-source-row').length===3);
-    window.showLegacyMimo();await wait(()=>document.querySelectorAll('.quota-source-row').length===1);document.querySelector('.quota-source-name').click();await wait(()=>document.querySelector('.set-fld-row select'));
-    result.legacyPlan=document.querySelector('.set-fld-row select').selectedOptions[0]?.textContent;
+    window.showLegacyMimo();await wait(()=>document.querySelectorAll('.quota-source-row').length===1);document.querySelector('.quota-source-name').click();await wait(()=>document.querySelector('[role=radiogroup][aria-label="接入方式"]'));
+    result.legacyPlan=document.querySelector('[role=radiogroup][aria-label="接入方式"] [aria-checked=true]')?.textContent?.trim();
     result.legacyKeyRetained=document.querySelector('.model-source-key input').placeholder.includes('密钥已保存');
     result.legacyCredits=document.querySelector('.quota-detail-result').textContent;
     button('查询设置').click();await wait(()=>document.querySelector('.quota-query-editor'));
-    enter(document.querySelector('.model-source-model-fields .set-fld-row input'),'MiMo renamed');await new Promise(r=>setTimeout(r,30));
+    enter(document.querySelector('.model-source-key input'),'fixture-temp-key');await new Promise(r=>setTimeout(r,30));
     result.reverseEditGuard=document.querySelector('[aria-label="额度查询方式"]').matches(':disabled')&&!button('保存并应用').matches(':disabled');
     return result;
   })()`

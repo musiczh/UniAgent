@@ -187,7 +187,8 @@ test('update guards cover idle-looking sessions with branch work or pending disp
   const internals = {
     sessions: new Map([['s', session]]), queues: new Map(), editingQueueItems: new Map(), activeQueueItems: new Map(),
     nativeActionReservations: new Set(), rewinding: new Set(), pendingSends: new Map(), teamQuestions: new Map(),
-    protocolPendingStarts: new Map(), deferredDispatches: new Map(), sideStatus: new Map(), sideQueues: new Map(), detailStatus: new Map()
+    protocolPendingStarts: new Map(), deferredDispatches: new Map(), sideStatus: new Map(), sideQueues: new Map(), detailStatus: new Map(),
+    worktreeStarts: new Map(), zcodeStarts: new Map()
   }
   const orchestrator = Object.assign(Object.create(Orchestrator.prototype), internals) as Orchestrator
   assert.equal(orchestrator.hasActiveAgentSessions(), false)
@@ -215,7 +216,8 @@ test('model source apply guards match the main and side connection independently
   const internals = { sessions: new Map([['s', session]]), queues: new Map(), editingQueueItems: new Map(), activeQueueItems: new Map(),
     nativeActionReservations: new Set(), rewinding: new Set(), pendingSends: new Map(),
     teamQuestions: new Map(), protocolPendingStarts: new Map(), deferredDispatches: new Map(), sideStatus: new Map([['s', 'running']]),
-    sideQueues: new Map(), sideConfigs: new Map([['s', side]]), detailStatus: new Map() }
+    sideQueues: new Map(), sideConfigs: new Map([['s', side]]), detailStatus: new Map(),
+    worktreeStarts: new Map(), zcodeStarts: new Map() }
   const orchestrator = Object.assign(Object.create(Orchestrator.prototype), internals) as Orchestrator
   const source = (id: string) => (config: any) => config.modelSource?.sourceId === id
   assert.equal(orchestrator.hasActiveAgentSessions('codex', source('source-a')), true)

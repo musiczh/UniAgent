@@ -36,7 +36,7 @@ const switchEvent = (seq: number, state: 'running' | 'success' | 'failed', patch
   assert.ok(markup.includes('ms-step pending'))
   assert.ok(markup.includes('gpt-6.1-sol') && markup.includes('k3-256k'))
   assert.ok(markup.includes('OpenAI 官方') && markup.includes('Kimi'), '来源名称直读')
-  assert.ok(markup.includes('压缩上下文，适配目标模型容量') && markup.includes('应用新模型并恢复会话'))
+  assert.ok(markup.includes('由源模型压缩上下文，适配目标模型容量') && markup.includes('应用新模型并恢复会话'))
 }
 
 // 切换回合混入启动信息：只渲染卡片，不出现工作过程标题与任务开始步骤。
@@ -129,7 +129,7 @@ const switchEvent = (seq: number, state: 'running' | 'success' | 'failed', patch
 // 无需压缩的切换：只显示应用步骤。
 {
   const markup = render([...base, switchEvent(4, 'success', { compacted: false, endedAt: 2600 })])
-  assert.equal(markup.includes('压缩上下文，适配目标模型容量'), false, '未压缩时不显示压缩步骤')
+  assert.equal(markup.includes('由源模型压缩上下文，适配目标模型容量'), false, '未压缩时不显示压缩步骤')
   assert.ok(markup.includes('已完成 · 用时 1.6s'))
 }
 

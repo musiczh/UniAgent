@@ -2,6 +2,7 @@ import type { IpcMain, IpcMainInvokeEvent } from 'electron'
 import { IPC } from '../shared/types'
 import type { Orchestrator } from './orchestrator'
 import type { TeamService } from './teamService'
+import { sessionDisplayTitle } from '../shared/task'
 
 export function registerSessionDeletionIpc(ipcMain: Pick<IpcMain, 'handle'>, options: {
   assertTrusted: (event: IpcMainInvokeEvent) => void
@@ -35,7 +36,9 @@ export function registerSessionDeletionIpc(ipcMain: Pick<IpcMain, 'handle'>, opt
       if (!team) orchestrator.assertUserSessionEnabled(sessionId, true)
       const ids = team ? Object.values(team.memberSessions) : [sessionId]
       const sessions = ids.map(id => orchestrator.getSessionById(id))
-      if (requestId && sessions.some(session => session?.config.worktree)) event.sender.send(IPC.sessionDeletionChecking, { requestId, title: team?.name || sessions[0]?.title || '任务' })
+      const leader = team && orchestrator.getSessionById(team.memberSessions[team.team.leaderMemberId])
+      const title = leader ? sessionDisplayTitle(leader) : team?.name || sessions[0]?.title || '任务'
+      if (requestId && sessions.some(session => session?.config.worktree)) event.sender.send(IPC.sessionDeletionChecking, { requestId, title })
       return await (team ? teams.previewDeleteProject(team.id, controller.signal) : orchestrator.previewSessionDeletion(sessionId, controller.signal))
     } finally {
       checks.delete(key)

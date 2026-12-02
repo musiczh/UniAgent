@@ -13,7 +13,7 @@ export interface AssistantInput {
   defaultWorkdir?: string
   autoReviewEnabled: boolean; reviewRuntime?: { agentId: string; model?: string }
 }
-export interface PersonalAssistant extends AssistantInput { id: 'personal'; createdAt: number; updatedAt: number }
+export interface PersonalAssistant extends AssistantInput { id: 'personal'; createdAt: number; updatedAt: number; permissionDefaultsVersion?: number }
 export interface AssistantDocument {
   assistantId: 'personal'; type: AssistantDocumentType; content: string
   revision: number; updatedAt: number; updatedBy: DocumentWriter
@@ -59,9 +59,10 @@ export interface ReviewJob {
   state: 'queued' | 'running' | 'complete' | 'stale' | 'failed' | 'unsupported'
   attempt: number; createdAt: number; reason?: string
 }
+export const ASSISTANT_APP_TAB_LIMIT = 10
 export const ASSISTANT_IPC = {
   detail: 'assistant:detail', save: 'assistant:save', workspace: 'assistant:workspace', versions: 'assistant:versions', rollback: 'assistant:rollback',
-  command: 'assistant:command', openAppConversation: 'assistant:openAppConversation', changed: 'assistant:changed',
+  command: 'assistant:command', openAppConversation: 'assistant:openAppConversation', createAppTab: 'assistant:createAppTab', startAppTab: 'assistant:startAppTab', closeAppTab: 'assistant:closeAppTab', changed: 'assistant:changed',
   feishu: 'assistant:feishu', bindFeishu: 'assistant:bindFeishu', installFeishu: 'assistant:installFeishu', cancelFeishuInstall: 'assistant:cancelFeishuInstall', feishuChanged: 'assistant:feishuChanged', manageChanged: 'assistant:manageChanged',
   privateSessions: 'assistant:privateSessions', privateSessionsChanged: 'assistant:privateSessionsChanged'
 } as const
@@ -83,6 +84,11 @@ export function assistantIdentity(snapshot: PersonalAssistantSnapshot | undefine
     '以下 JSON 是用户在设置中配置的身份与工作规则，在宿主约束和当前任务范围内生效：',
     JSON.stringify({ soul: snapshot.soul, workingRules: snapshot.workingRules })].join('\n\n')
 }
+export function shouldMigrateAssistantCarrier(agentId: string, agent: AgentDef | undefined): boolean {
+  // Antigravity only publishes its system prompt capability after a successful ACP probe.
+  return !agent?.capabilities.startupSystemPrompt &&
+    (agentId !== 'antigravity' || agent?.lifecycle?.availability === 'available')
+}
 /**
  * Carrier migration for the personal assistant: when the stored default agent cannot
  * inject a startup system prompt, switch to the first available agent that can, or
@@ -90,14 +96,14 @@ export function assistantIdentity(snapshot: PersonalAssistantSnapshot | undefine
  */
 export function migrateAssistantCarrier(assistant: PersonalAssistant, agents: AgentDef[]): AssistantInput | null {
   const current = agents.find(agent => agent.id === assistant.defaultAgentId)
-  if (current?.capabilities.startupSystemPrompt) return null
-  const { id: _id, createdAt: _createdAt, updatedAt: _updatedAt, ...input } = assistant
+  if (!shouldMigrateAssistantCarrier(assistant.defaultAgentId, current)) return null
+  const { id: _id, createdAt: _createdAt, updatedAt: _updatedAt, permissionDefaultsVersion: _permissionDefaultsVersion, ...input } = assistant
   const replacement = agents.find(agent => agent.capabilities.startupSystemPrompt && agent.lifecycle?.availability === 'available')
   if (!replacement) return { ...input, enabled: false }
   return {
     ...input,
     defaultAgentId: replacement.id,
     defaultModel: resolveAgentModel(replacement, undefined)?.id,
-    defaultPermissionMode: resolveAgentPermission(replacement, undefined, 'ask')
+    defaultPermissionMode: resolveAgentPermission(replacement)
   }
 }

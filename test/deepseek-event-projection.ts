@@ -210,4 +210,21 @@ assert.equal(mcpEvent.payload.provider, 'mcp')
 assert.equal(mcpEvent.payload.server, 'uniagent')
 assert.equal(mcpEvent.payload.name, 'create_uniagent_task')
 assert.deepEqual(mcpEvent.payload.input, handoffArgs)
+
+// Break caught: a third-party Harness route (provider + opaque model) must be
+// priced by the injected resolver; the raw route stays the usage model id and
+// the turn must not collapse to an unpriceable `—`.
+const thirdPartySource = { kind: 'model', provider: 'uniagent-src', model: 'trae-opaque' }
+const thirdPartyRoute = '["uniagent-src","trae-opaque"]'
+const costed = projectDeepSeekNativeEvent(native(40, 'assistant/message', {
+  turn: 6, step: 0, message: message('third-party-reply', 'assistant', [{ type: 'text', text: 'priced' }], thirdPartySource), stream: [],
+  usage: { inputTokens: 100, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 }
+}), {
+  sessionId: 'third-party-live',
+  cost: (usage, model) => model === thirdPartyRoute ? (usage.uncachedInputTokens + usage.outputTokens) / 1e6 : null
+})
+const costedUsage = costed.find(event => event.payload.kind === 'usage')!
+assert.equal(costedUsage.payload.usage.modelId, thirdPartyRoute)
+assert.equal(costedUsage.payload.usage.cost, 110 / 1e6)
+
 console.log('deepseek-event-projection: native history, cancelled prefixes, tool updates, four-bucket usage and compaction semantics passed')

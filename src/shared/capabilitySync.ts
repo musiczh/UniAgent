@@ -1,4 +1,4 @@
-export type CapabilityProviderId = 'codex' | 'traex' | 'qoder'
+export type CapabilityProviderId = 'codex' | 'traex' | 'qoder' | 'antigravity'
 export type CapabilityAgentId = CapabilityProviderId | 'claude' | 'grok' | 'kimi' | 'deepseek' | 'mcode' | 'nika' | 'zcode'
 export type CapabilityInventoryKind = CapabilityKind | 'plugin' | 'command' | 'tool' | 'hook' | 'agent-profile'
 export type CapabilityScope = 'agent' | 'shared' | 'plugin' | 'builtin'
@@ -377,8 +377,8 @@ export interface CapabilityMarkdownPreview {
   byteCount: number
 }
 
-const providers = new Set(['codex', 'traex', 'qoder'])
-const agents = new Set<CapabilityAgentId>(['codex', 'traex', 'claude', 'qoder'])
+const providers = new Set(['codex', 'traex', 'qoder', 'antigravity'])
+const agents = new Set<CapabilityAgentId>(['codex', 'traex', 'claude', 'qoder', 'antigravity'])
 const modes = new Set(['merge', 'clone-supported-scope', 'remove-selected'])
 const capabilityKinds = new Set<CapabilityKind>(['skill', 'mcp', 'memory', 'global-instructions', 'global-preference'])
 const resolutions = new Set(['target', 'source', 'merge', 'skip'])
@@ -567,6 +567,7 @@ export type DeepSeekCapabilityManageRequest =
 export type DeepSeekCapabilityManageResult = CapabilityAgentInventory
 
 export type CapabilityInventoryManageRequest = BetaCapabilityManageRequest | DeepSeekCapabilityManageRequest
+  | { agentId: 'antigravity'; action: 'plugin-enable' | 'plugin-disable' | 'plugin-uninstall'; id: string; expectedFingerprint: string }
   | { agentId: 'codex'; action: 'plugin-enable' | 'plugin-disable'; id: string; expectedFingerprint: string }
   | { agentId: 'mcode'; action: 'plugin-uninstall'; id: string; expectedFingerprint: string }
   | { agentId: 'kimi'; action: 'plugin-uninstall'; id: string; expectedFingerprint: string }

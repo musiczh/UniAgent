@@ -7,11 +7,14 @@ import type {
   SessionConfig
 } from '../shared/types.ts'
 import { usesAppServer } from './appServerAdapter.ts'
-import { copyAgentRole } from './roleStore.ts'
-import { stableACPRoleUnavailableReason } from './acp/acpProvider.ts'
+import { copyAgentRole, teamMemberRole } from './roleStore.ts'
+import { stableACPRoleUnavailableReason, antigravityRoleUnavailableReason } from './acp/acpProvider.ts'
 import { isACPAdapter } from './acp/acpAdapters.ts'
 import { kimiRoleUnavailableReason } from './kimiRoleConfig.ts'
 import { claudeRoleUnavailableReason } from './claudeRoleConfig.ts'
+import { isUnlistedCodexNativeModel } from '../shared/codexModelIdentity.ts'
+import { teamRoleUnavailableReason } from '../shared/teamEligibility.ts'
+import { modelLabelFor } from './pricing.ts'
 
 function roleModel(role: AgentRole, agent: AgentDef) {
   const id = role.model || agent.defaultModel || agent.models[0]?.id
@@ -39,12 +42,19 @@ export interface ResolveAgentRoleInvocationInput {
 
 export function buildAgentRoleCatalog(
   roles: readonly AgentRole[],
-  agents: readonly AgentDef[]
+  agents: readonly AgentDef[],
+  teamScope = false
 ): AgentRoleCatalogEntry[] {
   return roles.map((role) => {
-    const unavailableReason = agentRoleUnavailableReason(role, agents)
+    // Team seats always inherit the Agent's default Skills and tools, so the
+    // catalog evaluates and returns the reduced team copy.
+    const candidate = teamScope ? teamMemberRole(role) : role
+    const baseReason = agentRoleUnavailableReason(candidate, agents)
+    // Team seats additionally require the team MCP transport and steer support;
+    // the shared rule keeps the reason identical to what TeamService validates.
+    const unavailableReason = teamScope ? teamRoleUnavailableReason(candidate, agents, baseReason, modelLabelFor) : baseReason
     return {
-      role: copyAgentRole(role),
+      role: copyAgentRole(candidate),
       executable: unavailableReason === undefined,
       ...(unavailableReason ? { unavailableReason } : {})
     }
@@ -83,6 +93,17 @@ export function resolveAgentRoleInvocation(input: ResolveAgentRoleInvocationInpu
   }
 }
 
+/**
+ * The owned DeepSeek Host injects role instructions through its session system
+ * prompt, so descriptions are supported. Skills and tool policies are not
+ * enforced by the current Host composition and stay rejected.
+ */
+export function deepseekRoleUnavailableReason(role: AgentRole): string | undefined {
+  if (role.skills !== undefined) return 'role_skills_unsupported'
+  if (role.toolPolicy) return 'role_tool_policy_unsupported'
+  return undefined
+}
+
 export function agentRoleUnavailableReason(
   role: AgentRole,
   agents: readonly AgentDef[]
@@ -97,8 +118,9 @@ export function agentRoleUnavailableReason(
   ) return `role_agent_unavailable: ${role.agentId}`
 
   const model = roleModel(role, agent)
-  if (role.model && !model) return `role_model_unavailable: ${role.model}`
-  if (role.effort) {
+  const unlistedNativeModel = isUnlistedCodexNativeModel(agent, role)
+  if (role.model && !model && !unlistedNativeModel) return `role_model_unavailable: ${role.model}`
+  if (role.effort && !unlistedNativeModel) {
     if (!agent.capabilities.reasoningEffort || !model || !model.efforts.includes(role.effort)) {
       return `role_effort_unsupported: ${role.effort}`
     }
@@ -112,9 +134,23 @@ export function agentRoleUnavailableReason(
     return `role_workdir_invalid: ${role.workdir}`
   }
   if (agent.adapter === 'kimi') return kimiRoleUnavailableReason(role)
+  if (agent.adapter === 'antigravity') {
+    if (role.instructions?.trim() && !agent.capabilities.startupSystemPrompt) return 'Antigravity 当前程序未声明会话系统指令追加能力。'
+    return antigravityRoleUnavailableReason(role)
+  }
+  if (agent.adapter === 'deepseek') return deepseekRoleUnavailableReason(role)
   if (isACPAdapter(agent.adapter)) return stableACPRoleUnavailableReason(role)
   if (agent.adapter === 'zcode') {
     if (role.instructions?.trim()) return 'role_instructions_unsupported'
+    if (role.skills !== undefined) return 'role_skills_unsupported'
+    if (role.toolPolicy) return 'role_tool_policy_unsupported'
+    return undefined
+  }
+  if (agent.adapter === 'stepcode') {
+    // Step Code appends the role instructions through `--append-system-prompt`
+    // (see `sessionInstructions`), so a role with instructions is supported even
+    // though it is not an ACP provider.
+    if (role.instructions?.trim() && !agent.capabilities.startupSystemPrompt) return 'role_instructions_unsupported'
     if (role.skills !== undefined) return 'role_skills_unsupported'
     if (role.toolPolicy) return 'role_tool_policy_unsupported'
     return undefined

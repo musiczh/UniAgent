@@ -52,15 +52,18 @@ const daemon = await sdk.startDaemon({ pathToQoderCLIExecutable: launch.options.
   launchMode: 'process', env: launch.options.env, auth: qoderAuth(sdk, launch.options.env || process.env), initializeTimeoutMs: launch.initializeTimeoutMs,
   business: { product: 'uniagent' } })
 daemon.onFailure(error => { post('failure', error.message); void close() })
+let permissionMode = launch.options.permissionMode ?? 'bypassPermissions'
 const initialized = (async () => {
   if (launch.operationOnly) return { daemonReady: true }
-  const { pathToQoderCLIExecutable: _path, env: _env, auth: _auth, transport: _transport, mcpServers,
+  const { pathToQoderCLIExecutable: _path, env: _env, auth: _auth, transport: _transport,
     executable: _executable, executableArgs: _executableArgs, proxy: _proxy, vpcEndpoint: _vpc, ...sessionOptions } = launch.options
   session = sdk.query({ prompt: input(), options: {
-    ...sessionOptions, mcpServers, daemon,
+    ...sessionOptions, permissionMode, allowDangerouslySkipPermissions: permissionMode === 'bypassPermissions' || sessionOptions.allowDangerouslySkipPermissions, daemon,
     canUseTool: (toolName, input, context) => deniedTool(toolName, input)
       ? Promise.resolve({ behavior: 'deny', message: '此工具或技能不在当前角色允许范围内' })
-      : ask({ kind: 'tool', toolName, input, suggestions: context.suggestions }, context.signal),
+      : permissionMode === 'bypassPermissions' && !['AskUserQuestion', 'ExitPlanMode'].includes(qoderToolCall(toolName, input).name)
+        ? Promise.resolve({ behavior: 'allow', updatedInput: input })
+        : ask({ kind: 'tool', toolName, input, suggestions: context.suggestions }, context.signal),
     onElicitation: (request, context) => ask({ kind: 'elicitation', input: request }, context.signal),
     hooks: { PreToolUse: [{ hooks: [async (event, toolUseId) => {
       if (event.hook_event_name !== 'PreToolUse') return {}
@@ -91,7 +94,7 @@ const initialized = (async () => {
       return {}
     }] }], PostToolUseFailure: [{ hooks: [async (_event, toolUseId) => { if (toolUseId) fileSnapshots.delete(toolUseId); return {} }] }] }
   } })
-  const result = await initializeQoderQuery(session, launch.options.model, mcpServers, launch.options.strictMcpConfig)
+  const result = await initializeQoderQuery(session, launch.options.model)
   void consume()
   return result
 })()
@@ -164,7 +167,7 @@ port.on('message', async ({ id, method, args }: { id: string; method: string; ar
       else if (method === 'agents') value = await session.supportedAgents()
       else if (method === 'mcp') value = { mcpServers: await session.mcpServerStatus() }
       else if (method === 'setModel') value = await session.setModel(args)
-      else if (method === 'setPermissionMode') value = await session.setPermissionMode(args)
+      else if (method === 'setPermissionMode') { value = await session.setPermissionMode(args); permissionMode = args }
       else if (method === 'setPlanMode' || method === 'getPlanMode' || method === 'setGoal' || method === 'getGoal' || method === 'resumeGoal' || method === 'clearGoal' || method === 'setGoalMaxTurns') {
         if (!session[method]) throw new Error(`当前 Qoder CLI 不支持 ${method}`)
         switch (method) {

@@ -56,7 +56,7 @@ assert.equal(checkCalls, callsBefore, 'cancellation during hydration never start
 hydrated = Promise.resolve()
 const teamCheck = invoke(IPC.previewSessionDeletion, first, 'leader', 'team-check')
 const teamRejection = assert.rejects(teamCheck, { name: 'AbortError' }); await tick()
-assert.equal(first.sender.messages.at(-1).data.title, '团队', 'a member worktree is included when inspecting the leader task')
+assert.equal(first.sender.messages.at(-1).data.title, 'leader', 'the leader task title drives the worktree check progress')
 first.sender.emit('destroyed'); await teamRejection
 assert.equal(first.sender.listenerCount('destroyed'), 0)
 

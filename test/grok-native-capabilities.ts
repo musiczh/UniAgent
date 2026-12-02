@@ -20,6 +20,23 @@ contract = projectGrokContract({...base,commands:['compact']},state)
 assert.equal(contract.nativeGoal,true); assert.equal(contract.steer,false)
 assert.equal(projectGrokContract({...base,currentModelId:'grok-4.6'},state).imageAttachments,false)
 assert.equal(unconfirmGrokContract(contract).nativeGoal,false)
+// Break caught: the native projection hard-coded image input to grok-4.7 and
+// erased the standard ACP declaration of newer CLIs.
+const imageInit = { protocolVersion: 1, agentInfo: { version: '1.0.88' }, agentCapabilities: { promptCapabilities: { image: true } } }
+const imageState = grokNativeHandshake(imageInit)
+const imageIds = ['grok-4.7','grok-4.7-build-fast','grok-4.6','grok-4.5']
+const imageBase = projectACPContract('grok', imageInit, { configOptions: [{ id:'model', category:'model', type:'select', currentValue:'grok-4.7', options: imageIds.map(value => ({ value })) }] }, {agentId:'grok',workdir:'/tmp'})
+assert.equal(imageBase.imageAttachments,true,'the standard ACP declaration is the authority for image input')
+imageState.capabilities.goal.status = 'verified'
+const imageContract = projectGrokContract(imageBase,imageState)
+assert.equal(imageContract.nativeGoal,true)
+assert.equal(imageContract.imageAttachments,true)
+for (const id of imageIds) assert.equal(imageContract.models.find(model => model.id === id)?.imageInput,true,`${id} keeps the declared image input`)
+for (const id of imageIds.slice(1)) assert.equal(projectGrokContract({...imageBase,currentModelId:id},imageState).imageAttachments,true,`selecting ${id} keeps image attachments`)
+const imageUnconfirmed = unconfirmGrokContract(imageContract)
+assert.equal(imageUnconfirmed.nativeGoal,false,'disconnect still revokes the unconfirmed native extensions')
+assert.equal(imageUnconfirmed.imageAttachments,true,'disconnect must not clear a standard ACP image declaration')
+for (const id of imageIds) assert.equal(imageUnconfirmed.models.find(model => model.id === id)?.imageInput,true,`disconnect keeps declared image input for ${id}`)
 for (const version of ['1.0.61','1.0.63','1.0.620','unknown','']) assert.equal(grokNativeHandshake({...init,agentInfo:{version}}).confirmed,true,'software version alone cannot disable native capabilities')
 assert.equal(grokNativeHandshake({...init,protocolVersion:2}).confirmed,false,'actual unsupported wire protocols remain rejected')
 const stable=grokNativeHandshake({...init,agentInfo:{name:'future-cli',version:'99.0.0'}})

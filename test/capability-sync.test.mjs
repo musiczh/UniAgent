@@ -297,12 +297,14 @@ await test('remove-selected rejects non-user kinds and rolls back the whole batc
   assert.equal(done.state,'rolled_back');assert.equal(existsSync(one),true);assert.equal(existsSync(two),true)
 })
 
-await test('unified inventory exposes shared Skills only to Codex and TraeX', async () => {
+await test('unified inventory exposes shared Skills to Codex, TraeX and Antigravity', async () => {
   const {home}=await fixture()
   await mkdir(join(home,'.claude/skills/local'),{recursive:true});await writeFile(join(home,'.claude/skills/local/SKILL.md'),'# Local\n')
   await writeFile(join(home,'.claude.json'),JSON.stringify({mcpServers:{claude_mcp:{command:'node'}}}),{mode:0o600})
   await mkdir(join(home,'.agents/skills/shared-one'),{recursive:true});await writeFile(join(home,'.agents/skills/shared-one/SKILL.md'),'# Shared\n')
-  const result=await listInventory(home);assert.deepEqual(result.inventories.map(item=>item.agentId),['codex','traex','claude','qoder'])
+  const result=await listInventory(home);assert.deepEqual(result.inventories.map(item=>item.agentId),['codex','traex','claude','qoder','antigravity'])
+  // Antigravity discovers ~/.agents/skills natively, so the shared Skill must appear in its inventory.
+  assert.equal(result.inventories.find(item=>item.agentId==='antigravity').items.some(item=>item.name==='shared-one'),true)
   const claude=result.inventories.find(item=>item.agentId==='claude');assert.equal(claude.writable,true);assert.equal(claude.items.find(item=>item.name==='local').manageable,true)
   assert.equal(claude.items.find(item=>item.name==='local').removal,'skill')
   assert.equal(claude.items.some(item=>item.name==='shared-one'),false)
@@ -391,7 +393,7 @@ await test('shared Skill removal cleans every dependent Agent link before deleti
   const unrelated=join(home,'.codex/skills/other-tool');await symlink(other,unrelated)
   const codex=(await listInventory(home)).inventories.find(item=>item.agentId==='codex')
   const shared=codex.items.find(item=>item.scope==='shared'&&item.name==='shared-tool')
-  assert.equal(shared.manageable,true);assert.deepEqual(shared.dependentAgents,['codex','traex','claude'])
+  assert.equal(shared.manageable,true);assert.deepEqual(shared.dependentAgents,['codex','traex','claude','antigravity'])
   await removeAgentToolSkill(shared.id,'codex',shared.fingerprint,toolOptions(home))
   assert.equal(existsSync(target),false);assert.equal(existsSync(unrelated),true)
   assert.equal(links.some(existsSync),false);assert.equal(await realpath(unrelated),await realpath(other))

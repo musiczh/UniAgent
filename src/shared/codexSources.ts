@@ -66,6 +66,8 @@ export interface CodexSourceBalance {
 export interface CodexSourceQuotaWindow {
   label: string
   usedPercent: number
+  usedPercentExact?: number
+  windowMinutes?: number
   resetsAt?: number
 }
 export interface CodexSourceQuota {

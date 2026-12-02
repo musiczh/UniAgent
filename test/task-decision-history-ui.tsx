@@ -69,6 +69,7 @@ const result = await renderEventStream([], 'idle', 'task-decision-history', {
       f.setStatus(status);await tick();await tick();
       phases.push({status,app:stream().textContent,appInputs:inputs(stream()),
         fallback:f.fallback.querySelector('.event-stream').textContent,fallbackInputs:inputs(f.fallback),
+        noErrorBanner:!host.querySelector('.task-current-error')&&!f.fallback.querySelector('.task-current-error'),
         sameStream:stream()===original,sameComposer:host.querySelector('.composer-wrap')===composer});
     }
     f.setStatus('completed');await tick();
@@ -99,6 +100,7 @@ for (const phase of result.phases) {
   }
   assert.equal(phase.sameStream, true)
   assert.equal(phase.sameComposer, true)
+  assert.equal(phase.noErrorBanner, true)
 }
 for (const text of [result.appExpanded, result.fallbackExpanded]) {
   assert.match(text, /HISTORY_PROGRESS/)

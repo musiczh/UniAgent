@@ -6,9 +6,11 @@ import { promisify } from 'node:util'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import type { MessageChannel, SessionPromptContext } from '../../shared/promptContext'
 import { routerInitialRequirementContext } from '../../shared/router'
+import { providerSwitchHandoffContext } from '../../shared/providerSwitch'
 import { sessionStoreWriteCommitted } from '../sessionStore'
 import { splitFeishuContext } from '../../shared/feishuContext'
 import { splitWeixinContext } from '../../shared/weixin'
+import { stripUniAgentInputContext } from '../../shared/uniagentInputContext'
 import { initialRequirementSnapshot, stripRequirementContext } from '../requirementRuntime'
 import { worktreeInstructions } from '../worktreeService'
 
@@ -76,6 +78,7 @@ export async function prepareAssistantInitialization(session: Session, config = 
     const snapshot = [projectContext,
       requirement ? JSON.stringify({ requirement }) : '',
       session.initialRequirementContext ? routerInitialRequirementContext(session.initialRequirementContext) : '',
+      session.providerSwitchHandoff ? providerSwitchHandoffContext(session.providerSwitchHandoff) : '',
       memory.length ? `${CONTEXT_PREFIX}\nUSER.md／MEMORY.md 是冻结的初始化快照；需要最新内容时使用 assistant_memory 读取，写入前核对 revision，尊重用户修改。写入不会即时修改此快照，系统上下文重建时重新加载。\n${JSON.stringify({ documents: memory })}` : ''
     ].filter(Boolean).join('\n\n')
     if (current && !current()) return
@@ -153,19 +156,21 @@ export async function prepareAssistantMessage(sessionId: string, config: Session
     : weixin?.text ?? feishu?.text ?? prompt
   const current = state(sessionId)!
   if (!system && current.fallback === 'pending') throw new Error('初始化指令的送达结果尚未确认，请先核对原生会话；不会重复注入或发送后续业务输入。')
-  const initialization = !system && current.fallback === 'ready' && !text.trimStart().startsWith('/')
+  const slash = text.trimStart().startsWith('/')
+  const initialization = !system && current.fallback === 'ready' && !slash
   const names = { app: 'UniAgent App', feishu: '飞书', weixin: '微信' }
   const initial = initialization ? `<uniagent_initial_context>\n${instructions}\n${instructions.includes(current.snapshot) ? '' : current.snapshot}\n</uniagent_initial_context>` : ''
   const previousChannel = current.lastChannel || (current.pendingInput?.initialization ? current.pendingInput.channel : undefined)
   const channelContext = current.channelContextPending || previousChannel !== channel ? `<uniagent_channel_context>\n当前消息通道：${previousChannel && previousChannel !== channel ? names[previousChannel] + ' → ' : ''}${names[channel]}\n</uniagent_channel_context>` : ''
-  const context = [initial, !system && !text.trimStart().startsWith('/') ? channelContext : ''].filter(Boolean).join('\n\n')
+  const context = [initial, !system && !slash ? channelContext : ''].filter(Boolean).join('\n\n')
   const userText = context ? `${context}\n\n${text}` : text
+  const deliveredContext = system && channelContext && !slash ? channelContext : undefined
   const id = randomUUID()
   const ordinal = (current.inputOrdinal || 0) + 1
   store(sessionId, { ...current, nativeSessionId: lookup(sessionId)?.nativeSessionId || current.nativeSessionId, inputOrdinal: ordinal,
     ...(initialization ? { fallback: 'pending' } : {}), pendingInput: { id, channel, initialization, ...(initialization ? { inputHash: createHash('sha256').update(userText).digest('hex') } : {}) } })
-  return { userText: text, text: userText, ...(system && channelContext ? { context: channelContext } : {}),
-    content: system && channelContext && !text.trimStart().startsWith('/') ? [{ type: 'text', text: channelContext }, { type: 'text', text }] : userText,
+  return { userText: text, text: userText, ...(deliveredContext ? { context: deliveredContext } : {}),
+    content: deliveredContext ? [{ type: 'text', text: deliveredContext }, { type: 'text', text }] : userText,
     bindNativeInput(nativeInputId: string) {
       const latest = state(sessionId)!
       if (latest.pendingInput?.id === id) store(sessionId, { ...latest, pendingInput: { ...latest.pendingInput, nativeInputId } })
@@ -173,13 +178,15 @@ export async function prepareAssistantMessage(sessionId: string, config: Session
     accepted() {
       const latest = state(sessionId)
       if (!latest || latest.binding !== current.binding) return
-      const channelDelivered = channelContext && (system || !text.trimStart().startsWith('/')) && latest.compactedId === current.compactedId &&
+      const channelDelivered = channelContext && !slash && latest.compactedId === current.compactedId &&
         (latest.pendingInput?.id === id || latest.acceptedInputOrdinal === ordinal)
       const rest = { ...latest }
       if (latest.pendingInput?.id === id) delete rest.pendingInput
       store(sessionId, { ...rest, nativeSessionId: lookup(sessionId)?.nativeSessionId || rest.nativeSessionId,
         ...(channelDelivered ? { channelContextPending: false } : {}),
-        ...(ordinal > (rest.acceptedInputOrdinal || 0) ? { lastChannel: channel, acceptedInputOrdinal: ordinal } : {}),
+        ...(ordinal > (rest.acceptedInputOrdinal || 0)
+          ? { ...(channelDelivered || !channelContext ? { lastChannel: channel } : {}), acceptedInputOrdinal: ordinal }
+          : {}),
         ...(initialization || system ? { fallback: 'accepted' } : {}) })
     },
     failed(knownNotSubmitted = false) {
@@ -195,7 +202,7 @@ export function configureAssistantContext(provider: typeof load): void { load = 
 
 export function stripAssistantContext(text: string): string {
   text = stripRequirementContext(text)
-  text = text.replace(/^(?:<uniagent_(?:initial|channel)_context>[\s\S]*?<\/uniagent_(?:initial|channel)_context>\n\n)+/, '')
+  text = stripUniAgentInputContext(text)
   return stripRequirementContext((text.startsWith(CONTEXT_PREFIX) || text.startsWith('[uniagent_global_memory_context]') || text.startsWith('你是用户在 UniAgent 中的个人助手。')) && text.includes(INPUT_MARKER)
     ? text.slice(text.indexOf(INPUT_MARKER) + INPUT_MARKER.length) : text)
 }

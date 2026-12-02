@@ -5,11 +5,14 @@ import type { AgentDef, Attachment, SessionAgentContract, SessionConfig, TurnUsa
 import type { GoalState, NativeGoalUpdate } from '../shared/nativeCapabilities.ts'
 import { prepareAssistantMessage, prepareAssistantInitializationForSession, type AssistantMessage } from './assistant/context'
 import { sessionInstructions } from './sessionInstructions'
+import { tagNotSubmitted } from './teamRuntime'
+import { resolvePermissionMode } from '../shared/agentChoices'
 import { DeepSeekHostClient, DeepSeekHostError } from './deepseekHostClient.ts'
 import { DeepSeekHostEvents, type DeepSeekRemoteRequest } from './deepseekHostEvents.ts'
 import { assertDeepSeekHostConfig, deepseekHostContract, deepseekHostPermissionModes, DEEPSEEK_HOST_PERMISSION_VALUES } from './deepseekHostContract.ts'
 import { projectDeepSeekNativeEvent, type DeepSeekProjectionContext } from './deepseekEventProjection.ts'
 import { projectDeepSeekSessionUsage } from './deepseekGoalProjection.ts'
+import { StreamCoalescer } from './streamCoalescer.ts'
 import { bindDeepSeekHostContext } from './deepseekHostContext.ts'
 
 type Event = Pick<UAEvent, 'type' | 'state' | 'payload'>
@@ -26,10 +29,14 @@ export class DeepSeekHostRunner extends EventEmitter {
   private initializing?: AbortController
   private disposed = false
   private running = false
+  private autonomous = false
   private cancelling = false
   private submitted = false
   private systemContext = false
   private turnCompleted = false
+  private awaitingQueuedPrompt = false
+  private deferredTurnId?: string
+  private pendingPromptId?: string
   private broken = false
   private failedClient?: DeepSeekHostClient
   private nativeSessionId?: string
@@ -42,6 +49,8 @@ export class DeepSeekHostRunner extends EventEmitter {
   private finishTurn?: () => void
   private cancelTimer?: ReturnType<typeof setTimeout>
   private segments = new Map<string, { type: 'agent_message' | 'reasoning'; text: string }>()
+  /** Host deltas arrive at playback speed; the pipeline only needs ~1 snapshot per UI frame. */
+  private readonly streamText = new StreamCoalescer(event => this.emitEvent(event), 50, error => this.streamPublishFailed(error))
   private attempt?: { id: string; turn: number; step: number; next: number }
   private usage?: TurnUsage
 
@@ -53,12 +62,36 @@ export class DeepSeekHostRunner extends EventEmitter {
   isRunning(): boolean { return this.running }
   supportsCommand(name: string): boolean { return this.contract?.commands.includes(name.replace(/^\//, '')) === true }
   private event(event: Event): void {
+    if (event.state === 'running' && (event.type === 'agent_message' || event.type === 'reasoning') &&
+      typeof event.payload?.id === 'string' && typeof event.payload?.text === 'string') {
+      this.streamText.push({ type: event.type, state: 'running', payload: { id: event.payload.id, text: event.payload.text } })
+      return
+    }
+    // Semantic events must never overtake the text they follow.
+    this.streamText.flush()
     if (event.type === 'turn_completed') {
       if (this.turnCompleted) return
       this.turnCompleted = true
     }
+    this.emitEvent(event)
+  }
+  /** Raw publish path (coalesced snapshots must not re-enter the coalescer). */
+  private emitEvent(event: Event): void {
     if (!this.disposed) this.emit('event', { ...event, sessionId: this.sessionId, seq: this.seqRef.n++, ts: Date.now() })
   }
+  /** A listener threw while publishing coalesced text: fail the turn instead of leaking an uncaught exception. */
+  private streamPublishFailed(error: unknown): void {
+    if (this.disposed || this.broken) return
+    try {
+      this.emitEvent({ type: 'error', state: 'failed', payload: {
+        message: '流式输出发布失败：' + (error instanceof Error ? error.message : String(error)),
+        code: 'stream-publish-failed'
+      } })
+    } catch { /* the failing listener owns this path; the terminal state below still runs */ }
+    try { this.finish('failed') } catch { /* terminal listeners may share the failure */ }
+  }
+  /** Drain held streaming text before an externally recorded semantic event or teardown. */
+  flushPendingOutput(): void { this.streamText.flush() }
   private ensureReady(): Promise<void> {
     if (this.disposed) return Promise.reject(new DeepSeekHostError('runner-closed'))
     if (this.ready) return this.ready
@@ -171,7 +204,7 @@ export class DeepSeekHostRunner extends EventEmitter {
     signal?.throwIfAborted()
     const permissionModes = deepseekHostPermissionModes(await this.client!.call('permissionPresets/catalog', {}, signal))
     signal?.throwIfAborted()
-    const permissionMode = config.permissionMode || 'ask'
+    const permissionMode = config.permissionMode || resolvePermissionMode(permissionModes)
     if (!permissionModes.some(mode => mode.id === permissionMode)) throw new Error('当前 DeepSeek Host 未提供所选权限模式')
     if (config.collaborationMode === 'plan' && !this.supportsCommand('plan')) throw new Error('当前 DeepSeek Host 未提供 Plan 模式')
     const modelId = config.model || this.contract?.currentModelId
@@ -194,11 +227,16 @@ export class DeepSeekHostRunner extends EventEmitter {
     } finally { await follow.return(undefined) }
     if (this.supportsCommand('plan')) await this.command(config.collaborationMode === 'plan' ? '/plan' : '/plan off', signal)
     signal?.throwIfAborted()
-    this.config = { ...config, model: this.config.model, effort: this.config.effort }
+    this.config = { ...config, permissionMode, model: this.config.model, effort: this.config.effort }
     this.contract = { ...this.contract!, currentModelId: this.config.model, permissionModes, currentPermissionMode: permissionMode }
   }
   async updateConfig(config: SessionConfig): Promise<{ config: SessionConfig; contract?: SessionAgentContract }> {
-    if (this.running) throw new DeepSeekHostError('runner-busy')
+    if (this.running) {
+      if (this.autonomous && !this.disposed && !this.broken && JSON.stringify(config) === JSON.stringify(this.config)) {
+        return { config: { ...this.config }, contract: this.contract && structuredClone(this.contract) }
+      }
+      throw new DeepSeekHostError('runner-busy')
+    }
     assertDeepSeekHostConfig(config)
     const previous = this.config
     try {
@@ -234,21 +272,94 @@ export class DeepSeekHostRunner extends EventEmitter {
     return result
   }
   async startTurn(prompt: string, attachments?: Attachment[]): Promise<void> {
-    if (this.disposed || this.running) throw new DeepSeekHostError('runner-busy')
-    this.running = true; this.cancelling = false; this.submitted = false; this.segments.clear()
-    this.turnCompleted = false; this.context.turnId = undefined
+    if (this.disposed) throw tagNotSubmitted(new DeepSeekHostError('runner-busy'))
+    const adoptedAutonomous = this.running && this.autonomous && !this.cancelling && !this.broken && !this.finishTurn
+    if (this.running && !adoptedAutonomous) throw tagNotSubmitted(new DeepSeekHostError('runner-busy'))
+    if (adoptedAutonomous) {
+      let delivery: AssistantMessage | undefined
+      let deliverySettled = false
+      let promptSent = false
+      const settleFailed = (notSubmitted: boolean): void => {
+        if (!delivery || deliverySettled) return
+        deliverySettled = true
+        delivery.failed(notSubmitted)
+      }
+      try {
+        await prepareAssistantInitializationForSession(this.sessionId, this.config)
+        delivery = await prepareAssistantMessage(this.sessionId, this.config, prompt, sessionInstructions(this.config, this.sessionId), this.systemContext)
+        if (delivery.userText.trimStart().startsWith('/')) {
+          settleFailed(true)
+          throw new DeepSeekHostError('runner-busy')
+        }
+        const content = await this.content(delivery.text, attachments)
+        if (delivery.context) content.unshift({ type: 'text', text: delivery.context })
+        if (this.cancelling || this.disposed || this.broken) {
+          settleFailed(true)
+          throw new DeepSeekHostError(this.cancelling || this.disposed ? 'cancelled' : 'connection-lost-reopen-session')
+        }
+        if (!this.running) {
+          // The autonomous native turn finished while we were preparing the prompt;
+          // release the prepared delivery and run a normal idle turn.
+          settleFailed(true)
+          return await this.startTurn(prompt, attachments)
+        }
+        if (!this.autonomous || this.finishTurn) {
+          settleFailed(true)
+          throw new DeepSeekHostError('runner-busy')
+        }
+        const done = new Promise<void>(resolve => { this.finishTurn = resolve })
+        const requestId = randomUUID()
+        this.autonomous = false
+        this.awaitingQueuedPrompt = true
+        this.deferredTurnId = this.context.turnId
+        this.pendingPromptId = requestId
+        try {
+          promptSent = true
+          this.submitted = true
+          const accepted = await this.client!.call<any>('session/prompt', { request: { sessionId: this.nativeSessionId, requestId, mode: 'queue', content } })
+          if (accepted?.accepted !== true) throw new DeepSeekHostError('invalid-prompt-acknowledgement')
+        } catch (error) {
+          settleFailed(!promptSent)
+          this.awaitingQueuedPrompt = false; this.deferredTurnId = undefined; this.pendingPromptId = undefined; this.finishTurn = undefined
+          if (error instanceof DeepSeekHostError && ['transport-failed', 'closed', 'invalid-response'].includes(error.code)) {
+            this.connectionFailed(error)
+            return
+          }
+          if (this.running) this.autonomous = true
+          throw promptSent ? error : tagNotSubmitted(error)
+        }
+        deliverySettled = true
+        delivery.accepted()
+        this.emit('turnAccepted')
+        await done
+        return
+      } catch (error) {
+        settleFailed(!promptSent)
+        throw promptSent ? error : tagNotSubmitted(error)
+      }
+    }
+    this.running = true; this.autonomous = false; this.cancelling = false; this.submitted = false; this.segments.clear()
+    this.turnCompleted = false; this.awaitingQueuedPrompt = false; this.deferredTurnId = undefined; this.pendingPromptId = undefined; this.context.turnId = undefined
     const done = new Promise<void>(resolve => { this.finishTurn = resolve })
     let delivery: AssistantMessage | undefined
     try {
       await this.ensureReady()
       await prepareAssistantInitializationForSession(this.sessionId, this.config)
-      if (this.systemContext) await bindDeepSeekHostContext(this.client!, this.nativeSessionId!, this.sessionId, this.config.workdir, undefined, sessionInstructions(this.config, this.sessionId))
+      if (this.systemContext) {
+        try {
+          await bindDeepSeekHostContext(this.client!, this.nativeSessionId!, this.sessionId, this.config.workdir, undefined, sessionInstructions(this.config, this.sessionId))
+        } catch (error) {
+          if (error instanceof DeepSeekHostError && error.code === 'session/agent-busy') this.awaitingQueuedPrompt = true
+          else throw error
+        }
+      }
       if (this.cancelling) { this.finish('cancelled'); return }
       delivery = await prepareAssistantMessage(this.sessionId, this.config, prompt, sessionInstructions(this.config, this.sessionId), this.systemContext)
       if (delivery.userText.trimStart().startsWith('/')) {
         if (attachments?.length) throw new Error('slash 命令不能与附件同时发送')
         const result = await this.command(delivery.userText.trimStart())
         delivery.accepted()
+        this.emit('turnAccepted')
         if (result.text) this.event({ type: 'system_notice', payload: { message: result.text } })
         this.finish('success'); return
       }
@@ -257,9 +368,12 @@ export class DeepSeekHostRunner extends EventEmitter {
       if (delivery.context) content.unshift({ type: 'text', text: delivery.context })
       if (this.cancelling) { this.finish('cancelled'); return }
       this.submitted = true
-      const accepted = await this.client!.call<any>('session/prompt', { request: { sessionId: this.nativeSessionId, requestId: randomUUID(), mode: 'queue', content } })
+      const requestId = randomUUID()
+      this.pendingPromptId = requestId
+      const accepted = await this.client!.call<any>('session/prompt', { request: { sessionId: this.nativeSessionId, requestId, mode: 'queue', content } })
       if (accepted?.accepted !== true) throw new DeepSeekHostError('invalid-prompt-acknowledgement')
       delivery.accepted()
+      this.emit('turnAccepted')
       await done
     } catch (error) {
       delivery?.failed(!this.submitted)
@@ -278,9 +392,39 @@ export class DeepSeekHostRunner extends EventEmitter {
   private onNative(event: any): void {
     if (!Number.isSafeInteger(event?.seq) || event.seq <= this.cursor) return
     this.cursor = event.seq
+    if (event.type === 'turn/start' && !this.running) {
+      this.running = true
+      this.autonomous = true
+      this.cancelling = false
+      this.submitted = true
+      this.turnCompleted = false
+      this.awaitingQueuedPrompt = false
+      this.deferredTurnId = undefined
+      this.pendingPromptId = undefined
+      this.segments.clear()
+      this.context.turnId = undefined
+      this.emit('activity', { pendingRequests: this.pending.size > 0 })
+    }
+    if (event.type === 'user/message' && this.pendingPromptId) {
+      const source = event.data?.source
+      if (source?.kind === 'user' && source?.rpcId === this.pendingPromptId) {
+        this.pendingPromptId = undefined
+        this.awaitingQueuedPrompt = false
+        this.deferredTurnId = undefined
+      } else if (source?.kind && source.kind !== 'user') {
+        this.awaitingQueuedPrompt = true
+        this.deferredTurnId = Number.isSafeInteger(event.data?.turn) ? String(event.data.turn) : this.context.turnId
+      }
+    }
+    const reason = event.type === 'turn/end' ? event.data?.reason : undefined
+    const eventTurnId = Number.isSafeInteger(event.data?.turn) ? String(event.data.turn) : this.context.turnId
+    const deferTurnEnd = event.type === 'turn/end' && this.awaitingQueuedPrompt && !this.cancelling
+      && ['completed', 'max-tokens'].includes(reason?.kind)
+      && (!this.deferredTurnId || eventTurnId === this.deferredTurnId)
     const projected = projectDeepSeekNativeEvent(event, this.context)
     for (const value of projected) {
       if (value.type === 'user_message') continue // UniAgent's outbox owns these rows.
+      if (deferTurnEnd && value.type === 'turn_completed') continue
       if (['agent_message', 'reasoning'].includes(value.type) && Number.isSafeInteger(event.data?.step)) {
         const index = Number(value.payload.id.split('-').at(-1))
         value.payload.id = this.segmentId(event.data.turn, event.data.step, index)
@@ -290,7 +434,12 @@ export class DeepSeekHostRunner extends EventEmitter {
       this.event(value)
     }
     if (event.type === 'turn/end') {
-      const reason = event.data?.reason
+      if (deferTurnEnd) {
+        this.awaitingQueuedPrompt = false
+        this.deferredTurnId = undefined
+        this.segments.clear()
+        return
+      }
       const authRequired = reason?.error?.code === 'AUTH' || reason?.error?.status === 401
         || /CREDENTIAL|AUTHENTICATION|AUTHORIZATION/.test(reason?.error?.code || '')
       if (reason?.kind === 'error' || reason?.kind === 'blocked') this.event({ type: 'error', state: 'failed', payload: {
@@ -308,6 +457,8 @@ export class DeepSeekHostRunner extends EventEmitter {
   private segmentId(turn: number, step: number, index: number): string { return `deepseek-${this.nativeSessionId}-${turn}-${step}-${index}` }
   private onStream(frame: any): void {
     if (frame.type === 'start') {
+      // A new step must not be reordered behind the previous step's held snapshots.
+      this.streamText.flush()
       this.attempt = { id: frame.attemptId, turn: frame.turn, step: frame.step, next: 0 }
       this.segments.clear()
       return
@@ -327,6 +478,10 @@ export class DeepSeekHostRunner extends EventEmitter {
     const id = request.eventId
     this.pending.set(id, request)
     const question = request.event === 'user-questions/request'
+    if (!question && (this.config.permissionMode || 'full-access') === 'full-access') {
+      void this.respondResult(id, { outcome: { outcome: 'selected', optionId: 'allow_once' } }).catch(error => this.event({ type: 'error', state: 'failed', payload: { message: String(error) } }))
+      return true
+    }
     this.event({ type: 'approval_request', state: 'pending', payload: { id, requestId: id,
       kind: question ? 'question' : 'permission', method: question ? '_uniagent/ask_user_question' : 'session/request_permission',
       params: question ? { questions: request.request.questions?.map((row: any) => ({ ...row, allowOther: true })) }
@@ -342,6 +497,11 @@ export class DeepSeekHostRunner extends EventEmitter {
     if (request.event === 'approval/request') {
       const option = answer?.outcome?.outcome === 'selected' ? answer.outcome.optionId : undefined
       value = option === 'allow_once' ? 'allowed-once' : option === 'reject_once' ? 'rejected' : 'cancelled'
+    } else if (['decline', 'cancel'].includes(answer?.action)) {
+      // Team member auto-decline: DeepSeek has no cancel verb for questions, so
+      // answer every question with an empty selection and release the turn.
+      const questions = request.request.questions || []
+      value = { answers: questions.map((row: any) => ({ id: row.id, selected: [] })) }
     } else {
       const questions = request.request.questions || []
       const answers = answer?.answers
@@ -371,9 +531,11 @@ export class DeepSeekHostRunner extends EventEmitter {
   }
   private finish(state: 'success' | 'failed' | 'cancelled', authRequired = false): void {
     if (!this.running) return
+    this.streamText.flush()
     clearTimeout(this.cancelTimer); this.cancelTimer = undefined
     const nativeSubmission = this.submitted ? 'unknown' : 'not-submitted'
-    this.running = false; this.submitted = false
+    this.running = false; this.autonomous = false; this.submitted = false
+    this.awaitingQueuedPrompt = false; this.deferredTurnId = undefined; this.pendingPromptId = undefined
     for (const [id, segment] of this.segments) this.event({ type: segment.type, state, payload: { id, text: segment.text } })
     this.segments.clear()
     for (const id of this.pending.keys()) this.resolve(id, 'cancelled')
@@ -384,14 +546,19 @@ export class DeepSeekHostRunner extends EventEmitter {
     this.emit('done', { nativeSessionId: this.nativeSessionId, failed: state === 'failed', interrupted: state === 'cancelled', authRequired })
   }
   async steer(prompt: string, attachments?: Attachment[]): Promise<{ appendedToTurn: boolean; nativePromptId: string }> {
-    if (!this.running || !this.submitted || this.cancelling || this.broken) throw new DeepSeekHostError('cannot-steer')
-    const content = await this.content(prompt, attachments), requestId = randomUUID()
+    // Only the prompt RPC can reach the provider; anything before it is provably
+    // unsent and may be retried by the team delivery ledger.
+    let sent = false
+    const requestId = randomUUID()
     try {
+      if (!this.running || !this.submitted || this.cancelling || this.broken) throw new DeepSeekHostError('cannot-steer')
+      const content = await this.content(prompt, attachments)
+      sent = true
       const result = await this.client!.call<any>('session/prompt', { request: { sessionId: this.nativeSessionId, requestId, mode: 'steer', content } })
       if (result?.accepted !== true) throw new DeepSeekHostError('invalid-prompt-acknowledgement')
     } catch (error) {
       if (error instanceof DeepSeekHostError && ['transport-failed', 'closed', 'invalid-response'].includes(error.code)) this.connectionFailed(error)
-      throw error
+      throw sent ? error : tagNotSubmitted(error)
     }
     return { appendedToTurn: true, nativePromptId: requestId }
   }
@@ -401,7 +568,7 @@ export class DeepSeekHostRunner extends EventEmitter {
     if (this.client && this.nativeSessionId && owners.get(this.client)?.get(this.nativeSessionId) === this) owners.get(this.client)!.delete(this.nativeSessionId)
     this.client = undefined; this.hub = undefined
   }
-  dispose(): void { this.interrupt(); this.finish('cancelled'); this.disposed = true; this.disconnect() }
+  dispose(): void { this.interrupt(); this.streamText.flush(); this.finish('cancelled'); this.disposed = true; this.streamText.dispose(); this.disconnect() }
   async disposeAndWait(): Promise<void> { this.dispose(); await this.ready?.catch(() => {}) }
   async probeSession(_includeMcp = true): Promise<{ nativeSessionId: string; contract: SessionAgentContract }> {
     await this.ensureReady(); return { nativeSessionId: this.nativeSessionId!, contract: structuredClone(this.contract!) }

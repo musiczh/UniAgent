@@ -119,7 +119,7 @@ export function SubmenuPopover({ children, wide = false }: { children: ReactNode
         const option = (event.target as Element).closest<HTMLElement>('.sb-sub-opt')
         const label = option?.querySelector<HTMLElement>('.sb-agent-name-label')
           ?? option?.querySelector<HTMLElement>('.sb-entry-body')
-        if (option && label) {
+        if (option && label && !option.hasAttribute('data-title-fixed')) {
           option.title = label.scrollWidth > label.clientWidth ? label.textContent || '' : ''
         }
       }}

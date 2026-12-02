@@ -3,6 +3,8 @@ import { INTERNAL_DISTRIBUTION } from '@shared/distribution'
 import type {
   KabooDailyTrend, KabooHourlyTrend, KabooPeriod, KabooProfileResult, KabooUsageQuery
 } from '@shared/types'
+import type { PlanQuotaResult } from '@shared/planQuotaTypes'
+import { PlanQuotaEstimationView, readCachedPlanQuota } from './PlanQuotaEstimationView'
 import { AgentIcon } from './AgentIcon'
 import { Chevron, UiIcon } from './Icons'
 
@@ -181,6 +183,8 @@ function storeProfile(
 }
 
 export function TokenUsagePanel({ embedded = false }: { embedded?: boolean } = {}): JSX.Element {
+  const [view, setView] = useState<'usage' | 'quota'>('usage')
+  const [quotaResult, setQuotaResult] = useState<PlanQuotaResult | null>(readCachedPlanQuota)
   const [range, setRange] = useState<KabooPeriod>(() => lastView?.range ?? 'month')
   const [offset, setOffset] = useState(() => lastView?.offset ?? 0)
   // Prefer the user's stored choice, then an already cached source. This also
@@ -333,6 +337,24 @@ export function TokenUsagePanel({ embedded = false }: { embedded?: boolean } = {
   // Label the data's own period, not the pager state: a cached profile must never
   // be displayed under a newer date.
   const labelQuery = profile?.query ?? usageQuery(range, offset)
+  const tabs = <div className="token-view-tabs">
+    <div className="token-view-tab-group" role="tablist" aria-label="Token 消耗视图">
+      {(['usage', 'quota'] as const).map((id, index) =>
+        <button key={id} id={`token-view-tab-${id}`} type="button" role="tab" aria-selected={view === id}
+          aria-controls={`token-view-panel-${id}`} tabIndex={view === id ? 0 : -1} className="token-view-tab"
+          onClick={() => setView(id)} onKeyDown={event => {
+            if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+            event.preventDefault()
+            const target = event.key === 'Home' ? 'usage' : event.key === 'End' ? 'quota' : index ? 'usage' : 'quota'
+            setView(target)
+            requestAnimationFrame(() => document.getElementById(`token-view-tab-${target}`)?.focus())
+          }}>
+          {id === 'usage' ? '消耗统计' : '套餐额度测算'}
+          {id === 'quota' && (quotaResult?.groups.length ?? 0) > 0 && <span className="token-view-count">{quotaResult!.groups.length}</span>}
+        </button>)}
+    </div>
+  </div>
+  if (view === 'quota') return <PlanQuotaEstimationView embedded={embedded} tabs={tabs} result={quotaResult} onResult={setQuotaResult} />
 
   return (
     <div className={embedded ? 'token-usage-panel token-embedded' : 'main-panel token-usage-panel'}>
@@ -394,6 +416,8 @@ export function TokenUsagePanel({ embedded = false }: { embedded?: boolean } = {
         </div>
       </div>
 
+      {tabs}
+      <div id="token-view-panel-usage" className="token-usage-tab-panel" role="tabpanel" aria-labelledby="token-view-tab-usage">
       {loading && !profile ? (
         <PanelState kind="loading" title={native ? '正在扫描本机各 Agent 历史…' : '正在读取 Kaboo 用量…'} />
       ) : issue ? (
@@ -464,6 +488,7 @@ export function TokenUsagePanel({ embedded = false }: { embedded?: boolean } = {
           </div>
         </div>
       ) : null}
+      </div>
     </div>
   )
 }

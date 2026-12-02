@@ -214,6 +214,121 @@ try {
   const migratedAgain = new ModelSourceService({ ...deps, directory: join(legacy, 'model-sources') }); await migratedAgain.start()
   assert.equal(migratedAgain.snapshot().sources[0].id, migrated.snapshot().sources[0].id)
 
+  // Shared source updates targeting a sibling Agent must not invalidate an unchanged busy Agent.
+  {
+    let kimiBusy = false, claudeBusy = false, kimiApplyCalls = 0, claudeApplyCalls = 0
+    const siblingDir = join(directory, 'shared-sibling-busy')
+    const siblingService = new ModelSourceService({
+      directory: siblingDir,
+      gateway,
+      agents: () => ['claude', 'kimi'].map(id => ({ id, installed: true })) as any[],
+      busy: (id) => (id === 'kimi' && kimiBusy) || (id === 'claude' && claudeBusy),
+      adapters: {
+        claude: { apply: async () => { claudeApplyCalls++; return {} } },
+        kimi: {
+          apply: async () => {
+            kimiApplyCalls++
+            return {
+              nativeModels: { 'deepseek-v4.1-flash': 'native-ds-flash' },
+              models: [{ id: 'native-ds-flash', label: 'native-ds-flash', efforts: ['low', 'high', 'max'], defaultEffort: 'high' }]
+            }
+          }
+        }
+      }
+    })
+    try {
+      await siblingService.start()
+      const base = sourceDraft('ark-coding-plan')
+      const flash = base.models.find(model => model.id === 'deepseek-v4.1-flash')!
+      const pro = base.models.find(model => model.id === 'deepseek-v4-pro')!
+      const glm = base.models.find(model => model.id === 'glm-5.3')!
+      const sourceInput = { ...base, apiKey: 'fixture-sibling-key', models: [flash, pro] }
+      const initialBindings = [
+        { agentId: 'claude', enabled: true, endpointId: 'anthropic-messages', modelIds: ['deepseek-v4.1-flash'] },
+        { agentId: 'kimi', enabled: true, endpointId: 'openai-chat', modelIds: ['deepseek-v4.1-flash'] }
+      ]
+      let snap = await siblingService.save({ source: sourceInput, bindings: initialBindings, expectedRevision: siblingService.snapshot().revision, operationId: 'sibling-seed' })
+      assert.equal(kimiApplyCalls, 1)
+      assert.equal(claudeApplyCalls, 1)
+      kimiApplyCalls = 0; claudeApplyCalls = 0
+
+      // 1) Sibling edit while busy via save(): add glm-5.3 and bind it only to claude.
+      kimiBusy = true
+      const kimiConfig = { agentId: 'kimi', workdir: directory, model: 'native-ds-flash' }
+      snap = await siblingService.save({
+        source: { ...snap.sources[0], models: [flash, pro, glm] },
+        bindings: [
+          { agentId: 'claude', enabled: true, endpointId: 'anthropic-messages', modelIds: ['deepseek-v4.1-flash', 'glm-5.3'] },
+          { agentId: 'kimi', enabled: true, endpointId: 'openai-chat', modelIds: ['deepseek-v4.1-flash'] }
+        ],
+        expectedRevision: snap.revision,
+        operationId: 'sibling-edit-save'
+      })
+      assert.equal(kimiApplyCalls, 0, 'unchanged busy sibling must not be re-applied on save')
+      assert.equal(claudeApplyCalls, 1)
+      assert.equal(snap.statuses.find(status => status.agentId === 'kimi')?.state, 'applied')
+      assert.equal(snap.bindings.find(binding => binding.agentId === 'kimi')?.appliedRevision, snap.sources[0].revision)
+      assert.deepEqual(siblingService.mergeModels('kimi', [])[0]?.efforts, ['low', 'high', 'max'], 'carried-forward appliedModels retains read-back capabilities')
+      siblingService.assertReady(kimiConfig)
+
+      // 2) Sibling edit while busy via updateConfiguration(): mutate an unbound model and claude's binding.
+      const cfg = siblingService.configuration() as any
+      cfg.sources[0].models.find((model: any) => model.id === 'glm-5.3').label = 'GLM-5.3 Updated'
+      cfg.bindings.find((binding: any) => binding.agentId === 'claude').modelIds = ['deepseek-v4.1-flash']
+      snap = await siblingService.updateConfiguration(cfg, manageRevision(siblingService.configuration()))
+      assert.equal(kimiApplyCalls, 0, 'unchanged busy sibling must not be re-applied on updateConfiguration')
+      assert.equal(snap.statuses.find(status => status.agentId === 'kimi')?.state, 'applied')
+      assert.equal(snap.bindings.find(binding => binding.agentId === 'kimi')?.appliedRevision, snap.sources[0].revision)
+      assert.deepEqual(siblingService.mergeModels('kimi', [])[0]?.efforts, ['low', 'high', 'max'])
+      siblingService.assertReady(kimiConfig)
+
+      // 3) applyPending() for claude must not clobber already-applied busy kimi.
+      kimiBusy = false; claudeBusy = true
+      snap = await siblingService.save({
+        source: snap.sources[0],
+        bindings: [
+          { agentId: 'claude', enabled: true, endpointId: 'anthropic-messages', modelIds: ['deepseek-v4.1-flash', 'deepseek-v4-pro'] },
+          { agentId: 'kimi', enabled: true, endpointId: 'openai-chat', modelIds: ['deepseek-v4.1-flash'] }
+        ],
+        expectedRevision: snap.revision,
+        operationId: 'claude-pending'
+      })
+      assert.equal(snap.statuses.find(status => status.agentId === 'claude')?.state, 'pending')
+      assert.equal(snap.statuses.find(status => status.agentId === 'kimi')?.state, 'applied')
+      claudeBusy = false; kimiBusy = true
+      await siblingService.applyPending()
+      snap = siblingService.snapshot()
+      assert.equal(snap.statuses.find(status => status.agentId === 'claude')?.state, 'applied')
+      assert.equal(snap.statuses.find(status => status.agentId === 'kimi')?.state, 'applied', 'applyPending must not demote an already-applied busy sibling')
+      assert.equal(kimiApplyCalls, 0)
+      assert.equal(siblingService.mergeModels('kimi', []).length, 1)
+      siblingService.assertReady(kimiConfig)
+
+      // 4) Negative guard: changing a model actually bound by busy kimi still marks kimi pending.
+      const modifiedFlash = { ...flash, capabilities: { ...flash.capabilities, contextWindow: 500000 } }
+      snap = await siblingService.save({
+        source: { ...snap.sources[0], models: [modifiedFlash, pro, glm] },
+        bindings: [
+          { agentId: 'claude', enabled: true, endpointId: 'anthropic-messages', modelIds: ['deepseek-v4.1-flash', 'deepseek-v4-pro'] },
+          { agentId: 'kimi', enabled: true, endpointId: 'openai-chat', modelIds: ['deepseek-v4.1-flash'] }
+        ],
+        expectedRevision: snap.revision,
+        operationId: 'kimi-bound-change'
+      })
+      assert.equal(snap.statuses.find(status => status.agentId === 'kimi')?.state, 'pending')
+      assert.equal(siblingService.mergeModels('kimi', []).length, 0)
+      assert.throws(() => siblingService.assertReady(kimiConfig), /尚未生效/)
+      kimiBusy = false
+      await siblingService.applyPending()
+      assert.equal(kimiApplyCalls, 1)
+      assert.equal(siblingService.snapshot().statuses.find(status => status.agentId === 'kimi')?.state, 'applied')
+      assert.equal(siblingService.mergeModels('kimi', []).length, 1)
+      siblingService.assertReady(kimiConfig)
+    } finally {
+      await siblingService.close()
+    }
+  }
+
   assert.throws(() => validateModelSource({ ...input, models: [{ ...input.models[0], capabilities: { contextWindow: -1 } }] }), /能力/)
   assert.throws(() => validateModelSource({ ...input, endpoints: [{ ...input.endpoints[0], baseUrl: 'https://secret@example.com' }] }), /Base URL/)
   console.log('✓ model sources: encrypted storage, multi-account, per-Agent results, retries, disable, settings and legacy identity')

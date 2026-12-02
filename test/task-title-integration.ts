@@ -53,6 +53,29 @@ assert.deepEqual(calls.map(call => call[0]), ['accepted', 'responded'])
 bridge.remove('one')
 assert.equal(calls.at(-1)[0], 'cancel')
 
+const teamLeader = { ...session, id: 'team-leader', teamBinding: { teamProjectId: 'tp', memberId: 'leader', isLeader: true } } as Session
+const teamMember = { ...session, id: 'team-member', teamBinding: { teamProjectId: 'tp', memberId: 'member' } } as Session
+const teamCalls: any[] = []
+const teamBridge = new TaskTitleIntegration({
+  accepted: (...args: any[]) => teamCalls.push(['accepted', ...args]),
+  responded: (...args: any[]) => teamCalls.push(['responded', ...args]),
+  completed: (...args: any[]) => teamCalls.push(['completed', ...args]),
+  cancel: (...args: any[]) => teamCalls.push(['cancel', ...args])
+}, id => id === teamLeader.id ? teamLeader : id === teamMember.id ? teamMember : undefined)
+const teamEvent = (type: UAEvent['type'], payload: any, seq: number, sessionId = teamLeader.id): UAEvent => ({ sessionId, seq, ts: seq, type, payload })
+teamBridge.observe(teamEvent('user_message', { text: '先派单，再汇报结果' }, 1))
+teamBridge.accepted(teamLeader.id)
+teamBridge.observe(teamEvent('turn_completed', { turnId: 'leader-turn' }, 2))
+teamBridge.observe(teamEvent('user_message', { text: '[team_event：成员结果已到达]', source: 'mcp' }, 3))
+assert.deepEqual(teamCalls.map(call => call[0]), ['accepted'], 'internal team wakeup preserves the accepted user input')
+teamBridge.observe(teamEvent('agent_message', { id: 'leader-reply', text: '成员结果已汇总。' }, 4))
+teamBridge.observe(teamEvent('turn_completed', { turnId: 'leader-turn' }, 5))
+assert.deepEqual(teamCalls.map(call => call[0]), ['accepted', 'responded', 'completed'])
+teamCalls.length = 0
+teamBridge.observe(teamEvent('user_message', { text: '[team_event：member]', source: 'mcp' }, 6, teamMember.id))
+teamBridge.observe(teamEvent('agent_message', { text: 'member response' }, 7, teamMember.id))
+assert.deepEqual(teamCalls, [], 'member sub-sessions remain excluded from task naming')
+
 for (const agentId of ['codex', 'traex', 'claude', 'deepseek', 'grok', 'kimi', 'mcode', 'zcode', 'generic']) {
   session.config.agentId = agentId
   calls.length = 0
@@ -116,7 +139,7 @@ const request = { requestId: '11111111-1111-4111-8111-111111111111', config: { e
 const run = trials.run(1, request)
 await new Promise(resolve => setImmediate(resolve))
 trials.cancel(2, request.requestId)
-finish('{"title":"修复图片漏显","description":"任务描述夹具","needsClarification":false}')
+finish('{"title":"修复图片漏显","description":"任务描述夹具"}')
 assert.equal((await run).title, '修复图片漏显', 'another sender cannot cancel')
 const cancel = trials.run(1, request)
 await new Promise(resolve => setImmediate(resolve))
@@ -207,7 +230,7 @@ async function overlapFixture(mode: 'valid' | 'invalid' | 'reject' | 'not-starte
     assert.equal(pending[0].signal.aborted, true, 'new accepted material aborts the superseded title request')
     assert.equal(pending.length, 1, 'an ignored abort keeps the owned slot until the old request settles')
     if (mode === 'reject') pending[0].reject(Object.assign(new Error('late network rejection'), { code: 'ECONNRESET' }))
-    else pending[0].resolve(mode === 'invalid' ? 'invalid late output' : '{"title":"旧输入标题","description":"任务描述夹具","needsClarification":false}')
+    else pending[0].resolve(mode === 'invalid' ? 'invalid late output' : '{"title":"旧输入标题","description":"任务描述夹具"}')
     if (mode === 'delayed-seed') {
       await turns()
       assert.equal(pending.length, 1, 'latest start still waits for its durable seed')
@@ -231,10 +254,10 @@ async function overlapFixture(mode: 'valid' | 'invalid' | 'reject' | 'not-starte
     if (mode === 'queue') {
       await until(() => pending.length === 2)
       assert.match(pending[1].prompt, /修复队列任务/, 'already queued task runs before the superseding context')
-      pending[1].resolve('{"title":"队列任务标题","description":"任务描述夹具","needsClarification":false}')
+      pending[1].resolve('{"title":"队列任务标题","description":"任务描述夹具"}')
       await until(() => pending.length === 3)
       assert.match(pending[2].prompt, /修复溢出任务/, 'older deferred task retains priority over the superseding context')
-      pending[2].resolve('{"title":"溢出任务标题","description":"任务描述夹具","needsClarification":false}')
+      pending[2].resolve('{"title":"溢出任务标题","description":"任务描述夹具"}')
     }
     const latestIndex = mode === 'queue' ? 3 : 1
     await until(() => pending.length === latestIndex + 1)
@@ -245,10 +268,10 @@ async function overlapFixture(mode: 'valid' | 'invalid' | 'reject' | 'not-starte
     await drain()
     assert.equal(pending[latestIndex].signal.aborted, true, 'each new accepted turn supersedes the old generation without a clarification cap')
     assert.equal(pending.length, latestIndex + 1)
-    pending[latestIndex].resolve('{"title":"修复任务历史图片漏显","description":"任务描述夹具","needsClarification":false}')
+    pending[latestIndex].resolve('{"title":"修复任务历史图片漏显","description":"任务描述夹具"}')
     await until(() => pending.length === latestIndex + 2)
     assert.match(pending[latestIndex + 1].prompt, /第三份补充继续更新整体任务/)
-    pending[latestIndex + 1].resolve('{"title":"修复任务历史图片漏显","description":"包含第三轮补充范围","needsClarification":false}')
+    pending[latestIndex + 1].resolve('{"title":"修复任务历史图片漏显","description":"包含第三轮补充范围"}')
     await drain()
     assert.equal(store.current(sessions[0]).title, '修复任务历史图片漏显')
     assert.equal(store.current(sessions[0]).description, '包含第三轮补充范围')
@@ -257,13 +280,13 @@ async function overlapFixture(mode: 'valid' | 'invalid' | 'reject' | 'not-starte
     await drain()
     assert.ok(store.current(sessions[0]).version > version, 'generated ready metadata accepts ordinary continuation input')
     assert.equal(pending.length, latestIndex + 3)
-    pending[latestIndex + 2].resolve('{"title":"继续修复任务历史图片","description":"保留整体目标并吸收继续输入","needsClarification":false}')
+    pending[latestIndex + 2].resolve('{"title":"继续修复任务历史图片","description":"保留整体目标并吸收继续输入"}')
     await drain()
     assert.equal(store.current(sessions[0]).description, '保留整体目标并吸收继续输入')
   } finally {
     gate.resolve()
     const closing = titles.close()
-    for (const value of pending) value.resolve('{"title":"清理夹具","description":"任务描述夹具","needsClarification":false}')
+    for (const value of pending) value.resolve('{"title":"清理夹具","description":"任务描述夹具"}')
     await closing
     await rm(root, { recursive: true, force: true })
   }

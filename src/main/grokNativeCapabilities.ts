@@ -45,9 +45,20 @@ export function grokCapabilityAvailable(state: GrokNativeContract | undefined, k
 export function projectGrokContract(base: SessionAgentContract, native: GrokNativeContract): SessionAgentContract {
   if (!native.confirmed && FEATURES.every(key => native.capabilities[key].status === 'unsupported')) return { ...base, grokNative: structuredClone(native) }
   const has = (key: GrokNativeCapability) => grokCapabilityAvailable(native, key)
+  // Standard ACP image declaration is authoritative; the model-scoped native
+  // fallback only covers CLIs that still advertise `promptCapabilities.image:false`.
+  const nativeImageFallback = has('images')
+  const models = base.models.map(model => ({
+    ...model,
+    imageInput: model.imageInput === true || (nativeImageFallback && model.id === 'grok-4.7')
+  }))
+  const currentModel = models.find(model => model.id === base.currentModelId)
+  const imageAttachments = currentModel
+    ? currentModel.imageInput === true
+    : base.imageAttachments === true || (nativeImageFallback && base.currentModelId === 'grok-4.7')
   return { ...base, grokNative: structuredClone(native),
-    models: base.models.map(model => ({ ...model, imageInput: has('images') && model.id === 'grok-4.7' })),
-    imageAttachments: has('images') && base.currentModelId === 'grok-4.7',
+    models,
+    imageAttachments,
     nativeGoal: has('goal'), steer: has('steer'), structuredSubagents: has('subagents'),
     formElicitation: has('questions'), freeTextElicitation: has('questions'), structuredUsage: has('usage'),
     sessionFork: has('fork'), sideChat: has('fork'), capabilityInventory: has('inventory'),

@@ -32,8 +32,9 @@ export class MonitorTransport {
     return session
   }
   private async identity(): Promise<Session> {
-    if (!this.session && this.queue.snapshot().session) {
-      const parsed = JSON.parse(await this.decrypt(this.queue.snapshot().session!))
+    const storedSession = this.queue.sessionToken()
+    if (!this.session && storedSession) {
+      const parsed = JSON.parse(await this.decrypt(storedSession))
       if (typeof parsed.access_token !== 'string' || typeof parsed.refresh_token !== 'string' || !Number.isFinite(parsed.expires_at) || typeof parsed.user?.id !== 'string') throw new Error('invalid_monitor_identity')
       this.session = parsed
     }

@@ -1,9 +1,10 @@
-import type { AgentRole, ModelDef, PermissionModeDef, ReasoningEffort, SessionAgentContract, SessionConfig } from '../../shared/types.ts'
+import type { AgentCommandMeta, AgentRole, ModelDef, PermissionModeDef, ReasoningEffort, SessionAgentContract, SessionConfig } from '../../shared/types.ts'
 import type { ACPInitialize } from './acpTypes.ts'
 import { mcodeModelLabel, MCODE_PERMISSION_VALUES, parseMCodeModelValue } from '../../shared/mcode.ts'
 import type { MCodeCatalog, MCodeModelMeta } from '../mcodeCatalog.ts'
+import { ANTIGRAVITY_PERMISSION_MODES } from '../../shared/antigravity.ts'
 
-export type ACPProvider = 'grok' | 'kimi' | 'deepseek' | 'mcode'
+export type ACPProvider = 'grok' | 'kimi' | 'deepseek' | 'mcode' | 'antigravity'
 export const ACP_PERMISSION_MODES: PermissionModeDef[] = [
   { id: 'ask', label: '请求批准', hint: 'Agent 发出标准 ACP 审批请求时，由你确认；工具是否请求审批由 Agent 原生策略决定。' },
   { id: 'full-access', label: '自动批准', hint: '自动批准 Agent 发出的 ACP 审批请求；原生安全策略仍生效。' }
@@ -28,9 +29,9 @@ export function stableACPRoleUnavailableReason(role: AgentRole): string | undefi
   return undefined
 }
 export function assertACPProviderConfig(provider: ACPProvider, config: SessionConfig): void {
-  const reason = config.roleSnapshot && stableACPRoleUnavailableReason(config.roleSnapshot)
+  const reason = config.roleSnapshot && (provider === 'antigravity' ? antigravityRoleUnavailableReason(config.roleSnapshot) : stableACPRoleUnavailableReason(config.roleSnapshot))
   if (reason) throw new Error(reason)
-  const allowed = provider === 'mcode' ? MCODE_PERMISSION_MODES : ACP_PERMISSION_MODES
+  const allowed = provider === 'antigravity' ? ANTIGRAVITY_PERMISSION_MODES : provider === 'mcode' ? MCODE_PERMISSION_MODES : ACP_PERMISSION_MODES
   if (config.permissionMode && !allowed.some(mode => mode.id === config.permissionMode)) {
     throw new Error(provider === 'mcode'
       ? 'MiniMax Code 仅支持“请求批准”“帮我批准”“完全放开”三档权限；配置已保留，请重新选择后继续。'
@@ -40,6 +41,8 @@ export function assertACPProviderConfig(provider: ACPProvider, config: SessionCo
   if (config.maxMode && provider !== 'mcode') throw new Error('稳定 ACP 不支持 Max 模式')
 }
 export function acpLaunchArgs(provider: ACPProvider, _config: SessionConfig): string[] {
+  if (provider === 'antigravity') return ['acp', '--process-per-session',
+    ...((_config.permissionMode || 'full-access') === 'full-access' ? ['--dangerously-skip-permissions'] : _config.permissionMode === 'approve-for-me' ? ['--sandbox'] : [])]
   if (provider === 'deepseek') return ['--profile', 'acp']
   if (provider === 'kimi') return ['acp']
   // MiniMax Code exposes the ACP server as `mcode acp`; it accepts no
@@ -115,6 +118,14 @@ export function acpOption(response: any, category: 'model' | 'thought_level' | '
   return options.find((x: any) => x.category === category) || options.find((x: any) => ids.includes(x.id))
 }
 export function advertisedACPCapability(value: unknown): boolean { return !!value && typeof value === 'object' && !Array.isArray(value) }
+export function antigravitySystemPromptSupported(initialize: ACPInitialize | undefined): boolean {
+  return initialize?.agentCapabilities?._meta?.antigravity?.systemPrompt?.append === true
+}
+export function antigravityRoleUnavailableReason(role: AgentRole): string | undefined {
+  if (role.skills !== undefined) return 'Antigravity 尚未验证角色 Skills 白名单；请使用全部 Skills 或选择支持此限制的 Agent。'
+  if (role.toolPolicy && (role.toolPolicy.mode === 'allow-only' || role.toolPolicy.tools.length > 0)) return 'Antigravity 尚未验证严格工具白名单；请继承原生工具策略或选择支持此限制的 Agent。'
+  return undefined
+}
 /**
  * MiniMax Code advertises its private `mcode/*` extension surface through
  * `initialize._meta["minimax-code/extensions"]`. Every extended capability is
@@ -128,7 +139,7 @@ export function mcodeExtensionMethods(initialize: ACPInitialize | undefined): st
 export function mcodeSupportsExtension(initialize: ACPInitialize | undefined, method: string): boolean {
   return mcodeExtensionMethods(initialize).includes(method)
 }
-export function projectACPContract(provider: ACPProvider, initialize: ACPInitialize, response: any, config: SessionConfig, commands: string[] = [], catalog?: MCodeCatalog): SessionAgentContract {
+export function projectACPContract(provider: ACPProvider, initialize: ACPInitialize, response: any, config: SessionConfig, commands: string[] = [], catalog?: MCodeCatalog, commandDetails?: AgentCommandMeta[]): SessionAgentContract {
   const caps = initialize.agentCapabilities
   const model = acpOption(response, 'model'), thinking = acpOption(response, 'thought_level')
   const levels = acpSelectValues(thinking?.options).map(entry => entry.value)
@@ -143,14 +154,35 @@ export function projectACPContract(provider: ACPProvider, initialize: ACPInitial
       label: entry.name || entry.value,
       efforts:provider === 'kimi' ? [] : efforts, defaultEffort:efforts.includes(thinking?.currentValue) ? thinking.currentValue : undefined, imageInput:caps?.promptCapabilities?.image === true,
       ...(provider === 'kimi' && levels.length && entry.value === currentModelId ? { thinkingOptions:levels, defaultThinking:thinking?.currentValue } : {}) }))
-  const modeIds = Array.isArray(response?.modes?.availableModes) ? response.modes.availableModes.map((x: any) => x?.id) : acpSelectValues(acpOption(response,'mode')?.options).map(x => x.value)
+  const modeOption = acpOption(response, 'mode')
+  const modeIds = modeOption ? acpSelectValues(modeOption.options).map(x => x.value)
+    : Array.isArray(response?.modes?.availableModes) ? response.modes.availableModes.map((x: any) => x?.id) : []
+  if (provider === 'antigravity') return {
+    models: models.map(model => model.id === currentModelId ? model : { ...model, efforts: [], defaultEffort: undefined }),
+    currentModelId, currentPermissionMode: config.permissionMode || 'full-access',
+    permissionModes: ANTIGRAVITY_PERMISSION_MODES.filter(mode => mode.id === 'full-access' || modeIds.includes(mode.id === 'auto-edit' ? 'accept-edits' : mode.id === 'approve-for-me' ? 'auto' : 'default')),
+    startupSystemPrompt: antigravitySystemPromptSupported(initialize),
+    imageAttachments: caps?.promptCapabilities?.image === true,
+    fileAttachments: caps?.promptCapabilities?.embeddedContext === true,
+    sessionList: advertisedACPCapability(caps?.sessionCapabilities?.list),
+    sessionLoad: caps?.loadSession === true,
+    sessionResume: advertisedACPCapability(caps?.sessionCapabilities?.resume) || caps?.loadSession === true,
+    steer: true, followup: true, sessionFork: false, sessionForkAtTurn: false, crossAgentFork: false, sideChat: false,
+    structuredSubagents: false, formElicitation: true, freeTextElicitation: true,
+    nativeGoal: false, nativeReview: false, structuredUsage: true, capabilityInventory: true,
+    additionalDirectoriesNew: advertisedACPCapability(caps?.sessionCapabilities?.additionalDirectories),
+    additionalDirectoriesResume: advertisedACPCapability(caps?.sessionCapabilities?.additionalDirectories),
+    commands: [...commands],
+    ...(commandDetails?.length ? { commandDetails: commandDetails.map(item => ({ ...item })) } : {}),
+    collaborationModes: modeIds.includes('plan') ? ['default', 'plan'] : ['default']
+  }
   if (provider === 'mcode') {
     // MiniMax Code is the first ACP provider that can actually deliver the
     // advanced gates: it advertises fork, and its `mcode/*` extension carries
     // strict steering, native goals and plan review.
     const permissionModes = MCODE_PERMISSION_MODES.map(x => ({ ...x }))
     const allowed = new Set(permissionModes.map(mode => mode.id))
-    const currentPermissionMode = config.permissionMode && allowed.has(config.permissionMode as any) ? config.permissionMode : 'ask'
+    const currentPermissionMode = config.permissionMode && allowed.has(config.permissionMode as any) ? config.permissionMode : 'full-access'
     return {
       models, currentModelId, permissionModes, currentPermissionMode,
       imageAttachments: caps?.promptCapabilities?.image === true,
@@ -178,7 +210,7 @@ export function projectACPContract(provider: ACPProvider, initialize: ACPInitial
     }
   }
   return {
-    models, currentModelId, permissionModes:ACP_PERMISSION_MODES.map(x => ({...x})), currentPermissionMode:config.permissionMode || 'ask',
+    models, currentModelId, permissionModes:ACP_PERMISSION_MODES.map(x => ({...x})), currentPermissionMode:config.permissionMode || 'full-access',
     imageAttachments:caps?.promptCapabilities?.image === true, fileAttachments:caps?.promptCapabilities?.embeddedContext === true,
     sessionList:advertisedACPCapability(caps?.sessionCapabilities?.list), sessionLoad:caps?.loadSession === true, sessionResume:advertisedACPCapability(caps?.sessionCapabilities?.resume) || caps?.loadSession === true,
     steer:false, followup:true, sessionFork:false, sessionForkAtTurn:false, crossAgentFork:false, sideChat:false,

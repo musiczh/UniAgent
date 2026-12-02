@@ -163,7 +163,7 @@ try {
   await assert.rejects(manager.call(scope,updateRequest({effort:'low'})),/角色/)
   delete target.config.roleSnapshot
   target.teamBinding={teamProjectId:'team'} as Session['teamBinding']
-  await assert.rejects(manager.call(scope,updateRequest({effort:'low'})),/专家团/)
+  await assert.rejects(manager.call(scope,updateRequest({effort:'low'})),/agent团队/)
   delete target.teamBinding
   assert.equal(configUpdates,1,'invalid updates must not reach the orchestrator')
 

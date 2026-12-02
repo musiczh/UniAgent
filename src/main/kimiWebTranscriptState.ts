@@ -1,6 +1,39 @@
 import { KimiWebError, type KimiWebSnapshot } from './kimiWebTransport.ts'
 import { kimiWebTranscriptEvents } from './kimiWebEventProjection.ts'
 
+/** KAP 1.0.0 pushes snake_case goals; older builds used camelCase. Both map to KimiWebGoal. */
+export function normalizeKimiWebGoal(raw: any): any {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const pick = (snake: string, camel: string) => raw[snake] ?? raw[camel]
+  const status = pick('status', 'status')
+  if (!['active', 'paused', 'blocked', 'complete'].includes(status)) return null
+  const budget = raw.budget && typeof raw.budget === 'object' ? raw.budget : {}
+  const completionCriterion = pick('completion_criterion', 'completionCriterion')
+  const terminalReason = pick('terminal_reason', 'terminalReason')
+  return {
+    goalId: pick('goal_id', 'goalId') ?? pick('id', 'id') ?? '',
+    objective: pick('objective', 'objective') ?? '',
+    ...(completionCriterion !== undefined ? { completionCriterion } : {}),
+    status,
+    turnsUsed: pick('turns_used', 'turnsUsed') ?? 0,
+    tokensUsed: pick('tokens_used', 'tokensUsed') ?? 0,
+    wallClockMs: pick('wall_clock_ms', 'wallClockMs') ?? 0,
+    budget: {
+      tokenBudget: budget.tokenBudget ?? null,
+      turnBudget: budget.turnBudget ?? null,
+      wallClockBudgetMs: budget.wallClockBudgetMs ?? null,
+      remainingTokens: budget.remainingTokens ?? null,
+      remainingTurns: budget.remainingTurns ?? null,
+      remainingWallClockMs: budget.remainingWallClockMs ?? null,
+      tokenBudgetReached: budget.tokenBudgetReached === true,
+      turnBudgetReached: budget.turnBudgetReached === true,
+      wallClockBudgetReached: budget.wallClockBudgetReached === true,
+      overBudget: budget.overBudget === true
+    },
+    ...(terminalReason !== undefined ? { terminalReason } : {})
+  }
+}
+
 /** Map the official turns API to the transcript consumed by history and Runner. */
 export function normalizeKimiWebTurns(turns: any[]): any[] {
   const state = (row: any) => row.status === 'running' ? 'running' : row.outcome === 'interrupted' ? 'cancelled' : row.outcome === 'failed' ? 'failed' : 'completed'
@@ -12,6 +45,7 @@ export function normalizeKimiWebTurns(turns: any[]): any[] {
       payload: { agentId: 'main', phase: item.status === 'running' ? 'started' : item.outcome === 'interrupted' ? 'cancelled' : item.outcome === 'failed' ? 'blocked' : 'completed' }
     }))
     const opener = turn.items.find((item: any) => item.type === 'user_message' && item.placement === 'opener')
+    const notificationOpener = !opener ? turn.items.find((item: any) => item.type === 'notification') : undefined
     const steps = new Map<number, any>((turn.steps || []).map((step: any) => [step.index, { stepId: `${turn.turn_id}.${step.index}`, ordinal: step.index,
       state: step.outcome === 'failed' ? 'failed' : step.ended_at ? 'completed' : 'running', startedAt: step.started_at, endedAt: step.ended_at, usage: usage(step.usage), frames: [] }]))
     for (const item of turn.items) {
@@ -24,10 +58,13 @@ export function normalizeKimiWebTurns(turns: any[]): any[] {
       else if (item.type === 'user_message') frames.push({ ...base, kind: 'text', role: 'user', origin: item.origin, text: item.text })
       else if (item.type === 'tool_call') frames.push({ ...base, kind: 'tool', toolCallId: item.item_id, name: item.name, input: item.input ?? item.input_text,
         output: item.output ?? item.error, state: item.status === 'running' ? 'running' : item.outcome === 'failed' ? 'error' : 'done' })
-      else if (item.type === 'notification') frames.push({ ...base, kind: 'notice', level: item.severity, message: item.body, taskId: item.task_id })
+      else if (item.type === 'notification') frames.push({ ...base, kind: 'notice', level: item.severity, message: item.body, taskId: item.task_id || item.source?.id, notification: true })
     }
+    const origin = opener?.origin ?? (notificationOpener
+      ? { kind: 'task', ...(notificationOpener.task_id || notificationOpener.source?.id ? { taskId: notificationOpener.task_id || notificationOpener.source?.id } : {}) }
+      : undefined)
     return [{ kind: 'turn', turnId: turn.turn_id, ordinal: turn.ordinal, state: state(turn), startedAt: turn.started_at, endedAt: turn.ended_at,
-      origin: opener?.origin, prompt: opener?.text, attachmentIds: opener?.attachments?.map((item: any) => item.file_id || item.ordinal),
+      origin, prompt: opener?.text, attachmentIds: opener?.attachments?.map((item: any) => item.file_id || item.ordinal),
       error: turn.error?.message, steps: [...steps.values()].sort((a, b) => a.ordinal - b.ordinal) }]
   })
 }
@@ -50,6 +87,7 @@ export class KimiWebTranscriptState {
   private transcripts = new Map<string, any>()
   private interactions = new Map<string, any>()
   private taskRegistry = new Map<string, any>()
+  private currentGoal: any = null
   private turns = new Map<string, any[]>()
 
   constructor(private readonly sessionId: string) { this.session = { id: sessionId } }
@@ -61,6 +99,7 @@ export class KimiWebTranscriptState {
     this.interactions.clear()
     this.taskRegistry.clear()
     this.turns.clear()
+    this.currentGoal = null
   }
 
   apply(frame: any): boolean {
@@ -74,7 +113,12 @@ export class KimiWebTranscriptState {
       return true
     }
     if (frame.type === 'agent' && frame.agent_id === 'main') { this.agent = frame; return true }
-    if (frame.type === 'usage' && frame.agent_id === 'main') { this.usage = frame; return true }
+    if ((frame.type === 'usage' || frame.type === 'context') && frame.agent_id === 'main') { this.usage = frame; return true }
+    if (frame.type === 'goal' && frame.agent_id === 'main') {
+      this.currentGoal = normalizeKimiWebGoal(frame.goal)
+      // The Runner handles the native goal frame itself; no extra snapshot broadcast.
+      return false
+    }
     if (frame.type === 'interaction') {
       this.interactions.set(frame.interaction_id, { ...frame.request, kind: frame.kind,
         [`${frame.kind}_id`]: frame.interaction_id, tool_call_id: frame.tool_call_id, pending: frame.status === 'pending' })
@@ -219,6 +263,7 @@ export class KimiWebTranscriptState {
   }
 
   tasks(): any[] { return structuredClone([...this.taskRegistry.values()].filter(task => task.parent_agent_id === 'main')) }
+  goal(): any { return structuredClone(this.currentGoal) }
 
   snapshot(): KimiWebSnapshot {
     const main = this.transcripts.get('main')

@@ -18,6 +18,8 @@
  * Prices are the peak rates; `deepseekCost` halves them off-peak.
  */
 
+import { resolveModelCandidates } from './pricingCatalog.ts'
+
 export interface DeepSeekTokenUsage {
   /** Prompt tokens that missed the cache (the provider's uncached input). */
   uncachedInputTokens: number
@@ -41,10 +43,17 @@ const PRICES: Record<string, DeepSeekPrice> = {
   'deepseek-v4-pro': { inputMiss: 1.32, inputHit: 0.044, output: 3.96 }
 }
 
-/** Legacy model names still accepted by the API and billed at the Flash price. */
+/** Legacy and variant model names accepted by the API / gateways and billed at official rates. */
 const ALIASES: Record<string, string> = {
   'deepseek-v4-flash': 'deepseek-flash',
-  'deepseek-v4-flash-vision-exp': 'deepseek-flash'
+  'deepseek-v4-flash-max': 'deepseek-flash',
+  'deepseek-v4-flash-vision-exp': 'deepseek-flash',
+  'deepseek-v4.1-flash': 'deepseek-flash',
+  'deepseek-v4.1-flash-economy': 'deepseek-flash',
+  'deepseek-v4.1-flash-max': 'deepseek-flash',
+  'deepseek-v4-1-flash': 'deepseek-flash',
+  'deepseek-v4-1-flash-max': 'deepseek-flash',
+  'deepseek-v4-pro-max': 'deepseek-v4-pro'
 }
 
 /**
@@ -90,29 +99,39 @@ export function isDeepSeekPeak(at: number | Date): boolean {
   return (hour >= 1 && hour < 4) || (hour >= 6 && hour < 10)
 }
 
+/** True when the canonical model ID uses DeepSeek's official peak/off-peak schedule. */
+export function isDeepSeekPeakPricedModel(canonicalId: string | undefined): boolean {
+  return !!canonicalId && Object.hasOwn(PRICES, canonicalId)
+}
+
 /**
- * Resolve a model id from a Harness route (`["deepseek-official","deepseek-flash"]`)
- * or a plain model id. Returns the canonical priced id, or the lower-cased id
- * when it is not a known DeepSeek model.
+ * Resolve a model id from a Harness route (`["deepseek-official","deepseek-flash"]`),
+ * a UniAgent envelope (`uniagent-model:third-party:...`), or a plain model id.
+ * Returns the canonical priced id, or the lower-cased normalized id when it is
+ * not a known DeepSeek model. Local models return undefined.
  */
-export function deepseekModelId(value: string | undefined): string | undefined {
+export function deepseekModelId(value: string | undefined, extraHints: string[] = []): string | undefined {
   if (!value) return undefined
-  let id = value.trim()
-  if (!id) return undefined
-  if (id.startsWith('[')) {
+  const trimmed = value.trim()
+  if (!trimmed) return undefined
+  if (trimmed.startsWith('[')) {
     try {
-      const parsed = JSON.parse(id)
+      const parsed = JSON.parse(trimmed)
       if (!Array.isArray(parsed)) return undefined
-      id = [...parsed].reverse().find(part => typeof part === 'string' && part.trim())?.trim() || ''
+      const last = [...parsed].reverse().find(part => typeof part === 'string' && part.trim())
+      if (typeof last !== 'string' || !last.trim()) return undefined
     } catch {
       return undefined
     }
   }
-  if (!id) return undefined
-  id = id.toLowerCase()
-  const slash = id.lastIndexOf('/')
-  if (slash >= 0) id = id.slice(slash + 1)
-  return ALIASES[id] ?? id
+  const { candidates, isLocal } = resolveModelCandidates(trimmed, extraHints)
+  if (isLocal || !candidates.length) return undefined
+  for (const candidate of candidates) {
+    if (Object.hasOwn(PRICES, candidate)) return candidate
+    const aliased = ALIASES[candidate]
+    if (aliased && Object.hasOwn(PRICES, aliased)) return aliased
+  }
+  return ALIASES[candidates[0]] ?? candidates[0]
 }
 
 /**

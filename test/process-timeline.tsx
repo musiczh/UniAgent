@@ -29,12 +29,10 @@ const markup = renderToStaticMarkup(createElement(EventStream, {
   ],
 }))
 
-assert.match(markup, /process-step-node[^>]*><span class="process-step-done-dot"/,
-  '完成步骤使用绿色圆点，而不是勾选图标')
+assert.match(markup, /process-step-node[^>]*><span class="process-step-done-dot"><svg[^>]*ui-icon-check/,
+  '完成步骤节点内渲染勾选图标')
 assert.match(markup, /process-step active open[\s\S]*process-step-live-dot/,
   '当前步骤使用运行态圆点')
-assert.doesNotMatch(markup, /ui-icon-check/,
-  '步骤时间线不再渲染完成勾选图标')
 assert.match(markup, /<svg width="14"[^>]*ui-icon-lightbulb/,
   '思考与调用行的主图标统一为 14px')
 assert.match(markup, /reasoning-title">思考<\/span>[\s\S]*reasoning-preview"[^>]*>正在核对最终结果<\/span>[\s\S]*reasoning-caret[\s\S]*<svg width="12"[^>]*ui-icon-chevron is-open/,

@@ -24,7 +24,7 @@ for (const adapter of ['codex','traex','claude','qoder','deepseek','generic']) {
   }
   const provider = { ...agent, models: [{ id: 'vision', label: 'Provider', imageInput: true, efforts: [], modelSource: { kind: 'third-party', sourceId: 'one' } }] } as AgentDef
   assert.equal(superAgentModels(provider).length, 1)
-  assert.equal(routerModels(provider).length, 0, 'Router retains its native model identity contract')
+  assert.equal(routerModels(provider).length, 1, 'Router accepts available image-capable model sources')
   assert.equal(resolveTaskTitleConfig({ enabled: true, agentId: adapter, model: 'vision', modelSource: { kind: 'third-party', sourceId: 'two' } }, [provider]).enabled, false)
 }
 assert.equal(superAgentUnavailable({ ...base, id: 'host', adapter: 'deepseek', capabilities: { ...base.capabilities, startupSystemPrompt: false, auxiliarySystemPrompt: true } } as AgentDef), undefined)

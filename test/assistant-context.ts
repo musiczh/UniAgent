@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { parseAssistantCommand, parseAssistantSnapshot, assistantIdentity } from '../src/shared/assistant'
 import { prepareAssistantInitializationForSession, assistantInitialization, prepareAssistantMessage, configureAssistantContext, configureAssistantContextRuntime, queryAssistantContext, stripAssistantContext } from '../src/main/assistant/context'
+import { createCommentRuntime } from '../src/main/commentRuntime'
+import { Orchestrator } from '../src/main/orchestrator'
+import { SessionStore } from '../src/main/sessionStore'
 import { compileSearch, searchTokens } from '../src/main/assistant/search'
 import { appendFeishuContext } from '../src/shared/feishuContext'
 import { appendWeixinContext } from '../src/shared/weixin'
@@ -30,7 +36,9 @@ assert.equal(live.agentId, 'codex'); assert.equal(live.assistantId, 'personal');
 assert.throws(() => queryAssistantContext('s_1', { action: 'context', sessionId: 'other' }), /context_only_accepts_action/)
 await assert.rejects(queryAssistantContext('missing', { action: 'context' }), /context_session_not_found/)
 const native = await prepareAssistantMessage('s_1', config, '原生输入')
-assert.equal(native.text, '原生输入'); native.accepted()
+assert.equal(native.text, '原生输入')
+assert.match(native.context!, /当前消息通道：UniAgent App/)
+native.accepted()
 const feishu = await prepareAssistantMessage('s_1', config, appendFeishuContext('飞书输入'))
 assert.equal(feishu.text, '飞书输入'); assert.match(feishu.context!, /UniAgent App → 飞书/); feishu.accepted()
 assert.equal((await queryAssistantContext('s_1', { action: 'context' }) as any).channel, 'feishu')
@@ -46,5 +54,55 @@ assert.equal(stripAssistantContext('你是用户在 UniAgent 中的个人助手�
 assert.equal((await prepareAssistantMessage('s_2', { agentId: 'codex', workdir: '' }, '普通对话')).text, '普通对话')
 assert.match(compileSearch('"待办 提醒"'), /^"/)
 assert.notDeepEqual(searchTokens('c4f60'), searchTokens('你'))
-configureAssistantContextRuntime(() => undefined, () => {})
-configureAssistantContext(undefined)
+
+// Creating an isolated comment runtime must never hijack the primary orchestrator's
+// assistant context lookup or persistence.
+const runtimeDir = await mkdtemp(join(tmpdir(), 'ua-assistant-context-runtime-'))
+try {
+  const storePath = join(runtimeDir, 'sessions.json')
+  const store = new SessionStore(storePath)
+  const mainSession: Session = {
+    id: 's_main_owner',
+    title: 'Primary session',
+    status: 'idle',
+    createdAt: 1,
+    config: { agentId: 'antigravity', workdir: runtimeDir, model: 'gemini-4-neon', permissionMode: 'full-access' }
+  }
+  store.saveOrThrow([mainSession])
+  const primary = new Orchestrator(() => undefined, store, join(runtimeDir, 'artifacts'), join(runtimeDir, 'logs'))
+  primary.loadPersisted()
+  primary.registerAssistantContextRuntime()
+
+  const before = await queryAssistantContext(mainSession.id, { action: 'context' }) as { sessionId: string; channel: string }
+  assert.equal(before.sessionId, mainSession.id)
+  assert.equal(before.channel, 'app')
+
+  const commentRuntime = createCommentRuntime(
+    { agentId: 'antigravity', workdir: runtimeDir, permissionMode: 'full-access' },
+    { event() {}, status() {} },
+    join(runtimeDir, 'comments', 'runtime', 'c1'),
+    () => undefined
+  )
+  try {
+    const afterComment = await queryAssistantContext(mainSession.id, { action: 'context' }) as { sessionId: string; channel: string }
+    assert.equal(afterComment.sessionId, mainSession.id, 'createCommentRuntime must not hijack global context lookup')
+    assert.equal(afterComment.channel, 'app')
+
+    const feishuTurn = await prepareAssistantMessage(mainSession.id, mainSession.config, appendFeishuContext('飞书消息'))
+    assert.match(feishuTurn.context!, /当前消息通道：飞书/)
+    feishuTurn.accepted()
+
+    const updated = await queryAssistantContext(mainSession.id, { action: 'context' }) as { channel: string }
+    assert.equal(updated.channel, 'feishu')
+    const persisted = new SessionStore(storePath).load().find(item => item.id === mainSession.id)
+    assert.equal(persisted?.promptContext?.lastChannel, 'feishu', 'primary orchestrator promptContext must continue persisting after createCommentRuntime')
+  } finally {
+    await commentRuntime.dispose()
+    primary.disposeAll()
+    await primary.closeSessionLogs()
+  }
+} finally {
+  configureAssistantContextRuntime(() => undefined, () => {})
+  configureAssistantContext(undefined)
+  await rm(runtimeDir, { recursive: true, force: true })
+}

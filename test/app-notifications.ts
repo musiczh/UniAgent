@@ -11,6 +11,7 @@ import { appNotificationBody, SessionAttentionBadge, shouldShowAppNotification }
 import { useSessionAttention } from '../src/renderer/hooks'
 import type { Session, UAEvent } from '../src/shared/types'
 import type { SessionAttentionSnapshot } from '../src/shared/sessionAttention'
+import type { GoalState } from '../src/shared/nativeCapabilities'
 
 const session = (id = 'session-1', patch: Partial<Session> = {}): Session => ({
   id, title: id, status: 'idle', createdAt: 1,
@@ -219,23 +220,182 @@ test('team member attention belongs to the Leader row the sidebar can show', () 
   const f = badgeFixture()
   const owner = session('leader')
   const member = session('member')
-  f.badge.handleStatus(member, 'running', owner)
-  f.badge.handleStatus(member, 'error', owner)
-  assert.equal(f.text(), '1', 'a member failure counts once for its team row')
-  f.badge.handleStatus(member, 'error', owner)
-  assert.equal(f.text(), '1', 'a repeated member error cannot add another unread row')
+  const approval = attentionEvent('approval_request', 'pending', { sessionId: 'member', payload: { kind: 'command', requestId: 'native-approve' } })
+  f.badge.handleEvent(approval, owner)
+  f.badge.handleEvent(approval, owner)
+  assert.equal(f.text(), '1', 'a member permission approval counts once for its team row')
   f.focus(true)
   f.badge.setVisibleSession('leader')
   assert.equal(f.text(), '', 'reading the Leader row clears member attention')
 
   f.focus(false)
   f.badge.handleStatus(member, 'running', owner)
-  f.badge.handleStatus(member, 'idle', owner)
-  assert.equal(f.text(), '1', 'a later member completion becomes new attention again')
+  f.badge.handleStatus(member, 'error', owner)
+  assert.equal(f.text(), '1', 'a caller that records a member status still maps it to the team row')
   f.badge.handleEvent(attentionEvent('turn_completed', 'success', { sessionId: 'member', seq: 3 }), owner)
   assert.equal(f.text(), '1', 'events on the same team row stay deduplicated')
   f.badge.removeSession('leader')
   assert.equal(f.text(), '', 'archiving the team clears the row')
+})
+
+test('team member hand-offs never become user unread results while member approvals still do', () => {
+  const f = badgeFixture()
+  const leader = session('leader', { teamBinding: { teamProjectId: 'tp', memberId: 'lead', isLeader: true } })
+  const member = session('member', { status: 'running', teamBinding: { teamProjectId: 'tp', memberId: 'm1' } })
+  const memberEvent = (type: UAEvent['type'], state: UAEvent['state'], patch: Partial<UAEvent> = {}) =>
+    attentionEvent(type, state, { sessionId: 'member', ...patch })
+  f.badge.handleStatus(member, 'running', leader, 'main', { recordResult: false })
+  member.status = 'idle'
+  f.badge.handleStatus(member, 'idle', leader, 'main', { recordResult: false })
+  f.badge.handleEvent(memberEvent('turn_completed', 'success', { seq: 2 }), leader, 'main', { recordResult: false })
+  f.badge.handleEvent(memberEvent('error', 'failed', { seq: 3 }), leader, 'main', { recordResult: false })
+  f.badge.handleSession(member, leader, 'idle', { recordResult: false })
+  assert.equal(f.text(), '', 'member deliveries and failures only reach the Leader inbox')
+
+  const approval = memberEvent('approval_request', 'pending', { seq: 4, payload: { kind: 'command', requestId: 'native-approve' } })
+  f.badge.handleEvent(approval, leader, 'main', { recordResult: false })
+  assert.equal(f.text(), '1', 'a real member permission approval still needs the user')
+  f.badge.handleEvent({ ...approval, state: 'success', payload: { ...approval.payload, submittedAnswer: { action: 'accept' } } }, leader, 'main', { recordResult: false })
+  assert.equal(f.text(), '', 'answering the member approval clears the same team row')
+})
+
+test('team waiting and cancelling states clear stale results instead of adding unread', () => {
+  const f = badgeFixture()
+  const leader = session('leader')
+  f.badge.handleEvent(attentionEvent('turn_completed', 'success', { sessionId: 'member', seq: 1 }), leader)
+  assert.equal(f.text(), '1', 'a member turn end recorded by an older build is a stale result')
+  f.badge.handleStatus(leader, 'waiting_members')
+  assert.equal(f.text(), '', 'waiting for members clears every main channel the team row owns')
+  f.badge.handleStatus(leader, 'cancelling')
+  assert.equal(f.text(), '', 'cancelling does not mark the team as finished')
+  f.badge.handleEvent(attentionEvent('turn_completed', 'success', { sessionId: 'member', seq: 2 }), leader, 'main', { recordResult: false })
+  assert.equal(f.text(), '', 'member deliveries while the team waits add no unread')
+  f.badge.handleStatus(leader, 'completed')
+  assert.equal(f.text(), '1', 'finishing the team marks exactly one unread result')
+})
+
+test('queued input and automatic recovery hide intermediate results until they stop', () => {
+  const queued = badgeFixture(), task = session('queued', { pendingQueue: [{ state: 'pending' }] as Session['pendingQueue'] })
+  queued.badge.handleStatus(task, 'running')
+  queued.badge.handleStatus(task, 'idle')
+  queued.badge.handleEvent(attentionEvent('turn_completed', 'success', { sessionId: task.id }), task)
+  assert.equal(queued.text(), '', 'a pending queue item keeps the task running')
+  task.pendingQueue = []
+  queued.badge.handleStatus(task, 'idle')
+  assert.equal(queued.text(), '1', 'the task becomes unread once the queue drains')
+
+  const recovering = badgeFixture()
+  const recovery: NonNullable<Session['recovery']> = { chainId: 'c1', phase: 'waiting', attempts: 0, maxRetries: 2, reason: '重试等待中', matchedRuleIds: [] }
+  const retried = session('retried', { recovery })
+  recovering.badge.handleStatus(retried, 'running')
+  recovering.badge.handleStatus(retried, 'idle')
+  recovering.badge.handleEvent(attentionEvent('turn_completed', 'success', { sessionId: retried.id }), retried)
+  assert.equal(recovering.text(), '', 'an automatic retry is not a finished task')
+  retried.recovery = { ...recovery, phase: 'stopped' }
+  recovering.badge.handleStatus(retried, 'idle')
+  assert.equal(recovering.text(), '1', 'the task becomes unread only when recovery stops')
+})
+
+test('a queue that no longer auto-dispatches keeps its failure visible', () => {
+  const head = (patch: Partial<NonNullable<Session['pendingQueue']>[number]> = {}): NonNullable<Session['pendingQueue']> =>
+    [{ id: 'head', prompt: '继续', acceptedAt: 1, state: 'pending', attempts: 1, ...patch }]
+
+  // A healthy queue still resumes by itself: the intermediate turn end is not a result.
+  const auto = badgeFixture(), queued = session('auto', { pendingQueue: head() })
+  auto.badge.handleStatus(queued, 'running')
+  auto.badge.handleStatus(queued, 'completed')
+  auto.badge.handleEvent(attentionEvent('turn_completed', 'success', { sessionId: queued.id }), queued)
+  assert.equal(auto.text(), '', 'a dispatchable queue keeps the task running')
+
+  // A failed dispatch preparation retains the pending head and needs the user.
+  const dispatch = badgeFixture(), failed = session('blocked', { status: 'error', pendingQueue: head() })
+  dispatch.badge.handleStatus(failed, 'running')
+  dispatch.badge.handleStatus(failed, 'error')
+  assert.equal(dispatch.text(), '1', 'a failure that left messages waiting is unread instead of looking busy')
+  const replay = badgeFixture(), stillRunning = session('blocked-event', { status: 'running', pendingQueue: head() })
+  replay.badge.handleStatus(stillRunning, 'running')
+  replay.badge.handleEvent(attentionEvent('turn_completed', 'failed', { sessionId: stillRunning.id }), stillRunning)
+  assert.equal(replay.text(), '1', 'a failed turn is never hidden by its retained queue')
+
+  const blockedCases: Array<[string, Session, Session['status']]> = [
+    ['an uncertain provider receipt', session('uncertain', { status: 'running', pendingQueue: head({ deliveryUncertain: true }) }), 'error'],
+    ['an unconfirmed task input', session('unconfirmed', { status: 'running', pendingQueue: head(), taskRegistration: { inputId: 'head', delivery: 'unknown' } as Session['taskRegistration'] }), 'error'],
+    ['a rejected ZCode delivery', session('zcode-failed', { status: 'running', config: { agentId: 'zcode', workdir: '/repo' }, pendingQueue: head(),
+      zcodeState: { deliveries: [{ queueItemId: 'head', phase: 'failed' }] } as unknown as Session['zcodeState'] }), 'error'],
+    ['a suspended ZCode session', session('zcode-suspended', { status: 'running', config: { agentId: 'zcode', workdir: '/repo' }, pendingQueue: head(),
+      zcodeState: { deliveries: [], suspendedAfterStop: true } as unknown as Session['zcodeState'] }), 'idle']
+  ]
+  for (const [name, blocked, finalStatus] of blockedCases) {
+    const fixture = badgeFixture()
+    fixture.badge.handleStatus(blocked, 'running')
+    fixture.badge.handleStatus({ ...blocked, status: finalStatus }, finalStatus)
+    assert.equal(fixture.text(), '1', name + ' stays blocked on the user instead of auto-resuming')
+  }
+})
+
+test('the final cancelled recovery is a result while its intermediate steps are not', () => {
+  const f = badgeFixture()
+  const recovery: NonNullable<Session['recovery']> = { chainId: 'c1', phase: 'waiting', attempts: 1, maxRetries: 2, reason: '等待重试', matchedRuleIds: [] }
+  const recovering = session('recovering', { status: 'running', recovery })
+  f.badge.handleStatus(recovering, 'running')
+  f.badge.handleEvent(attentionEvent('turn_completed', 'failed', { sessionId: recovering.id }), recovering)
+  f.badge.handleEvent(attentionEvent('error', 'failed', { sessionId: recovering.id, seq: 2 }), recovering)
+  assert.equal(f.text(), '', 'intermediate recovery failures are not the user-visible result')
+  f.badge.handleEvent(attentionEvent('turn_completed', 'cancelled', { sessionId: recovering.id, seq: 3, payload: { recoveryFinal: true } }), recovering)
+  assert.equal(f.text(), '1', 'stopping the recovery chain surfaces the final failure')
+})
+
+test('a native autonomous goal only marks its final result', () => {
+  const goal = (patch: Partial<GoalState> = {}): GoalState => ({
+    objective: '持续优化任务结果', status: 'active', tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0,
+    createdAt: 1, updatedAt: 1, continuation: 'native', autonomous: true, ...patch
+  })
+  const f = badgeFixture(), running = session('autonomous', { status: 'running', goal: goal() })
+  f.badge.handleStatus(running, 'running')
+  f.badge.handleEvent(attentionEvent('turn_completed', 'success', { sessionId: running.id, seq: 2 }), running)
+  assert.equal(f.text(), '', 'an intermediate autonomous round is not a finished task')
+  f.badge.handleStatus(running, 'running')
+  assert.equal(f.text(), '', 'the provider keeps the same status between autonomous rounds')
+
+  const final = badgeFixture(), finished = session('autonomous', { status: 'running', goal: goal() })
+  final.badge.handleStatus(finished, 'running')
+  finished.goal = goal({ status: 'complete', autonomous: false })
+  finished.status = 'completed'
+  final.badge.handleStatus(finished, 'completed')
+  assert.equal(final.text(), '1', 'the finished autonomous task becomes unread')
+
+  const stopped = badgeFixture(), aborted = session('aborted', { status: 'running', goal: goal() })
+  stopped.badge.handleStatus(aborted, 'running')
+  stopped.badge.handleEvent(attentionEvent('turn_completed', 'cancelled', { sessionId: aborted.id, seq: 2 }), aborted)
+  assert.equal(stopped.text(), '1', 'cancelling an autonomous task is a real result')
+
+  const interrupted = badgeFixture(), halted = session('halted', { status: 'running', goal: goal() })
+  interrupted.badge.handleStatus(halted, 'running')
+  halted.status = 'idle'
+  interrupted.badge.handleStatus(halted, 'idle')
+  assert.equal(interrupted.text(), '1', 'an explicit stop is unread even while the autonomous flag lingers')
+
+  const paused = badgeFixture(), resting = session('paused', { status: 'running', goal: goal({ status: 'paused' }) })
+  paused.badge.handleStatus(resting, 'running')
+  paused.badge.handleEvent(attentionEvent('turn_completed', 'success', { sessionId: resting.id, seq: 2 }), resting)
+  assert.equal(paused.text(), '1', 'a paused goal is no longer an autonomous continuation')
+})
+
+test('the snapshot keeps a side reply readable while the main branch is unread', () => {
+  const f = badgeFixture(), owner = session('both')
+  f.badge.handleEvent(attentionEvent('approval_request', 'pending', { payload: { kind: 'question', requestId: 'q1' } }), owner)
+  f.badge.handleEvent(attentionEvent('turn_completed', 'success', { seq: 2 }), owner, 'side')
+  const both = f.badge.snapshot()
+  assert.equal(both.unreadBySession.both, 'main', 'a main question keeps the row marker')
+  assert.deepEqual(both.sideUnreadBySession, { both: true }, 'the side reply stays available for a running card')
+
+  const sideOnly = badgeFixture(), other = session('side-only')
+  sideOnly.badge.handleEvent(attentionEvent('turn_completed', 'success', { sessionId: other.id }), other, 'side')
+  assert.deepEqual(sideOnly.badge.snapshot(), { revision: 1, unreadBySession: { 'side-only': 'side' }, sideUnreadBySession: { 'side-only': true } })
+
+  f.focus(true)
+  f.badge.setVisibleSession('both')
+  assert.deepEqual(f.badge.snapshot().sideUnreadBySession, {}, 'reading the row clears its side marker too')
 })
 
 test('non-attention events and unavailable/tool sessions do not inflate the Dock badge', () => {

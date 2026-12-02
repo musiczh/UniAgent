@@ -63,6 +63,64 @@ turns.apply(modern('item.removed', { turn_id: 'turn-1', item_id: 'a1' }))
 assert.equal((turns.snapshot().messages as any).items.length, 1)
 turns.apply(modern('turns.removed', { turn_ids: ['turn-1'] }))
 assert.deepEqual(turns.snapshot().transcript, [])
+turns.apply(modern('turn.started', { turn: { turn_id: 'turn-task', ordinal: 2, kind: 'agent', status: 'running', started_at: time, steps: [] } }))
+turns.apply(modern('item.ended', { turn_id: 'turn-task', item: { type: 'notification', item_id: 'task:bash-1:completed', task_id: 'bash-1', severity: 'info', body: 'Wall time: 1s\nbuild completed.', status: 'ended', outcome: 'completed', created_at: time } }))
+const taskTurn = (turns.snapshot().transcript as any[])[0]
+assert.deepEqual(taskTurn.origin, { kind: 'task', taskId: 'bash-1' }, 'notification-opened turns expose task origin for continuation merging')
+assert.equal(taskTurn.steps[0].frames[0].notification, true)
+assert.equal(taskTurn.steps[0].frames[0].taskId, 'bash-1')
 turns.reset('next-connection')
 assert.equal(turns.ready, false)
 console.log('Kimi turns feed: baseline, deltas, replacements, interruption, gaps, isolation and removals passed')
+
+// --- KAP 1.0.0 (Kimi 2.8.1): `context` frames and streamed goals ---
+const kap = new KimiWebTranscriptState('kap')
+kap.reset('conn-1')
+const kapFrame = (type: string, extra: any = {}) => ({ type, session_id: 'kap', agent_id: 'main', ...extra })
+kap.apply(kapFrame('transcript.reset', { payload: { agent_id: 'main', seq: 1, snapshot: { items: [], interactions: [], attachments: [], prompts: [] } } }))
+assert.equal(kap.apply(kapFrame('context', { context_tokens: 1200, max_context_tokens: 256000 })), true, 'KAP renames the usage frame to context')
+assert.equal(kap.snapshot().session.agent_config.context_tokens, 1200)
+assert.equal(kap.snapshot().session.agent_config.max_context_tokens, 256000)
+assert.equal(kap.apply(kapFrame('usage', { context_tokens: 1300, max_context_tokens: 256000 })), true, 'legacy usage frames still apply')
+assert.equal(kap.snapshot().session.agent_config.context_tokens, 1300)
+assert.equal(kap.goal(), null)
+
+assert.equal(kap.apply(kapFrame('goal', { goal: { objective: 'ship 2.8.1', status: 'active', completion_criterion: 'tests green', turns_used: 2, tokens_used: 42, wall_clock_ms: 1000 } })), false, 'goal frames never trigger an extra snapshot broadcast')
+const created = kap.goal()
+assert.equal(created.objective, 'ship 2.8.1')
+assert.equal(created.status, 'active')
+assert.equal(created.completionCriterion, 'tests green')
+assert.equal(created.turnsUsed, 2)
+assert.equal(created.tokensUsed, 42)
+assert.equal(created.wallClockMs, 1000)
+assert.deepEqual(created.budget, {
+  tokenBudget: null, turnBudget: null, wallClockBudgetMs: null,
+  remainingTokens: null, remainingTurns: null, remainingWallClockMs: null,
+  tokenBudgetReached: false, turnBudgetReached: false, wallClockBudgetReached: false, overBudget: false
+}, 'a goal without budgets keeps the full default budget shape')
+
+kap.apply(kapFrame('goal', { goal: { objective: 'ship 2.8.1', status: 'paused', turns_used: 3, tokens_used: 60 } }))
+assert.equal(kap.goal().status, 'paused')
+assert.equal(kap.goal().turnsUsed, 3)
+
+kap.apply(kapFrame('goal', { goal: { objective: 'still pending' } }))
+assert.equal(kap.goal(), null, 'a goal missing status is never promoted to active')
+
+kap.apply(kapFrame('goal', { goal: { objective: 'bad', status: 'unknown' } }))
+assert.equal(kap.goal(), null, 'a goal with an unrecognized status is rejected')
+
+kap.apply(kapFrame('goal', { goal: { goalId: 'g-1', objective: 'camel goal', status: 'complete', turnsUsed: 1, tokensUsed: 2, wallClockMs: 3, budget: { tokenBudget: 10, overBudget: true } } }))
+assert.equal(kap.goal().goalId, 'g-1')
+assert.equal(kap.goal().objective, 'camel goal')
+assert.equal(kap.goal().budget.tokenBudget, 10)
+assert.equal(kap.goal().budget.overBudget, true)
+
+kap.apply(kapFrame('goal', { goal: null }))
+assert.equal(kap.goal(), null, 'a null goal clears the tracked goal')
+
+kap.apply(kapFrame('goal', { agent_id: 'worker', goal: { objective: 'other agent', status: 'active' } }))
+assert.equal(kap.goal(), null, 'only the main agent owns the session goal')
+
+kap.reset('conn-2')
+assert.equal(kap.goal(), null)
+console.log('Kimi KAP 1.0.0 transcript feed: context frames, streamed goals, status validation and reset passed')

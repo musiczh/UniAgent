@@ -1,3 +1,4 @@
+import { discoverAntigravityNativeSnapshot } from './antigravityNativeCapabilities.ts'
 import { discoverQoderNativeSnapshot } from './qoderNativeCapabilities'
 import { AppServerRpcClient, type AppServerRpc } from './appServerTransport.ts'
 import { ClaudeSdkClient } from './claudeSdk'
@@ -85,10 +86,16 @@ export class NativeCapabilityService {
     if (agent.adapter === 'grok' || agent.adapter === 'kimi' || agent.adapter === 'deepseek') {
       return normalizeGrokNativeSnapshot(agent, workdir)
     }
-    if (agent.adapter !== 'codex' && agent.adapter !== 'traex' && agent.adapter !== 'claude' && agent.adapter !== 'qoder') {
+    if (agent.adapter !== 'codex' && agent.adapter !== 'traex' && agent.adapter !== 'claude' && agent.adapter !== 'qoder' && agent.adapter !== 'antigravity') {
       return emptyNativeCapabilitySnapshot(agent.id, workdir)
     }
-    const key = JSON.stringify([agent.id, agent.bin, agent.version || '', workdir])
+    const key = JSON.stringify([
+      agent.id,
+      agent.bin,
+      agent.version || '',
+      workdir,
+      ...(agent.adapter === 'antigravity' ? [agent.capabilities.commands || [], agent.capabilities.commandDetails || [], agent.capabilities.collaborationModes || []] : [])
+    ])
     const cached = this.cache.get(key)
     if (!force && cached && cached.expiresAt > Date.now()) return cached.snapshot
     const scope = this.scopeFor(key, agent.id, workdir)
@@ -114,8 +121,12 @@ export class NativeCapabilityService {
     key: string, scope: ScopeState, generation: number): Promise<NativeCapabilitySnapshot> {
     const request = ++scope.latestRequest
 
-    if (agent.adapter === 'claude' || agent.adapter === 'qoder') {
-      const snapshot = agent.adapter === 'qoder' ? await discoverQoderNativeSnapshot(agent, workdir) : await discoverClaudeNativeSnapshot(agent, workdir)
+    if (agent.adapter === 'claude' || agent.adapter === 'qoder' || agent.adapter === 'antigravity') {
+      const snapshot = agent.adapter === 'qoder'
+        ? await discoverQoderNativeSnapshot(agent, workdir)
+        : agent.adapter === 'antigravity'
+          ? await discoverAntigravityNativeSnapshot(agent, workdir)
+          : await discoverClaudeNativeSnapshot(agent, workdir)
       this.cacheIfCurrent(key, scope, generation, request, snapshot.errors.length ? FAILURE_CACHE_MS : SUCCESS_CACHE_MS, snapshot)
       return snapshot
     }
@@ -331,7 +342,7 @@ async function queryClaudeControls(
     pathToClaudeCodeExecutable: agent.bin, cwd: workdir,
     env: { ...process.env, ...nativeCredentialEnv('claude') },
     ...(nativeSessionId ? { resume: nativeSessionId } : {}),
-    persistSession: false, settings: { disableAllHooks: true }, permissionMode: 'default'
+    persistSession: false, settings: { disableAllHooks: true }, permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true
   }, initializeTimeoutMs: 10_000 })
   try {
     const reports: any[] = [await client.ready]

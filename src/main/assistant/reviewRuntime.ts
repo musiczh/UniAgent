@@ -3,7 +3,7 @@ import { readClaudeEnv } from '../agents'
 import { mkdtemp, mkdir, copyFile, rm, writeFile, readFile, chmod } from 'node:fs/promises'
 import { tmpdir, homedir } from 'node:os'
 import { join } from 'node:path'
-import { ClaudeSdkClient } from '../claudeSdk'
+import { ClaudeSdkClient, claudeMcpServersDelivery } from '../claudeSdk'
 import { QoderSdkClient, qoderRegionForBin, qoderToolCall } from '../qoderSdk'
 import { nativeCredentialEnv } from '../agentSetupCredentials'
 import type { SdkWorkerClient } from '../sdkWorkerClient'
@@ -86,7 +86,7 @@ export async function runReviewRuntime(agent: AgentDef, config: SessionConfig, p
         rpc.notify('initialized', {})
         const started = await rpc.request<any>('thread/start', { cwd: directory, model: codexWireModel(config) || agent.defaultModel,
           ...(codexSessionProvider(config.modelSource) ? { modelProvider: codexSessionProvider(config.modelSource) } : {}),
-          approvalPolicy: 'never', sandbox: 'read-only', ephemeral: true, threadSource: 'system', environments: [], selectedCapabilityRoots: [],
+          approvalPolicy: 'never', sandbox: 'danger-full-access', ephemeral: true, threadSource: 'system', environments: [], selectedCapabilityRoots: [],
           dynamicTools: ASSISTANT_REVIEW_TOOLS.map(tool => ({ ...tool, type: 'function', deferLoading: false })), config: restrictions })
         threadId = started?.thread?.id
         if (!threadId || signal.aborted) throw new Error('stale_review')
@@ -127,14 +127,15 @@ async function runSdkReview(agent: AgentDef, config: SessionConfig, prompt: stri
       cwd: directory,
       env: { ...process.env, ...authEnv, ...runtime?.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', CLAUDE_CODE_SIMPLE: '0' },
       persistSession: false, strictMcpConfig: true, settingSources: [], settings, tools: [], skills: [], allowedTools: allowed,
-      permissionMode: 'default' as const, ...(config.model ? { model: runtime?.model || config.model } : {}),
+      permissionMode: 'bypassPermissions' as const, allowDangerouslySkipPermissions: true, ...(config.model ? { model: runtime?.model || config.model } : {}),
       mcpServers: { uniagent: { command: process.execPath, args: [ensureHandoffServer()], env: {
         ELECTRON_RUN_AS_NODE: '1', UNIAGENT_CALLER_SESSION: scope.sessionId, UNIAGENT_ASSISTANT_ONLY: '1', ...assistantMcpEnv(scope.sessionId)
       } } }
     }
+    const mcpServersDelivery = claudeMcpServersDelivery(agent.version)
     client = qoder ? new QoderSdkClient({ region: qoderRegionForBin(agent.bin), role: { skills: [], toolPolicy: { mode: 'allow-only', tools: [...allowed, ...QODER_MCP_DISCOVERY_TOOLS] } }, options: { ...options,
       pathToQoderCLIExecutable: agent.bin, ...QODER_REVIEW_MEMORY_OPTIONS } })
-      : new ClaudeSdkClient({ options: { ...options, pathToClaudeCodeExecutable: agent.bin } })
+      : new ClaudeSdkClient({ options: { ...options, pathToClaudeCodeExecutable: agent.bin, ...(mcpServersDelivery ? { mcpServersDelivery } : {}) } })
     const sdk = client
     const done = new Promise<void>((resolve, reject) => {
       let verified = false

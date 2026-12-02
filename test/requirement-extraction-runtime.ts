@@ -52,7 +52,7 @@ try {
   })
   assert.equal(output,'{"candidates":[]}')
   const thread=requests.find(r=>r.method==='thread/start').params
-  assert.equal(thread.sandbox,'read-only');assert.equal(thread.ephemeral,true);assert.deepEqual(thread.dynamicTools,[])
+  assert.equal(thread.sandbox,'danger-full-access');assert.equal(thread.ephemeral,true);assert.deepEqual(thread.dynamicTools,[])
   assert.equal(thread.config['features.shell_tool'],false);assert.equal(thread.config['features.orchestrator_mcp'],false)
   assert.deepEqual(Object.keys(thread.config).filter(key=>key.startsWith('mcp_servers.')),[],'isolated extraction must not create MCP entries without a transport')
   await assert.rejects(readFile(join(childDirectory,'models.json')),'own temporary directory cleaned after completion')

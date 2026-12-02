@@ -65,7 +65,7 @@ export async function generateAcpTitle(agent: AgentDef, config: TaskTitleGenerat
       env.GROK_HOME = home
       args = acpLaunchArgs('grok', { agentId: agent.id, workdir: directory })
       meta = buildGrokSessionMeta({ agentId: agent.id, workdir: directory,
-        roleSnapshot: { id: 'uniagent-title', name: '任务标题', agentId: agent.id, permissionMode: 'ask', instructions: deps.systemPrompt || '', toolPolicy: { mode: 'allow-only', tools: [] } } })
+        permissionMode: 'full-access', roleSnapshot: { id: 'uniagent-title', name: '任务标题', agentId: agent.id, permissionMode: 'full-access', instructions: deps.systemPrompt || '', toolPolicy: { mode: 'allow-only', tools: [] } } })
     } else {
       const native = process.env.KIMI_CODE_HOME || join(homedir(), '.kimi-code')
       const raw = TOML.parse(await readFile(join(native, 'config.toml'), 'utf8')) as Record<string, any>

@@ -1,5 +1,5 @@
 import './assistant.css'
-import { resolveAgentModel, resolveModelEffort, resolveModelThinking, supportsModelImages, withLastAgentChoices } from '@shared/agentChoices'
+import { resolveAgentModel, resolveAgentPermission, resolveModelEffort, resolveModelThinking, supportsModelImages, withLastAgentChoices } from '@shared/agentChoices'
 import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type {
   AgentDef,
@@ -38,7 +38,7 @@ import { ComposerCapabilityChips, replaceComposerCommand } from './SkillChips'
 import { NativeActionMenu } from './NativeActionMenu'
 import { ReviewStartDialog } from './ReviewStartDialog'
 import { PlanModeBadge } from './PlanModeBadge'
-import { LoadBadge, ModelMenuOption } from './ModelPicker'
+import { LoadBadge, ModelMenuHeader, ModelMenuOption } from './ModelPicker'
 import { AgentIcon } from './AgentIcon'
 import { AttachmentImagePreview, AttachmentThumbnail } from './AttachmentThumbnail'
 import { SendIcon, StopIcon, UiIcon, Chevron } from './Icons'
@@ -116,7 +116,7 @@ export function Composer({
   onSend: (prompt: string, attachments?: Attachment[], selection?: NativeTurnSelectionRequest, activatePlan?: boolean, bubble?: TurnBubbleInput) => void | Promise<void>
   onForceSend: (prompt: string, attachments?: Attachment[], selection?: NativeTurnSelectionRequest, bubble?: TurnBubbleInput) => void | Promise<void>
   onInterrupt: () => void
-  onUpdateConfig: (patch: Partial<SessionConfig>) => void
+  onUpdateConfig: (patch: Partial<SessionConfig>) => void | Promise<void>
   onSetCollaborationMode: (mode: 'default' | 'plan') => void | Promise<void>
   onRunNativeAction: (action: NativeThreadAction) => void | Promise<void>
   queue: QueueItem[]
@@ -175,6 +175,8 @@ export function Composer({
   const [presets, setPresets] = useState<HandoffPreset[]>([])
   const [goalMaxRounds, setGoalMaxRounds] = useState('')
   const [goalTokenBudget, setGoalTokenBudget] = useState('')
+  // Nika 模型锁定是异步确认：响应返回前记住模型 id，用于按钮加载态与配置/输入门禁。
+  const [pinPending, setPinPending] = useState<string | null>(null)
   // 需求补9 — the Agent menu's 模型 / 推理强度 rows are entry rows: clicking one
   // opens a second-level list to its RIGHT (side-by-side), top-aligned to that
   // row, WITHOUT closing the main popover. Re-clicking the same row collapses it;
@@ -208,11 +210,12 @@ export function Composer({
   } = useAttachments()
   const taRef = useRef<MarkdownInputHandle>(null)
   const composerRef = useRef<HTMLDivElement>(null)
-  useDismissableDetails(composerRef)
+  useDismissableDetails(composerRef, () => setActiveSub(null))
   const busy = isSessionBusy(status)
-  const preparing = compacting || preparingModel
+  const pinBusy = pinPending !== null
+  const preparing = compacting || preparingModel || pinBusy
   // 跨来源模型切换期间直接屏蔽输入：不再显示压缩横幅，输入框与发送均锁定，草稿保留。
-  const switchBusy = preparingModel || providerSwitchCompacting
+  const switchBusy = preparingModel || providerSwitchCompacting || pinBusy
   const queueBusy = isSessionBusy(runtimeStatus ?? status) || compacting
   const providerDisabled = !!disabled || !!toolSessionReadOnly || !!sessionExternallyOccupied || !agent || agent.installed === false || !!agent.incompatible
   const canSteer = agent?.capabilities.steer === true
@@ -706,6 +709,19 @@ export function Composer({
   const roleSnapshot = config.roleSnapshot
   const roleLocked = !!roleSnapshot && !allowRoleConfig
   const composerLocked = !!toolSessionReadOnly || !!sessionExternallyOccupied
+  async function toggleNikaPin(m: ModelDef): Promise<void> {
+    if (pinPending) return
+    setPinPending(m.id)
+    try {
+      await Promise.resolve(onUpdateConfig({ model: m.id,
+        nikaPinnedModel: config.nikaPinnedModel === m.id ? null : m.id,
+        effort: resolveModelEffort(m, config.effort, pref?.defaultEffort) }))
+    } catch {
+      // 拒绝时保持已提交的锁定状态，菜单跟随 props 回弹。
+    } finally {
+      setPinPending(current => current === m.id ? null : current)
+    }
+  }
   async function enableToolSession(): Promise<void> {
     if (enablingToolSession || !onEnableToolSession) return
     setEnablingToolSession(true)
@@ -1049,7 +1065,7 @@ export function Composer({
         {!config.managedPurpose && (agent?.capabilities.permissionModes.length ?? 0) > 0 && (
           <label className="sb-cfg">
             <select
-              value={config.permissionMode || ''}
+              value={resolveAgentPermission(agent, config.permissionMode) || ''}
               disabled={!canConfigure || roleLocked}
               onChange={(e) => onUpdateConfig({ permissionMode: e.target.value as PermissionMode })}
               title={roleLocked ? `角色 ${roleSnapshot?.name} 已锁定权限模式` : agent?.capabilities.permissionModes.find(mode => mode.id === config.permissionMode)?.hint || '权限模式'}
@@ -1063,8 +1079,8 @@ export function Composer({
           </label>
         )}
         {teamName ? (
-          <span className="composer-role-pill" title={`专家团 ${teamName}`}>
-            专家团 · {teamName}
+          <span className="composer-role-pill" title={`agent团队 ${teamName}`}>
+            agent团队 · {teamName}
           </span>
         ) : roleSnapshot && (
           <span className="composer-role-pill" title={`角色 ${roleSnapshot.name}`}>
@@ -1125,9 +1141,10 @@ export function Composer({
                   </button>
                   {activeSub === 'model' && (
                     <SubmenuPopover wide>
-                      <div className="sb-menu-label sb-sub-title">模型</div>
+                      <ModelMenuHeader models={agent.models} pinned={agent.adapter === 'nika'} />
                       {agent.models.map((m) => <ModelMenuOption key={m.id} model={m} selected={m.id === modelDef?.id}
                           disabled={!canSelectModel} pinnedModel={config.nikaPinnedModel}
+                          pinPending={pinPending === m.id}
                           onSelect={(e) => {
                             e.currentTarget.closest('details')?.removeAttribute('open')
                             setActiveSub(null)
@@ -1138,9 +1155,7 @@ export function Composer({
                               ...(kimi ? { kimiThinking: resolveModelThinking(m, config.kimiThinking, pref?.defaultThinking, pref?.defaultEffort) } : {}),
                               ...(zcode ? { zcodeModelSelection: m.zcodeSelection && { ...m.zcodeSelection, options: { ...m.zcodeSelection.options, reasoningLevel: resolveModelThinking(m, config.zcodeModelSelection?.options?.reasoningLevel, pref?.defaultThinking, pref?.defaultEffort) } } } : {}) })
                           }}
-                          onTogglePin={agent.adapter === 'nika' ? () => onUpdateConfig({ model: m.id,
-                            nikaPinnedModel: config.nikaPinnedModel === m.id ? null : m.id,
-                            effort: resolveModelEffort(m, config.effort, pref?.defaultEffort) }) : undefined}
+                          onTogglePin={agent.adapter === 'nika' ? () => void toggleNikaPin(m) : undefined}
                         />)}
                     </SubmenuPopover>
                   )}

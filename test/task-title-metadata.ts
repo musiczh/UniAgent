@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionStore, SessionStoreWriteError, atomicWriteFile } from '../src/main/sessionStore.ts'
@@ -40,6 +40,7 @@ try {
     metadata.source = 'manual'
     metadata.generationState = 'ready'
     metadata.lastErrorCode = undefined
+    metadata.recoveryAttempted = true
     metadata.seed = { primaryIntent: '原始任务意图', assistantResponse: '主 AI 对图片对象的解释', clarifications: ['补充'], images: [{ kind: 'image', path: '/fixture/image.png', name: 'image.png' }] }
   })
   assert.equal(manual.source, 'manual')
@@ -63,9 +64,14 @@ try {
   assert.equal(taskDisplayTitle(restored), '手动标题')
   assert.equal(rebooted.current(restored).seed?.assistantResponse, '主 AI 对图片对象的解释', 'bounded response survives metadata hydration')
   assert.equal(rebooted.current(restored).seed?.images?.[0].path, '/fixture/image.png', 'image references survive recovery without embedding bytes')
+  assert.equal(rebooted.current(restored).recoveryAttempted, true, 'backfill budget survives restart')
   assert.equal(restored.taskMetadata?.seed, undefined, 'hydrated output remains private to the title store')
   const hashedId = createHash('sha256').update(editable.id).digest('hex') + '.json'
   assert.ok((await readdir(join(root, 'metadata'))).includes(hashedId))
+  await writeFile(join(root, 'metadata', hashedId), JSON.stringify({ ...manual, recoveryAttempted: 'yes' }))
+  const invalidRecovery = new TaskMetadataStore(join(root, 'metadata'))
+  await invalidRecovery.hydrate([session(editable.id)])
+  assert.throws(() => invalidRecovery.current(editable), /无法读取/, 'invalid recovery markers are rejected without silently granting a new budget')
 
   const broken = session('broken', '失败前标题')
   const brokenStore = new TaskMetadataStore(join(root, 'broken'), async () => { throw new Error('disk full') })

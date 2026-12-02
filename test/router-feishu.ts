@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { RouterDatabase } from '../src/main/router/database'
 import { RouterController } from '../src/main/router/controller'
 import { DEFAULT_ROUTER_CONFIG } from '../src/shared/router'
-import { feishuRouteAnswer, feishuRouteCard, feishuRouteId } from '../src/main/feishuRouting'
+import { feishuRouteAnswer, feishuRouteCard, feishuRouteExecution, feishuRouteId } from '../src/main/feishuRouting'
 import type { RouterStore } from '../src/main/router/store'
 import type { AgentDef } from '../src/shared/types'
 
@@ -56,17 +56,13 @@ try {
   const missing = JSON.stringify(feishuRouteCard({ ...request, state: 'bound' }))
   assert.match(missing, /目标暂不可用/); assert.ok(!missing.includes('retryRoute'))
   const task = { id: 'task', title: 'Task', config: { agentId: 'codex' } } as any
-  const original = { sessionId: 'task', chatId: 'oc_fixture', rootMessageId: 'om_root', threadId: 'omt_fixture', lastPushedSeq: 0 }
-  const card = feishuRouteCard({ ...request, state: 'bound' }, task, original) as any
-  const link = new URL(card.body.elements.find((element: any) => element.behaviors?.[0]?.type === 'open_url').behaviors[0].default_url)
-  assert.equal(link.pathname, '/client/thread/open')
-  assert.equal(link.searchParams.get('openthreadid'), original.threadId)
-  assert.equal(link.searchParams.get('open_thread_id'), original.threadId)
-  assert.equal(link.searchParams.get('openchatid'), original.chatId)
-  assert.equal(link.searchParams.get('thread_position'), '0')
-  assert.match(JSON.stringify(feishuRouteCard({ ...request, state: 'bound', delivery: 'unknown' }, task, original)), /打开原话题/)
-  assert.ok(!link.href.includes('om_root'), 'message IDs cannot be used as numeric message positions')
-  assert.ok(JSON.stringify(feishuRouteCard({ ...request, state: 'bound' }, task, { ...original, threadId: undefined })).includes('打开原聊天'))
+  const card = feishuRouteCard({ ...request, state: 'bound', decision: { action: 'reuse_task', reason: '继续同一目标' } }, task, true) as any
+  const reason = card.body.elements.find((element: any) => element.tag === 'collapsible_panel')
+  assert.equal(reason.expanded, false)
+  assert.equal(reason.elements[0].content, '继续同一目标')
+  assert.ok(card.body.elements.some((element: any) => element.content?.includes('当前话题已绑定此任务')))
+  assert.ok(card.body.elements.some((element: any) => element.behaviors?.[0]?.value?.act === 'openRoutedTask'))
+  assert.doesNotMatch(JSON.stringify(card), /打开原话题|打开原聊天/)
   const failedCard = feishuRouteCard({ ...request, state: 'failed' }, undefined, undefined, true) as any
   const form = failedCard.body.elements.find((row: any) => row.tag === 'form')
   assert.equal(form.elements[0].name, 'routeAnswer')
@@ -96,5 +92,24 @@ try {
   const automatic = JSON.stringify(feishuRouteCard({ ...request, state: 'queued', autoRecovery: { attempts: 1, total: 1, phase: 'routing', reason: '恢复中', nextAt: Date.now() + 2000 } }))
   assert.match(automatic, /无需操作/); assert.ok(!automatic.includes('retryRoute'))
   assert.ok(!JSON.stringify(feishuRouteCard({ ...request, state: 'failed', delivery: 'unknown' })).includes('retryRoute'))
+  const unavailableAgent = { id: 'antigravity', name: 'Antigravity', installed: true, adapter: 'antigravity', models: [{ id: 'neon', label: 'Gemini Pro Neon', efforts: [] }], capabilities: { modelSelect: true, permissionModes: [] }, lifecycle: { availability: 'unhealthy', detectionStatus: 'failed', detectionError: 'Antigravity 检测未通过（15 秒超时）' } } as any
+  const fallbackAgent = { id: 'codex', name: 'Codex', installed: true, adapter: 'codex', defaultModel: 'gpt-5.4', models: [{ id: 'gpt-5.4', label: 'GPT-5.4', efforts: ['high'] }], capabilities: { modelSelect: true, permissionModes: [{ id: 'full-access', label: '完全访问' }] }, lifecycle: { availability: 'available' } } as any
+  const unavailableReq = { ...request, state: 'needs_input' as const, projectName: 'uniagent', requirementName: 'uniagent日常迭代', targetTitle: '优化模型额度浮窗', decision: { action: 'create_task_in_requirement' as const, projectId: 'ua', requirementId: 'req', title: '优化模型额度浮窗', reason: '新目标' }, execution: { agentId: 'antigravity', model: 'neon', workdir: '/fixture', permissionMode: 'full-access' as const }, error: 'Antigravity 检测未通过（15 秒超时）', failure: { code: 'target-agent-unavailable', sessionId: 'router', agentId: 'antigravity' } }
+  const unavailableCard = feishuRouteCard(unavailableReq, undefined, undefined, false, [unavailableAgent, fallbackAgent]) as any
+  const unavailableCardJson = JSON.stringify(unavailableCard)
+  assert.match(unavailableCardJson, /Antigravity 检测未通过（15 秒超时）/)
+  assert.match(unavailableCardJson, /uniagent \/ uniagent日常迭代/)
+  assert.match(unavailableCardJson, /优化模型额度浮窗/)
+  assert.match(unavailableCardJson, /redetectRouteAgent/)
+  assert.match(unavailableCardJson, /submitRouteExecution/)
+  assert.ok(!unavailableCardJson.includes('manualRoute'), 'target-agent-unavailable Feishu card omits manualRoute and keeps only cancelRoute')
+  assert.ok(unavailableCardJson.includes('cancelRoute'))
+  const execForm = unavailableCard.body.elements.find((row: any) => row.tag === 'form' && row.name === 'routeExecution')
+  const execSelect = execForm.elements.find((row: any) => row.tag === 'select_static' && row.name === 'routeExecutionChoice')
+  assert.equal(execSelect.options.length, 1)
+  const resolvedExec = feishuRouteExecution(unavailableReq as any, { routeExecutionChoice: execSelect.options[0].value }, [unavailableAgent, fallbackAgent])
+  assert.equal(resolvedExec.action, 'configure')
+  assert.equal(resolvedExec.execution?.agentId, 'codex')
+  assert.equal(resolvedExec.execution?.model, 'gpt-5.4')
   console.log('Router Feishu state transitions: retry, active cancellation, durable source and uncertain-delivery guards passed')
 } finally { await controller.close() }

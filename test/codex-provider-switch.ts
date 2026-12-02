@@ -12,6 +12,7 @@ import { codexModelKey, codexProviderChanged, codexSessionProvider } from '../sr
 import type { AgentDef, Session, SessionConfig, UAEvent } from '../src/shared/types'
 
 const native: SessionConfig = { agentId: 'codex', model: 'gpt-6.1-sol', modelSource: { kind: 'native' }, permissionMode: 'read-only', workdir: tmpdir() }
+const openAiSse = 'uniagent-openai-sse'
 const kimi: SessionConfig = { ...native, model: codexModelKey('k3-256k', { kind: 'third-party', sourceId: 'kimi' }), modelSource: { kind: 'third-party', sourceId: 'kimi' } }
 const deepseek: SessionConfig = { ...native, model: codexModelKey('deepseek-flash', { kind: 'third-party', sourceId: 'deepseek' }), modelSource: { kind: 'third-party', sourceId: 'deepseek' } }
 const agent: AgentDef = {
@@ -65,6 +66,138 @@ class Transport extends EventEmitter implements AppServerRpc {
 
 configureCodexAppServerArgsProvider(config => config.modelSource?.kind === 'third-party'
   ? ['-c', `model_provider=${JSON.stringify(codexSessionProvider(config.modelSource))}`] : [])
+
+const inputIdRejection = { codexErrorInfo: 'other', message: JSON.stringify({ status: 400, type: 'error', error: {
+  code: 'unsupported_parameter', param: 'input', message: 'This request does not support user-supplied input item IDs.'
+} }) }
+for (const scenario of ['retry', 'success', 'after-output', 'after-tool', 'after-reasoning', 'after-approval', 'other-error', 'third-party'] as const) {
+  const wire = new class extends Transport {
+    override async request<T>(method: string, params: any): Promise<T> {
+      if (method !== 'turn/start') return super.request(method, params)
+      this.requests.push({ method, params })
+      return { turn: { id: 'turn-' + this.requests.filter(row => row.method === method).length } } as T
+    }
+  }()
+  const runner = new AppServerRunner('input-id-' + scenario, { n: 0 }, agent, scenario === 'third-party' ? kimi : native, 'original-thread', undefined, () => wire)
+  runner.enableCodexInputIdRecovery()
+  const rebound: string[] = [], finished: Array<{ failed?: boolean }> = []
+  runner.on('nativeThreadRebound', id => rebound.push(id))
+  runner.on('done', done => finished.push(done))
+  const notify = (method: string, extra: object) => wire.emit('notification', method, { threadId: runner.nativeThreadId(), turnId: 'turn-1', ...extra })
+  try {
+    await runner.startTurn('原问题', [{ kind: 'image', name: 'fixture.png', path: '/fixture.png' }])
+    if (scenario === 'after-output') notify('item/agentMessage/delta', { itemId: 'message', delta: '可见输出' })
+    if (scenario === 'after-tool') notify('item/started', { item: { type: 'commandExecution', id: 'call', command: 'true' } })
+    if (scenario === 'after-reasoning') notify('item/reasoning/textDelta', { itemId: 'reasoning', delta: '开始分析' })
+    if (scenario === 'after-approval') wire.emit('serverRequest', { id: 10, method: 'item/tool/requestUserInput', params: { threadId: runner.nativeThreadId(), questions: [] } })
+    const error = scenario === 'other-error' ? { message: 'invalid input value' } : inputIdRejection
+    notify('error', { error })
+    notify('turn/completed', { turn: { id: 'turn-1', status: 'failed', error } })
+    for (let i = 0; i < 80 && !finished.length && wire.requests.filter(row => row.method === 'turn/start').length < 2; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    const forks = wire.requests.filter(row => row.method === 'thread/fork')
+    const turns = wire.requests.filter(row => row.method === 'turn/start')
+    const recovered = scenario === 'retry' || scenario === 'success'
+    assert.equal(turns.length, recovered ? 2 : 1, scenario)
+    assert.equal(forks.length, recovered ? 1 : 0, scenario)
+    if (recovered) {
+      assert.equal(forks[0].params.threadId, 'original-thread')
+      assert.equal(forks[0].params.modelProvider, openAiSse)
+      assert.equal(forks[0].params.config[`model_providers.${openAiSse}.supports_websockets`], false)
+      assert.deepEqual(rebound, ['original-thread-provider'])
+      assert.deepEqual(turns[1].params.input, [], 'reuse the input and attachment already saved in native history')
+      if (scenario === 'success') {
+        notify('turn/completed', { turn: { id: 'turn-2', status: 'completed' } })
+      } else {
+        notify('error', { turnId: 'turn-2', error: inputIdRejection })
+        notify('turn/completed', { turn: { id: 'turn-2', status: 'failed', error: inputIdRejection } })
+      }
+      assert.equal(wire.requests.filter(row => row.method === 'thread/fork').length, 1)
+    }
+    assert.equal(finished.length, 1)
+    assert.equal(finished[0].failed, scenario === 'success' ? undefined : true)
+    if (scenario === 'success') {
+      await runner.startTurn('接下来继续')
+      const next = wire.requests.filter(row => row.method === 'turn/start').at(-1)!
+      assert.equal(next.params.threadId, 'original-thread-provider')
+      assert.equal(next.params.input[0].text, '接下来继续')
+      assert.equal(wire.requests.filter(row => row.method === 'thread/fork').length, 1)
+    }
+  } finally { runner.dispose() }
+}
+
+for (const failure of ['persist', 'cancel'] as const) {
+  let finishFork!: () => void
+  const wire = new class extends Transport {
+    override async request<T>(method: string, params: any): Promise<T> {
+      if (method === 'thread/fork') await new Promise<void>(resolve => { finishFork = resolve })
+      return super.request(method, params)
+    }
+  }()
+  const runner = new AppServerRunner('recover-' + failure, { n: 0 }, agent, native, 'original-thread', undefined, () => wire)
+  runner.enableCodexInputIdRecovery()
+  const finished: any[] = []
+  runner.on('done', done => finished.push(done))
+  if (failure === 'persist') runner.on('nativeThreadRebound', () => { throw Error('fixture persistence failed') })
+  await runner.startTurn('原问题')
+  wire.emit('notification', 'turn/completed', { threadId: 'original-thread', turn: { id: 'native-next-turn', status: 'failed', error: inputIdRejection } })
+  assert.ok(finishFork)
+  if (failure === 'cancel') runner.interrupt()
+  finishFork()
+  for (let i = 0; i < 80 && !finished.length; i++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(wire.requests.filter(row => row.method === 'turn/start').length, 1)
+  assert.equal(finished.length, 1)
+  assert.equal(finished[0].interrupted, failure === 'cancel')
+  assert.equal(runner.nativeThreadId(), failure === 'persist' ? 'original-thread' : 'original-thread-provider')
+  runner.dispose()
+}
+
+{
+  const wire = new class extends Transport {
+    override async request<T>(method: string, params: any): Promise<T> {
+      if (method === 'thread/resume' && params.modelProvider !== openAiSse) {
+        const message = `This chat uses model provider “${openAiSse}”, which is no longer configured. Restore this provider’s configuration to continue.`
+        throw Object.assign(new Error(message), { code: -32600, data: { type: 'modelProviderNotConfigured', modelProvider: openAiSse } })
+      }
+      return super.request(method, params)
+    }
+  }()
+  const runner = new AppServerRunner('reopen-sse', { n: 0 }, agent, native, 'recovered-thread', undefined, () => wire)
+  runner.enableCodexInputIdRecovery()
+  try {
+    await runner.ensureThreadReady()
+    assert.equal(runner.nativeThreadId(), 'recovered-thread')
+    const resume = wire.requests.filter(row => row.method === 'thread/resume').at(-1)!
+    assert.equal(resume.params.modelProvider, openAiSse)
+    assert.equal(resume.params.config[`model_providers.${openAiSse}.supports_websockets`], false)
+    assert.ok(!wire.requests.some(row => row.method === 'thread/fork'), 'restore the actual recovered thread after restart')
+  } finally { runner.dispose() }
+}
+
+for (const data of [
+  { type: 'modelProviderNotConfigured', modelProvider: 'another-provider' },
+  { type: 'modelProviderPolicyConflict', modelProvider: openAiSse, requiredModelProvider: 'required-provider' },
+  undefined
+]) {
+  const wire = new class extends Transport {
+    override async request<T>(method: string, params: any): Promise<T> {
+      if (method === 'thread/resume') {
+        this.requests.push({ method, params })
+        throw Object.assign(new Error('provider unavailable'), { code: -32600, data })
+      }
+      return super.request(method, params)
+    }
+  }()
+  const runner = new AppServerRunner('unrelated-provider-error', { n: 0 }, agent, native, 'original-thread', undefined, () => wire)
+  runner.enableCodexInputIdRecovery()
+  try {
+    await assert.rejects(runner.ensureThreadReady(), /provider unavailable/)
+    assert.equal(wire.requests.filter(row => row.method === 'thread/resume').length, 1)
+    assert.equal(runner.nativeThreadId(), 'original-thread')
+  } finally { runner.dispose() }
+}
+
 async function exportCompactionCase(failed: boolean): Promise<void> {
   let started!: () => void
   const ready = new Promise<void>(resolve => { started = resolve })
@@ -129,10 +262,11 @@ async function adapterCase(mode: 'success' | 'failed' | 'disconnect' | 'missing'
     await startedPromise
     const wire = transports.at(-1)!
     const resume = wire.requests.find(request => ['thread/resume', 'thread/fork'].includes(request.method))!.params
-    const provider = compactModel === native ? 'openai' : 'uniagent-kimi'
-    assert.equal(resume.model, compactModel === native ? native.model : 'k3-256k')
-    assert.equal(resume.modelProvider, provider, '切换压缩必须使用目标模型的实际上下文规则')
-    assert.equal(resume.config[`model_providers.${provider}.capabilities.remote_compaction`], undefined, 'destination compaction keeps its canonical provider')
+    const sourceProvider = compactModel === native ? 'openai' : 'uniagent-portable-openai'
+    assert.equal(resume.model, native.model, '容量压缩必须由源模型执行')
+    assert.equal(resume.modelProvider, sourceProvider, '跨 provider 压缩使用源 provider 的可读文本检查点')
+    assert.equal(resume.config[`model_providers.${sourceProvider}.capabilities.remote_compaction`],
+      compactModel === native ? undefined : 'unsupported', '跨 provider 使用 portable 文本压缩，不把源 provider 的加密摘要直接交给目标')
     const notify = (method: string, extra: any): void => { wire.emit('notification', method, { threadId: runner.nativeThreadId(), turnId: 'compact-turn', ...extra }) }
     if (mode === 'disconnect') {
       wire.emit('disconnect', 'connection lost')
@@ -155,24 +289,20 @@ async function adapterCase(mode: 'success' | 'failed' | 'disconnect' | 'missing'
       if (compactModel !== native) {
         await runner.ensureThreadReady()
         const restored = transports.at(-1)!.requests.find(request => request.method === 'thread/resume')!.params
-        assert.equal(restored.model, native.model, '目标模型压缩失败后恢复原模型连接')
+        assert.equal(restored.model, native.model, '源模型压缩失败后恢复原模型连接')
         assert.equal(restored.modelProvider, 'openai')
       }
     } else {
       await operation
       if (compactModel !== native) {
-        // 根因回归 — 压缩成功后配置必须停留在目标模型：随后的容量复查续跑若
-        // 拿旧模型恢复线程，codex 会对已记录为目标模型的 rollout 再发一条
-        // 反向的 resume 模型不一致警告。
-        await runner.getContextTokens()
-        const review = transports.at(-1)!.requests.filter(request => ['thread/resume', 'thread/fork'].includes(request.method)).at(-1)!.params
-        assert.equal(review.model, 'k3-256k')
-        assert.equal(review.modelProvider, 'uniagent-kimi')
+        const final = transports.at(-1)!.requests.filter(request => ['thread/resume', 'thread/fork'].includes(request.method)).at(-1)!.params
+        assert.equal(final.model, 'k3-256k', '压缩成功后应用目标模型')
+        assert.equal(final.modelProvider, 'uniagent-kimi')
       }
-      await runner.applyProviderConfig(kimi, 249036)
+      await runner.applyProviderConfig(kimi, 262144)
       assert.equal(transports.at(-1)!.requests.find(request => ['thread/resume', 'thread/fork'].includes(request.method))!.params.modelProvider, 'uniagent-kimi')
       const occupancy = events.filter(event => event.payload?.kind === 'context').at(-1)!.payload.usage
-      assert.equal(occupancy.contextWindow, 249036, '切换完成即发布目标窗口，不能等首条消息才更新')
+      assert.equal(occupancy.contextWindow, 262144, '切换完成即发布目标窗口，不能等首条消息才更新')
       assert.equal(occupancy.contextTokens, 4000, '发布压缩后的占用，而非旧累计账单')
     }
     const compactions = events.filter(event => event.type === 'context_compaction')
@@ -196,7 +326,7 @@ async function contextUsageCase(): Promise<void> {
       [{ last: { input_tokens: 20000, total_tokens: 30000 } }, 30000],
       [{ last: { inputTokens: 20000 } }, 20000],
       [{ last: { inputTokens: 0, totalTokens: 0 } }, 0],
-      [{ last: { totalTokens: 0 }, total: { totalTokens: 249036, inputTokens: 0, outputTokens: 0 }, modelContextWindow: 249036 }, 249036],
+      [{ last: { totalTokens: 0 }, total: { totalTokens: 262144, inputTokens: 0, outputTokens: 0 }, modelContextWindow: 262144 }, 262144],
       [{ total: { totalTokens: 900000 } }, undefined],
       [{ last: {} }, undefined],
       [{ last: { totalTokens: NaN } }, undefined],
@@ -224,8 +354,8 @@ async function targetContextCase(): Promise<void> {
   try {
     await writeFile(wire.historyPath, line('session_meta', { base_instructions: { text: 'system' } }) + line('response_item', image))
     const budget = (await runner.getContextTokens(kimi))!
-    assert.ok(budget > 249036, '跨来源的旧用量低于目标窗口，也必须把大图等原生历史纳入切换前预算')
-    assert.ok(budget < Math.floor(1048576 * 0.95), '更大的目标能容纳预算时仍可直接切换，不因包含图片就无条件压缩')
+    assert.ok(budget > 262144, '跨来源的旧用量低于目标窗口，也必须把大图等原生历史纳入切换前预算')
+    assert.ok(budget < 1048576, '更大的目标能容纳预算时仍可直接切换，不因包含图片就无条件压缩')
     assert.equal(await runner.getContextTokens({ ...native, model: 'gpt-small' }), 97616, '同来源沿用可比较的原生 token 用量')
     await writeFile(wire.historyPath, line('response_item', image) + line('compacted', { replacement_history: [summary] }))
     assert.equal(await runner.getContextTokens(kimi), 97616, '压缩后不再累计已被替换的旧图片历史，也不使用累计账单 2331752')
@@ -272,8 +402,8 @@ async function encryptedCompactionCase(): Promise<void> {
       { type: 'compaction', encrypted_content: 'provider-bound-summary' }
     ] } }) + '\n')
     assert.equal(await runner.getContextTokens(kimi), undefined, '加密摘要不能只按字节小于窗口就交给另一个来源')
-    await runner.compactForProviderSwitch(249036, kimi)
-    assert.deepEqual(providers, ['uniagent-portable-openai', 'uniagent-kimi'], '先由能读取摘要的原模型转成文本，再由目标模型准备上下文')
+    await runner.compactForProviderSwitch(262144, kimi)
+    assert.deepEqual(providers, ['uniagent-portable-openai'], '由源模型把加密摘要转换为可读文本，目标模型不再承担首次压缩')
     assert.equal(await runner.getContextTokens(kimi), 4000, '可读文本检查点替换加密摘要后可以确认目标容量')
   } finally { runner.dispose(); await rm(root, { recursive: true, force: true }) }
 }
@@ -386,9 +516,9 @@ async function orchestratorCase({ fail = false, applyFails = false, persistFails
   const fake = {
     getContextTokens: async (config: SessionConfig): Promise<number | undefined> => { assert.equal(config.model, target.model); calls.push('usage'); await gate; return didCompact ? afterCompact : contextTokens },
     compactForProviderSwitch: async (limit: number, config: SessionConfig): Promise<void> => {
-      assert.equal(config.model, target.model, '压缩阶段就必须选用目标模型，不能拿旧模型的压缩用量确认跨来源容量')
-      assert.equal(limit, Math.floor(agent.models.find(model => model.id === target.model)!.contextWindow! * 0.95),
-        '切换容量必须采用目标目录的有效窗口，不能继续使用未知模型的 272K 上限')
+      assert.equal(config.model, target.model)
+      assert.equal(limit, agent.models.find(model => model.id === target.model)!.contextWindow!,
+        '切换容量必须采用目标模型的完整窗口')
       calls.push('compact'); await gate; if (fail) throw new Error('quota exhausted'); didCompact = true
     },
     applyProviderConfig: async (config: SessionConfig): Promise<void> => { calls.push('apply'); assert.equal(config.model, target.model); if (applyFails) throw new Error('provider unavailable'); boundNativeId = 'provider-fork' },
@@ -408,7 +538,9 @@ async function orchestratorCase({ fail = false, applyFails = false, persistFails
     current.status = 'idle'
     if (persistFails) store.saveOrThrow = () => { throw new Error('disk write failed') }
     const switching = orchestrator.updateSessionConfig('session', target)
-    const tooLarge = compact && afterCompact >= Math.floor(agent.models.find(model => model.id === target.model)!.contextWindow! * 0.95)
+    const limit = agent.models.find(model => model.id === target.model)!.contextWindow!
+    const expectedCompact = compact && contextTokens !== undefined && contextTokens > limit
+    const tooLarge = expectedCompact && afterCompact > limit
     const unsuccessful = fail || applyFails || tooLarge || persistFails
     const rejected = unsuccessful ? assert.rejects(switching, /quota|provider|上下文|disk/) : undefined
     await Promise.resolve(); await Promise.resolve()
@@ -420,7 +552,7 @@ async function orchestratorCase({ fail = false, applyFails = false, persistFails
     else await switching
     assert.equal(current.config.model, unsuccessful ? previous.model : target.model)
     assert.equal(current.nativeSessionId, unsuccessful ? 'existing-thread' : 'provider-fork', 'successful provider switch commits the fork; failures retain the original binding')
-    assert.deepEqual(calls, ['usage', ...(compact ? ['compact', ...(fail ? [] : ['usage'])] : []), ...(fail || tooLarge ? [] : ['apply']), ...(unsuccessful ? ['restore'] : [])])
+    assert.deepEqual(calls, ['usage', ...(expectedCompact ? ['compact', ...(fail ? [] : ['usage'])] : []), ...(fail || tooLarge ? [] : ['apply']), ...(unsuccessful ? ['restore'] : [])])
     const events = await orchestrator.getEvents('session')
     assert.equal(events.filter(event => event.type === 'system_notice').some(event => String(event.payload?.text || '').includes('切换')), false,
       '切换过程与结果由卡片承载，不再发纯文本提示')
@@ -434,7 +566,7 @@ async function orchestratorCase({ fail = false, applyFails = false, persistFails
     assert.equal(typeof card.payload.startedAt, 'number')
     if (!unsuccessful) {
       assert.equal(card.state, 'success')
-      assert.equal(card.payload.compacted, compact)
+      assert.equal(card.payload.compacted, expectedCompact)
       assert.equal(card.payload.step, 'apply')
       assert.equal(typeof card.payload.endedAt, 'number')
     } else {
@@ -730,7 +862,7 @@ try {
   for (const [previous, target] of [[deepseek, kimi], [kimi, deepseek]]) {
     await orchestratorCase({ previous, target, contextTokens: 20000, compact: false })
     await orchestratorCase({ previous, target, contextTokens: 20000, compact: false, applyFails: true })
-    await orchestratorCase({ previous, target, fail: true })
+    await orchestratorCase({ previous, target, fail: true, contextTokens: 1100000 })
   }
   for (const mode of ['success', 'exhausted', 'other', 'interrupted', 'compact-failed', 'cancel-recovery', 'completion-only'] as const) await overflowRecoveryCase(mode)
   for (const mode of ['success', 'exhausted', 'other', 'interrupted', 'compact-failed', 'cancel-recovery', 'completion-only', 'remote-compact', 'binding-failed'] as const) await overflowRecoveryCase(mode, native, true)
@@ -743,12 +875,12 @@ try {
   await adapterCase('failed', kimi)
   await orchestratorCase()
   await warningFoldingCase()
-  await orchestratorCase({ fail: true })
+  await orchestratorCase({ fail: true, contextTokens: 1100000 })
   await orchestratorCase({ applyFails: true })
   await orchestratorCase({ applyFails: true, contextTokens: 20000, compact: false })
   await orchestratorCase({ target: { ...kimi, model: codexModelKey('k3', kimi.modelSource!) }, contextTokens: 700000, compact: false })
   await orchestratorCase({ contextTokens: 0, compact: false })
-  const contextLimit = Math.floor(262144 * 0.95)
+  const contextLimit = 262144
   await orchestratorCase({ contextTokens: contextLimit - 1, compact: false })
   await orchestratorCase({ contextTokens: contextLimit })
   await orchestratorCase({ contextTokens: contextLimit + 1 })

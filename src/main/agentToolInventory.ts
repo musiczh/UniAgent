@@ -19,6 +19,7 @@ import { discoverProvider, providerPaths } from './capability-sync/provider.ts'
 import { normalizeMcpCatalog, readMcpToolCatalog } from './mcpToolCatalog.ts'
 import { manageBetaCapabilityInventory } from './betaCapabilityManagement.ts'
 import { getKimiInventoryDetail, inspectKimiInventory } from './kimiInventory.ts'
+import { discoverAntigravityRoots } from './antigravityRoots.ts'
 
 type Source = NonNullable<CapabilityAgentInventory['readSources']>[number]
 type ToolAgent = Pick<AgentDef, 'id' | 'name' | 'bin' | 'installed' | 'adapter'>
@@ -347,6 +348,126 @@ async function supplementary(agent: ToolAgent, options: AgentToolInventoryOption
     readSources: [...new Map(readSources.map(value => [value.path, value])).values()], ...(message ? { message } : {}) }
 }
 
+async function augmentAntigravityInventory(inventory: CapabilityAgentInventory, agent: ToolAgent, options: AgentToolInventoryOptions): Promise<void> {
+  const root = join(options.home, '.gemini'), sources = inventory.readSources!
+  const appRoots = await discoverAntigravityRoots(options.home)
+  const cliSkills = []
+  const skillRoots = [join(root, 'antigravity-cli/skills'), join(root, 'skills')]
+  for (const dir of appRoots) {
+    const candidate = join(dir, 'skills')
+    if (skillRoots.includes(candidate)) continue
+    if (await lstat(candidate).then(() => true, () => false)) skillRoots.push(candidate)
+  }
+  for (const path of skillRoots) {
+    cliSkills.push(...await scanRoot('antigravity', { path, scope: 'agent' }, sources))
+  }
+  const visited = new Set<string>()
+  const manifestSkills: CapabilityInventoryItem[] = []
+  const excluded = new Set<string>()
+  const loadManifest = async (path: string, depth = 0): Promise<void> => {
+    if (depth > 8 || visited.has(path)) return
+    visited.add(path)
+    const state = await source(path, 'config'); sources.push(state)
+    if (state.status !== 'read') return
+    try {
+      const manifest = await config(path)
+      if (manifest.exclude !== undefined && !Array.isArray(manifest.exclude)) throw new Error('invalid_manifest')
+      for (const name of manifest.exclude || []) if (typeof name === 'string') excluded.add(name)
+      for (const entry of manifest.entries || []) {
+        if (!record(entry) || typeof entry.path !== 'string') throw new Error('invalid_manifest')
+        const folder = resolve(dirname(path), entry.path)
+        let found: CapabilityInventoryItem[] = []
+        if (Array.isArray(entry.include_only)) {
+          for (const name of entry.include_only) if (typeof name === 'string' && inside(folder, resolve(folder, name))) found.push(...await discoverManifestSkill(resolve(folder, name), sources))
+        } else found = await discoverManifestSkill(folder, sources)
+        manifestSkills.push(...found.filter(skill => !entry.exclude?.includes(skill.name) && !entry.exclude?.includes(basename(skill.entryPath!))))
+      }
+      for (const entry of manifest.inherits || []) {
+        if (!record(entry) || typeof entry.path !== 'string') throw new Error('invalid_manifest')
+        // Scoped inherited manifests need native resolution; avoid declaring unfiltered items loaded.
+        if (entry.include_only || entry.exclude) { inventory.message = '部分继承清单带有筛选条件，请在 Antigravity 原生 /skills 中核对。'; continue }
+        await loadManifest(resolve(dirname(path), entry.path), depth + 1)
+      }
+    } catch { state.status = 'error'; inventory.message = 'Antigravity 自定义发现清单读取失败，请检查原生配置。' }
+  }
+  await loadManifest(join(root, 'config/skills.json'))
+  const hidden = (item: CapabilityInventoryItem) => item.kind === 'skill' && (excluded.has(item.name) || excluded.has(basename(item.entryPath || item.name)))
+  inventory.items = inventory.items.filter(item => !hidden(item))
+  let builtinRoot = join(root, 'antigravity-cli/builtin/skills')
+  for (const dir of appRoots) {
+    const candidate = join(dir, 'builtin/skills')
+    if (await access(candidate).then(() => true, () => false)) { builtinRoot = candidate; break }
+  }
+  const builtin = await scanRoot('antigravity', { path: builtinRoot, scope: 'builtin' }, sources)
+  const sharedSkills = inventory.items.filter(item => item.kind === 'skill' && item.scope === 'shared')
+  const nonSharedItems = inventory.items.filter(item => !(item.kind === 'skill' && item.scope === 'shared'))
+  inventory.items = [...cliSkills, ...nonSharedItems, ...manifestSkills.filter(item => !hidden(item)), ...sharedSkills, ...builtin.filter(item => !hidden(item))]
+  const seen = new Set<string>()
+  for (const item of inventory.items) if (item.kind === 'skill' && item.status === 'available') {
+    const key = item.name.toLowerCase()
+    if (seen.has(key)) { item.status = 'shadowed'; item.issueCode = 'shadowed_capability'; item.copyable = false }
+    else seen.add(key)
+  }
+  const rulePaths = [join(root, 'AGENTS.md'), join(root, 'GEMINI.md'), join(root, 'config/AGENTS.md'), join(root, 'config/GEMINI.md')]
+  const rules = join(root, 'config/rules')
+  sources.push(await source(rules, 'config'))
+  try { for (const entry of await readdir(rules, { withFileTypes: true })) if (entry.isFile() && entry.name.endsWith('.md')) rulePaths.push(join(rules, entry.name)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') sources.at(-1)!.status = 'error' }
+  for (const path of rulePaths) {
+    const state = await source(path, 'config'); sources.push(state)
+    if (state.status !== 'read') continue
+    try {
+      const info = await lstat(path)
+      let readPath = path
+      let anchor = root
+      if (info.isSymbolicLink()) {
+        const canonicalHome = await realpath(options.home)
+        const target = await realpath(path)
+        if (!inside(canonicalHome, target)) throw new Error('unsafe_rule_link')
+        readPath = target
+        anchor = canonicalHome
+      }
+      const text = await secureRegularText(readPath, anchor, 2 * 1024 * 1024)
+      inventory.items.push({ id: identifier('antigravity', 'global-instructions', path), agentId: 'antigravity', kind: 'global-instructions',
+        name: basename(path), scope: 'agent', owner: 'user', origin: dirname(path), fingerprint: hash(text), manifestPath: path,
+        ...(info.isSymbolicLink() ? { linked: true, location: readPath } : {}),
+        manageable: false, copyable: false, status: 'available' })
+    } catch { state.status = 'error' }
+  }
+  const native = { path: `${agent.bin} plugin list --json`, kind: 'native' as const, status: 'read' as 'read' | 'error' }
+  sources.push(native)
+  try {
+    const env = { ...process.env, ...options.env, HOME: options.home }
+    const plugins = JSON.parse(await (options.run || runNative)(agent.bin, ['plugin', 'list', '--json'], env))
+    if (!Array.isArray(plugins)) throw new Error('invalid_plugins')
+    for (const plugin of plugins) {
+      if (!record(plugin) || !safeName(plugin.name) || plugin.name.startsWith('-') || typeof plugin.path !== 'string' || !isAbsolute(plugin.path)) throw new Error('invalid_plugins')
+      let manifestPath: string | undefined
+      for (const name of ['.antigravity-plugin/plugin.json', '.gemini-plugin/plugin.json', 'plugin.json']) {
+        if ((await source(join(plugin.path, name), 'plugin')).status === 'read') { manifestPath = join(plugin.path, name); break }
+      }
+      const manageable = dirname(resolve(plugin.path)) === resolve(root, 'config/plugins') && agent.installed !== false
+      const item: CapabilityInventoryItem = { id: identifier('antigravity', 'plugin', plugin.name), agentId: 'antigravity', kind: 'plugin',
+        name: plugin.name, pluginId: plugin.name, scope: manageable ? 'plugin' : 'builtin', owner: manageable ? 'plugin' : 'system',
+        origin: dirname(plugin.path), location: plugin.path, manifestPath, version: typeof plugin.version === 'string' ? plugin.version : undefined,
+        enabled: plugin.enabled !== false, fingerprint: hash(JSON.stringify(plugin)), manageable, stateManageable: manageable,
+        copyable: false, status: 'available', ...(!manageable ? { readOnlyReason: '由 Antigravity 安装和更新维护，或位于外部来源目录。' } : {}) }
+      inventory.items.push(item)
+      if (manifestPath) {
+        const bundled = await pluginSkills(item, sources)
+        inventory.items.push(...bundled.map(skill => ({ ...skill, name: `${plugin.name}:${skill.name}` })))
+      }
+    }
+  } catch { native.status = 'error'; inventory.message = 'Antigravity 插件清单读取失败，已保留其它可读取能力。' }
+  inventory.managementSupported = true
+  inventory.writable ||= inventory.items.some(item => item.manageable)
+}
+
+async function discoverManifestSkill(path: string, sources: Source[]): Promise<CapabilityInventoryItem[]> {
+  const found = (await source(join(path, 'SKILL.md'), 'skill')).status === 'read'
+    ? [await fileSkill('antigravity', path, 'agent')] : await scanRoot('antigravity', { path, scope: 'agent' }, sources)
+  return found.map(item => ({ ...item, manageable: false, copyable: false, removal: undefined, readOnlyReason: '由 Antigravity 自定义发现清单引用，请在原生配置中维护。' }))
+}
+
 /** The registered Agent catalog is the only source of the selectable Agent list. */
 async function augmentQoderInventory(inventory: CapabilityAgentInventory, agent: ToolAgent, options: AgentToolInventoryOptions): Promise<void> {
   const operation = options.qoderOperation || qoderOperation
@@ -400,11 +521,11 @@ export async function listAgentToolInventories(options: AgentToolInventoryOption
       const existing = byAgent.get(agentId)
       if (existing) {
         const root = agentId === 'qoder' ? qoderConfigRoot(qoderRegionForBin(agent.bin), options.home) : join(options.home, agentId === 'codex' ? '.codex' : agentId === 'traex' ? '.trae' : '.claude')
-        const paths = agentId === 'codex' || agentId === 'traex' || agentId === 'qoder' ? providerPaths(agentId, options.home) : undefined
+        const paths = agentId === 'codex' || agentId === 'traex' || agentId === 'qoder' || agentId === 'antigravity' ? providerPaths(agentId, options.home) : undefined
         existing.agentName = agent.name
         existing.readSources = await Promise.all([source(paths?.skills || join(root, 'skills'), 'skill'), source(paths?.config || join(options.home, '.claude.json'), 'config'),
-          ...(agentId === 'claude' ? [] : [source(join(options.home, '.agents/skills'), 'skill')])])
-        existing.readSources.push({ path: `${agent.bin} plugin list`, kind: 'native', status: existing.items.some(item => item.issueCode === 'plugin_enumeration_failed') ? 'error' : 'read' })
+          ...(agentId === 'claude' || agentId === 'antigravity' ? [] : [source(join(options.home, '.agents/skills'), 'skill')])])
+        if (agentId !== 'antigravity') existing.readSources.push({ path: `${agent.bin} plugin list`, kind: 'native', status: existing.items.some(item => item.issueCode === 'plugin_enumeration_failed') ? 'error' : 'read' })
         if (existing.items.some(item => item.issueCode === 'plugin_enumeration_failed')) existing.message = '插件清单读取失败，请重新扫描或在 Agent 设置中检查原生程序。其它已读取的工具仍可使用。'
         if (agentId === 'codex') existing.readSources.push(await source(join(root, 'skills/.system'), 'skill'))
         for (const item of existing.items) if (item.issueCode === 'unsafe_skill_root') {
@@ -424,6 +545,7 @@ export async function listAgentToolInventories(options: AgentToolInventoryOption
           catch { existing.readSources.push({ path: plugin.manifestPath || plugin.origin, kind: 'plugin', status: 'error' }) }
         }
         if (agentId === 'qoder') await augmentQoderInventory(existing, agent, options)
+        if (agentId === 'antigravity') await augmentAntigravityInventory(existing, agent, options)
         existing.revision = hash(JSON.stringify(existing.items))
         return existing
       }
@@ -466,7 +588,7 @@ export async function getAgentToolDetail(id: string, options: AgentToolInventory
   if (!item.manifestPath) {
     if (item.agentId === 'kimi' && item.kind === 'mcp') return (await getKimiInventoryDetail(id, { home: options.home, cwd: options.home, env: options.env }))
       || { id, name: item.name, kind: item.kind, openable: false }
-    if (['codex', 'traex', 'claude', 'qoder'].includes(item.agentId)) {
+    if (['codex', 'traex', 'claude', 'qoder', 'antigravity'].includes(item.agentId)) {
       const detail = await getCapabilityInventoryDetail(options.home, id, options.agents.map(agent => agent.id))
       if (item.kind === 'mcp') {
         const supported = (item.agentId === 'codex' || item.agentId === 'traex' || item.agentId === 'qoder') && item.scope !== 'builtin'
@@ -578,10 +700,19 @@ export async function uninstallAgentToolPlugin(value: unknown, options: AgentToo
 }
 
 export async function manageAgentToolInventory(value: unknown, options: AgentToolInventoryOptions): Promise<CapabilityAgentInventory> {
-  if (!record(value) || !['codex', 'qoder', 'mcode', 'deepseek', 'grok', 'kimi', 'zcode'].includes(value.agentId)) throw new Error('capability_inventory_action_unsupported')
+  if (!record(value) || !['codex', 'qoder', 'mcode', 'deepseek', 'grok', 'kimi', 'zcode', 'antigravity'].includes(value.agentId)) throw new Error('capability_inventory_action_unsupported')
   const agent = options.agents.find(agent => agent.id === value.agentId)
   if (!agent) throw new Error('capability_inventory_unavailable')
-  if (value.agentId === 'qoder') {
+  if (value.agentId === 'antigravity') {
+    if (Object.keys(value).sort().join(',') !== 'action,agentId,expectedFingerprint,id' || !['plugin-enable', 'plugin-disable', 'plugin-uninstall'].includes(value.action)) throw new Error('invalid_capability_inventory_manage_request')
+    const { item } = await currentItem(value.id, options)
+    if (item.agentId !== 'antigravity' || item.kind !== 'plugin' || !item.manageable || !item.pluginId) throw new Error('capability_inventory_read_only')
+    if (item.fingerprint !== value.expectedFingerprint) throw new Error('capability_inventory_stale')
+    await (options.run || runNative)(agent.bin, ['plugin', value.action.slice(7), item.pluginId], { ...process.env, ...options.env, HOME: options.home })
+    const next = (await listAgentToolInventories({ ...options, agents: [agent] })).inventories[0]
+    const updated = next.items.find(candidate => candidate.id === item.id)
+    if (next.readSources?.some(source => source.status === 'error') || (value.action === 'plugin-uninstall' ? !!updated : updated?.enabled !== (value.action === 'plugin-enable'))) throw new Error('capability_inventory_manage_failed')
+  } else if (value.agentId === 'qoder') {
     const operation = options.qoderOperation || qoderOperation
     if (value.action === 'plugin-install') {
       if (typeof value.source !== 'string' || !value.source.trim() || value.source.startsWith('-')) throw new Error('invalid_capability_inventory_manage_request')

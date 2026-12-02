@@ -3,9 +3,10 @@ import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { connectKimiWebServer, KimiWebServer } from './kimiWebServer.ts'
-import { awaitACPStartup } from './acp/acpProcessLifecycle.ts'
-import { isKimiWebServiceFailure, KimiWebError, type KimiWebTransport } from './kimiWebTransport.ts'
+import { activeOwnedKimiWebServers, connectKimiWebServer, KimiWebServer } from './kimiWebServer.ts'
+import { awaitACPStartup, inspectACPProcess, listACPProcessRecords, sameProcessIdentity, stopRecordedACPProcess, type ACPProcessRecord } from './acp/acpProcessLifecycle.ts'
+import { assertKimiWebOpenApi, isKimiWebServiceFailure, KimiWebError, type KimiWebTransport } from './kimiWebTransport.ts'
+import { compareSemver } from './semver.ts'
 
 export interface KimiWebServiceOptions {
   bin: string
@@ -25,11 +26,31 @@ export interface KimiWebLease {
 }
 type Service = { transport: KimiWebTransport; version: string; interactionResponses: boolean; server?: KimiWebServer; users: number; sessions: Set<string>; timer?: ReturnType<typeof setTimeout>; closing?: Promise<void>; recovery?: Promise<boolean>; replaced?: boolean }
 const services = new Map<string, Promise<Service>>()
+const serverServices = new WeakMap<KimiWebServer, { key: string; flight: Promise<Service> }>()
 type RecoveryBudget = { attempts: number[]; error?: KimiWebError; failedAt?: number }
 const recoveryBudgets = new Map<string, RecoveryBudget>()
 const RECOVERY_WINDOW_MS = 5 * 60_000
 const MAX_RESTARTS = 2
 let epoch = 0
+
+export interface DiscoveredInstance {
+  serverId: string
+  pid: number
+  port: number
+  hostVersion?: string
+  startedAt: number
+  heartbeatAt: number
+}
+
+export function compareDiscoveredInstances(left: DiscoveredInstance, right: DiscoveredInstance): number {
+  const versionOrder = compareSemver(right.hostVersion, left.hostVersion)
+  if (versionOrder !== undefined && versionOrder !== 0) return versionOrder
+  if (left.hostVersion && !right.hostVersion) return -1
+  if (!left.hostVersion && right.hostVersion) return 1
+  if (right.startedAt !== left.startedAt) return right.startedAt - left.startedAt
+  if (right.heartbeatAt !== left.heartbeatAt) return right.heartbeatAt - left.heartbeatAt
+  return right.serverId.localeCompare(left.serverId)
+}
 
 function recoveryBudget(key: string): RecoveryBudget {
   let budget = recoveryBudgets.get(key)
@@ -49,6 +70,7 @@ function startService(key: string, options: KimiWebServiceOptions, env: NodeJS.P
   const generation = epoch
   const flight: Promise<Service> = open(options, env).then(service => {
     service.transport.onFailure = () => recoverService(key, flight, service, options, env, generation)
+    if (service.server) serverServices.set(service.server, { key, flight })
     return service
   })
   void flight.catch(() => { if (services.get(key) === flight) services.delete(key) })
@@ -68,7 +90,8 @@ function recoverService(key: string, flight: Promise<Service>, service: Service,
     if (service.timer) clearTimeout(service.timer)
     // Publish the replacement flight before stopping the old writer. All callers
     // share the same recovery and must wait for confirmed process termination.
-    const replacement: Promise<Service> = (async () => {
+    let replacement!: Promise<Service>
+    replacement = (async () => {
       service.closing = service.server!.closeAndWait()
       try { await service.closing }
       catch (cause) { services.set(key, flight); failRecovery(budget, 'shutdown_incomplete', cause) }
@@ -83,6 +106,7 @@ function recoverService(key: string, flight: Promise<Service>, service: Service,
           if (generation !== epoch) throw new KimiWebError('closed')
           next.sessions = new Set(service.sessions)
           next.transport.onFailure = () => recoverService(key, replacement, next!, options, env, generation)
+          if (next.server) serverServices.set(next.server, { key, flight: replacement })
           next.timer = setTimeout(() => {
             if (generation === epoch && services.get(key) === replacement) void acquireKimiWebService(options).then(lease => lease.release()).catch(() => {})
           }, 5000)
@@ -118,9 +142,48 @@ export function kimiWebEnvironment(extra: NodeJS.ProcessEnv = {}): NodeJS.Proces
   return env
 }
 
+async function cleanupOlderOwnedInstances(candidates: ReadonlyArray<DiscoveredInstance>): Promise<void> {
+  if (candidates.length < 2) return
+  try {
+    const ownedServers = activeOwnedKimiWebServers()
+    const records = await listACPProcessRecords('kimi')
+    type Matched =
+      | { candidate: DiscoveredInstance; kind: 'server'; server: KimiWebServer }
+      | { candidate: DiscoveredInstance; kind: 'record'; file: string; record: ACPProcessRecord }
+    const matched: Matched[] = []
+    for (const candidate of candidates) {
+      const inspected = await inspectACPProcess(candidate.pid)
+      if (!inspected.ok || !inspected.process) return
+      const server = ownedServers.find(entry => entry.processIdentity && sameProcessIdentity(entry.processIdentity, inspected.process!))
+      if (server) {
+        matched.push({ candidate, kind: 'server', server })
+        continue
+      }
+      const recordEntry = records.find(entry => sameProcessIdentity(entry.record.root, inspected.process!))
+      if (recordEntry) {
+        matched.push({ candidate, kind: 'record', file: recordEntry.file, record: recordEntry.record })
+        continue
+      }
+      return
+    }
+    const chosenPid = candidates[0].pid
+    for (const entry of matched.slice(1)) {
+      if (entry.candidate.pid === chosenPid) continue
+      if (entry.kind === 'server') {
+        const owner = serverServices.get(entry.server)
+        if (owner && services.get(owner.key) === owner.flight) services.delete(owner.key)
+        await entry.server.closeAndWait().catch(() => {})
+      } else {
+        await stopRecordedACPProcess(entry.file, entry.record).catch(() => {})
+      }
+    }
+  } catch { /* best-effort cleanup: never fail connecting to the chosen newer instance */ }
+}
+
 async function discover(home: string, timeoutMs?: number): Promise<KimiWebTransport | undefined> {
   const directory = join(home, 'server', 'instances')
   const entries = await readdir(directory, { withFileTypes: true }).catch(() => [])
+  const byPid = new Map<number, DiscoveredInstance>()
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith('.json')) continue
     const file = join(directory, entry.name)
@@ -142,10 +205,24 @@ async function discover(home: string, timeoutMs?: number): Promise<KimiWebTransp
     if (!listeners.has(row.pid)) continue
     const identity = await promisify(execFile)('/bin/ps', ['-p', String(row.pid), '-o', 'uid='], { timeout: 2000, maxBuffer: 4096 }).catch(() => undefined)
     if (!identity || process.getuid && Number(identity.stdout.trim().split(/\s+/)[0]) !== process.getuid()) throw new KimiWebError('server_source_unverified')
-    // A live service with failed authentication is an error, not permission to
-    // silently start another writer against the same session storage.
-    return connectKimiWebServer(`http://127.0.0.1:${row.port}`, home, timeoutMs)
+    const candidate: DiscoveredInstance = {
+      serverId: row.server_id,
+      pid: row.pid,
+      port: row.port,
+      hostVersion: typeof row.host_version === 'string' ? row.host_version : undefined,
+      startedAt: typeof row.started_at === 'number' && Number.isFinite(row.started_at) ? row.started_at : 0,
+      heartbeatAt: typeof row.heartbeat_at === 'number' && Number.isFinite(row.heartbeat_at) ? row.heartbeat_at : 0
+    }
+    const existing = byPid.get(candidate.pid)
+    if (!existing || compareDiscoveredInstances(candidate, existing) < 0) byPid.set(candidate.pid, candidate)
   }
+  if (!byPid.size) return undefined
+  const candidates = [...byPid.values()].sort(compareDiscoveredInstances)
+  // A live service with failed authentication is an error, not permission to
+  // silently start another writer against the same session storage.
+  const transport = await connectKimiWebServer(`http://127.0.0.1:${candidates[0].port}`, home, timeoutMs)
+  if (candidates.length > 1) await cleanupOlderOwnedInstances(candidates)
+  return transport
 }
 
 async function open(options: KimiWebServiceOptions, env: NodeJS.ProcessEnv): Promise<Service> {
@@ -160,10 +237,7 @@ async function open(options: KimiWebServiceOptions, env: NodeJS.ProcessEnv): Pro
   try {
     const meta = await transport.request<any>('GET', '/api/v1/meta')
     const spec = await transport.specification('/openapi.json')
-    for (const [path, method] of [
-      ['/api/v1/sessions/{session_id}/goal', 'get'], ['/api/v1/sessions/{session_id}/profile', 'post'],
-      ['/api/v1/sessions/{session_id}/prompts', 'post'], ['/api/v1/sessions/{session_id}/prompts/{tail}', 'post']
-    ]) if (!spec.paths?.[path]?.[method]) throw new KimiWebError('official_api_unsupported')
+    assertKimiWebOpenApi(spec)
     if (typeof (await transport.specification('/asyncapi.json')).asyncapi !== 'string') throw new KimiWebError('official_events_unsupported')
     return { transport, version: typeof meta.server_version === 'string' ? meta.server_version : '', interactionResponses: !!spec.paths?.['/api/v1/sessions/{session_id}/interactions/{interaction_id}']?.post, server, users: 0, sessions: new Set() }
   } catch (error) {

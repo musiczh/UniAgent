@@ -1,6 +1,21 @@
 import type { DeepSeekHostClient } from './deepseekHostClient'
 import type { Attachment, TaskTitleGeneratorRef } from '../shared/types'
 import { taskTitleImageBlocks } from './taskTitleImages'
+import { sanitizeRouterReview } from '../shared/routerReview'
+
+export class DeepSeekTitleError extends Error {
+  constructor(readonly code: string, message: string) { super(message) }
+}
+
+function titleFailure(reason: any): DeepSeekTitleError {
+  const remoteCode = typeof reason?.failure?.code === 'string' && /^[A-Z0-9_/-]{1,96}$/.test(reason.failure.code)
+    ? reason.failure.code : 'task_title_failed'
+  const detail = typeof reason?.failure?.message === 'string' ? sanitizeRouterReview(reason.failure.message.split('\n')[0]).slice(0, 512) : ''
+  const code = remoteCode === 'TIMEOUT' ? 'timeout'
+    : /\b(?:Connection error|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN)\b/i.test(detail) ? 'ECONNRESET'
+    : reason?.kind === 'aborted' ? 'task_title_cancelled' : remoteCode
+  return new DeepSeekTitleError(code, `DeepSeek 标题生成失败（${remoteCode}）：${detail || String(reason?.kind || 'unknown')}`)
+}
 
 // Official Host extension: a direct LLM call without an Agent loop or Session.
 export const deepseekHostTitlePlugin = String.raw`
@@ -81,7 +96,7 @@ export async function generateDeepSeekTitle(config: TaskTitleGeneratorRef, promp
       }
       if (chunk.type === 'usage') usage(chunk.usage?.inputTokens, chunk.usage?.outputTokens)
       if (chunk.type === 'finish') {
-        if (chunk.reason?.kind !== 'stop') throw new Error('DeepSeek 标题回合未成功完成：' + String(chunk.reason?.kind || 'unknown'))
+        if (chunk.reason?.kind !== 'stop') throw titleFailure(chunk.reason)
         finished = true
       }
     }

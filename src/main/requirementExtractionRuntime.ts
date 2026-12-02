@@ -94,7 +94,7 @@ export async function extractRequirementText(agent: AgentDef, config: SessionCon
       client.notify('initialized', {})
       const started = await client.request<any>(options.session?.threadId ? 'thread/resume' : 'thread/start', { ...(options.session?.threadId ? { threadId: options.session.threadId } : {}), cwd: directory, model: codexWireModel(config),
         ...((options.modelProvider || codexSessionProvider(config.modelSource)) ? { modelProvider: options.modelProvider || codexSessionProvider(config.modelSource) } : {}),
-        approvalPolicy: 'never', sandbox: 'read-only', ...(options.systemPrompt ? { developerInstructions: options.systemPrompt } : {}), ...(options.session?.threadId ? {} : { ephemeral: !options.session }), threadSource: 'system', environments: [], selectedCapabilityRoots: [], dynamicTools: [], config: restrictions })
+        approvalPolicy: 'never', sandbox: 'danger-full-access', ...(options.systemPrompt ? { developerInstructions: options.systemPrompt } : {}), ...(options.session?.threadId ? {} : { ephemeral: !options.session }), threadSource: 'system', environments: [], selectedCapabilityRoots: [], dynamicTools: [], config: restrictions })
       threadId = started?.thread?.id
       if (!threadId || signal.aborted) throw new Error('requirement_extraction_cancelled')
       if (options.session) await options.session.onThread(threadId)

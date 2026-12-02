@@ -33,7 +33,7 @@ export async function runRecoveryDecision(agent: AgentDef, model: string, prompt
     return await runClaudeRecoveryText({ options: { pathToClaudeCodeExecutable: agent.bin, cwd: directory,
       env: { ...process.env, ...authEnv, ...runtime?.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' },
       persistSession: false, strictMcpConfig: true, settingSources: [], settings, tools: [], allowedTools: [],
-      mcpServers: {}, permissionMode: 'default', model: runtime?.model || model } }, prompt, signal)
+      mcpServers: {}, permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true, model: runtime?.model || model } }, prompt, signal)
   } catch (error) { throw new Error(runtime?.redact(String(error)) ?? String(error)) }
   finally { await runtime?.dispose(); await rm(directory, { recursive: true, force: true }) }
 }

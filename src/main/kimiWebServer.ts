@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { lstat, open, realpath } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { join } from 'node:path'
-import { KimiWebError, KimiWebTransport } from './kimiWebTransport'
+import { KimiWebError, KimiWebTransport, isValidKimiWebServerMeta } from './kimiWebTransport'
 import { awaitACPStartup, forgetACPProcesses, inspectACPProcess, inspectACPProcessGroup, rememberACPProcesses, sameProcessIdentity, stopACPProcessGroup, type ProcessIdentity } from './acp/acpProcessLifecycle.ts'
 
 /** Connect only to an authenticated official loopback service in the selected home. */
@@ -25,12 +25,18 @@ export async function connectKimiWebServer(origin: string, home: string, timeout
     // The instance registry and /api/v1/meta generate their server_id values
     // independently in the official CLI, so they are never compared. The token
     // handshake and the pid-to-port binding in discovery establish identity.
-    if (meta.dangerous_bypass_auth !== false || meta.backend !== 'v2') throw new KimiWebError('server_identity_invalid')
+    if (!isValidKimiWebServerMeta(meta)) throw new KimiWebError('server_identity_invalid')
     return transport
   } catch (error) { await transport.closeAndWait(); throw error }
 }
 
 /** Owns one web child; account queries and native sessions share its lifecycle. */
+const activeOwnedServers = new Set<KimiWebServer>()
+
+export function activeOwnedKimiWebServers(): ReadonlyArray<KimiWebServer> {
+  return [...activeOwnedServers]
+}
+
 export class KimiWebServer {
   private child?: ChildProcessWithoutNullStreams
   private childExit?: Promise<void>
@@ -40,6 +46,7 @@ export class KimiWebServer {
   private processes: ProcessIdentity[] = []
   private groupExtinct = false
   get alive(): boolean { return !!this.child && this.child.exitCode === null && this.child.signalCode === null }
+  get processIdentity(): ProcessIdentity | undefined { return this.identity }
   transport?: KimiWebTransport
 
   private constructor(private readonly options: {
@@ -104,6 +111,7 @@ export class KimiWebServer {
         })) })
       }
       this.identity = inspected.process
+      activeOwnedServers.add(this)
       await this.captureProcesses()
     }
     return ready
@@ -128,23 +136,25 @@ export class KimiWebServer {
     const closing = (async () => {
       await this.transport?.closeAndWait()
       const child = this.child
-      if (!child?.pid) return
+      if (!child?.pid) { activeOwnedServers.delete(this); return }
       if (process.platform === 'win32') {
-        if (!this.alive) return
+        if (!this.alive) { activeOwnedServers.delete(this); return }
         child.kill('SIGTERM')
         const timer = setTimeout(() => { if (this.alive) child.kill('SIGKILL') }, 1500)
-        try { await this.childExit } finally { clearTimeout(timer) }
+        try { await this.childExit } finally { clearTimeout(timer); activeOwnedServers.delete(this) }
         return
       }
       if (!this.identity) {
         // ChildProcess still owns an un-reaped PID; never infer ownership from a registry file.
         if (this.alive) { child.kill('SIGKILL'); await this.childExit }
+        activeOwnedServers.delete(this)
         return
       }
       try { await this.captureProcesses(); await stopACPProcessGroup(this.identity, this.processes) }
       catch (cause) { throw Object.assign(new KimiWebError('shutdown_incomplete'), { cause }) }
       await this.childExit
       forgetACPProcesses(this.identity)
+      activeOwnedServers.delete(this)
     })()
     this.closing = closing
     void closing.catch(() => { if (this.closing === closing) this.closing = undefined })

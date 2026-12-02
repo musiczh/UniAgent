@@ -15,6 +15,7 @@ const result = await renderEventStream([], 'completed', 'question-controls', {
       ...['single','independent'].map(id=>React.createElement('div',{id,key:id},React.createElement(QuestionForm,{kind:'question',params,onSubmit:answer=>window.__answers.push({id,answer})}))),
       React.createElement('div',{id:'multi'},React.createElement(QuestionForm,{kind:'question',params:{questions:[{id:'evidence',prompt:'保留哪些证据？',multiSelect:true,minItems:1,maxItems:2,options:['安装信息','运行日志','发布记录']}]},onSubmit:answer=>window.__answers.push({id:'multi',answer})})),
       React.createElement('div',{id:'schema'},React.createElement(QuestionForm,{kind:'elicitation',params:{requestedSchema:{type:'object',required:['scope'],properties:{scope:{title:'工作区',description:'工作区',type:'string',enum:['current','all'],enumNames:['当前工作区','全部工作区']}}}},onSubmit:answer=>window.__answers.push({id:'schema',answer})})),
+      ...[['number',{type:'integer',minimum:0,maximum:3}],['boolean',{type:'boolean'}]].map(([id,schema])=>React.createElement('div',{id,key:id},React.createElement(QuestionForm,{kind:'elicitation',params:{requestedSchema:{type:'object',required:['value'],properties:{value:schema}}},onSubmit:answer=>window.__answers.push({id,answer})}))),
       React.createElement('fieldset',{id:'disabled',disabled:true},React.createElement(QuestionForm,{kind:'question',params,onSubmit:answer=>window.__answers.push({id:'disabled',answer})}))
     ));
   `,
@@ -44,11 +45,21 @@ const result = await renderEventStream([], 'completed', 'question-controls', {
     const schemaTitleCount=(schema.textContent.match(/工作区/g)||[]).length;
     const duplicateTitle=schema.querySelector('.question-title')!==null;
     schema.querySelector('.btn-send').click();await wait();
+    const typed={};
+    for(const [id,invalid,valid] of [['number','1.5','0'],['boolean','yes','false']]){
+      const form=document.querySelector('#'+id),input=form.querySelector('input,textarea');
+      const setter=Object.getOwnPropertyDescriptor(input instanceof HTMLInputElement?HTMLInputElement.prototype:HTMLTextAreaElement.prototype,'value').set;
+      setter.call(input,invalid);input.dispatchEvent(new Event('input',{bubbles:true}));await wait();
+      const invalidBlocked=form.querySelector('.btn-send').disabled;
+      setter.call(input,valid);input.dispatchEvent(new Event('input',{bubbles:true}));await wait();
+      typed[id]={invalidBlocked,validEnabled:!form.querySelector('.btn-send').disabled};
+      form.querySelector('.btn-send').click();await wait();
+    }
     const disabled=document.querySelector('#disabled input[type=radio]');disabled.click();await wait();
     const disabledState={disabled:disabled.matches(':disabled'),checked:disabled.checked};
     single.style.width='280px';
     const fits=[...single.querySelectorAll('.question-prompt,.question-answer-row,.question-options')].every(node=>node.scrollWidth<=node.clientWidth+1);
-    return {initial,selection,custom,customFont,multiEmpty,multiple,multiCleared,duplicateTitle,schemaTitleCount,disabledState,fits,answers:window.__answers};
+    return {initial,selection,custom,customFont,multiEmpty,multiple,multiCleared,duplicateTitle,schemaTitleCount,disabledState,fits,typed,answers:window.__answers};
   })()`,
 })
 
@@ -73,10 +84,13 @@ assert.deepEqual(result.disabledState, { disabled: true, checked: false })
 assert.equal(result.fits, true, '问题与选项在窄列中不溢出')
 assert.equal(result.duplicateTitle, false, '信息补充的字段标题与题干相同时只展示一次')
 assert.equal(result.schemaTitleCount, 3, '保留题干与两个选项的完整内容')
+assert.deepEqual(result.typed,{number:{invalidBlocked:true,validEnabled:true},boolean:{invalidBlocked:true,validEnabled:true}})
 assert.deepEqual(result.answers, [
   { id: 'single', answer: { answers: { scope: { answers: ['发布记录'] } } } },
   { id: 'single', answer: { answers: { scope: { answers: ['完整证据'] } } } },
   { id: 'multi', answer: { answers: { evidence: { answers: ['运行日志', '发布记录'] } } } },
   { id: 'schema', answer: { action: 'accept', content: { scope: 'current' } } },
+  { id: 'number', answer: { action: 'accept', content: { value: 0 } } },
+  { id: 'boolean', answer: { action: 'accept', content: { value: false } } },
 ])
 console.log('question controls: native selection, custom answers, limits, focus, disabled state and dark appearance verified')

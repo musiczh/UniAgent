@@ -85,7 +85,7 @@ export function ModelPicker({
     style={portal ? { position: 'fixed', bottom: 'auto', ...position, maxHeight: 'min(320px, calc(100vh - 24px))' } : undefined}>
     {models.map(m => <button key={m.id} type="button" className={`mp-opt ${m.id === current?.id ? 'is-sel' : ''}${['admin_disabled', 'service_down'].includes(m.nikaHealth?.status || '') ? ' is-nika-unavailable' : ''}`}
       role="option" aria-selected={m.id === current?.id} disabled={['admin_disabled', 'service_down'].includes(m.nikaHealth?.status || '')} onClick={() => commitSelection(m.id)}>
-      <NikaHealthDot model={m} /><span className="mp-opt-label"><ModelSourceLabel model={m} /></span><LoadBadge percent={m.loadPercent} />
+      <NikaHealthDot model={m} /><span className="mp-opt-label"><ModelSourceLabel model={m} /></span><ModelPricingValue pricing={m.pricing} /><LoadBadge percent={m.loadPercent} />
     </button>)}
   </div> : null
 
@@ -116,29 +116,52 @@ export function NikaHealthDot({ model }: { model: ModelDef }): JSX.Element | nul
     role="img" aria-label={label} title={model.nikaHealth.checkedAt ? `${label} · ${new Date(model.nikaHealth.checkedAt).toLocaleString()}` : label} />
 }
 
-export function ModelMenuOption({ model, selected, disabled, onSelect, pinnedModel, onTogglePin }: {
+export function ModelPricingValue({ pricing }: { pricing?: ModelDef['pricing'] }): JSX.Element | null {
+  if (!pricing) return null
+  if (pricing.kind === 'credits-multiplier') return <span className="model-pricing model-pricing-credits" title="Qoder Credits 倍率">{pricing.multiplier.toFixed(2)}×</span>
+  const usd = (value: number): string => `$${value.toFixed(2)}`
+  const title = [`输入 ${usd(pricing.input)}`, `输出 ${usd(pricing.output)}`,
+    ...(pricing.cachedInput !== undefined ? [`缓存读 ${usd(pricing.cachedInput)}`] : []),
+    ...(pricing.cacheWrite !== undefined ? [`缓存写 ${usd(pricing.cacheWrite)}`] : []), 'USD / 百万 Token'].join(' · ')
+  return <span className="model-pricing model-pricing-usd" title={title}>{usd(pricing.input)} / {usd(pricing.output)}</span>
+}
+
+export function ModelMenuHeader({ models, pinned = false }: { models: ModelDef[]; pinned?: boolean }): JSX.Element {
+  const pricing = models.find(model => model.pricing)?.pricing
+  if (!pricing) return <div className="sb-menu-label sb-sub-title">模型</div>
+  const usd = models.some(model => model.pricing?.kind === 'usd-per-mtok')
+  const hasLoad = models.some(model => model.loadPercent !== undefined)
+  return <div className={`sb-model-menu-head${usd ? ' is-usd' : ''}${hasLoad ? ' has-load' : ''}${pinned ? ' has-pin' : ''}`}>
+    <span>模型</span><span className="sb-model-menu-price">{usd ? '输入 / 输出' : '费率'}</span>
+  </div>
+}
+
+export function ModelMenuOption({ model, selected, disabled, onSelect, pinnedModel, onTogglePin, pinPending }: {
   model: ModelDef
   selected: boolean
   disabled?: boolean
   onSelect: (event: ReactMouseEvent<HTMLButtonElement>) => void
   pinnedModel?: string | null
   onTogglePin?: () => void
+  pinPending?: boolean
 }): JSX.Element {
   const unavailable = ['admin_disabled', 'service_down'].includes(model.nikaHealth?.status || '')
   const option = <button type="button" role="option" aria-selected={selected}
-    className={`sb-menu-item sb-sub-opt ${selected ? 'is-sel' : ''}${unavailable ? ' is-nika-unavailable' : ''}`}
+    className={`sb-menu-item sb-sub-opt ${selected ? 'is-sel' : ''}${unavailable ? ' is-nika-unavailable' : ''}${model.pricing ? ' has-pricing' : ''}${model.pricing?.kind === 'usd-per-mtok' ? ' has-usd-pricing' : ''}${model.loadPercent !== undefined ? ' has-load' : ''}`}
     disabled={disabled || unavailable} onClick={onSelect}>
     {model.nikaHealth ? <NikaHealthDot model={model} /> : <span className="sb-sub-radio" aria-hidden />}
     <span className="sb-entry-body"><ModelSourceLabel model={model} /></span>
+    <ModelPricingValue pricing={model.pricing} />
     <LoadBadge percent={model.loadPercent} />
     <UiIcon name="check" size={13} className="sb-sub-check" />
   </button>
   if (!onTogglePin) return option
-  return <div className="nika-model-row">{option}{model.id !== 'nika-auto' && <button type="button"
+  return <div className="nika-model-row">{option}{model.id !== 'nika-auto' ? <button type="button"
     className="sb-menu-item nika-model-pin" role="switch" aria-label={`锁定 ${model.label}`} aria-checked={pinnedModel === model.id}
-    disabled={disabled || model.nikaHealth?.status === 'admin_disabled' && pinnedModel !== model.id} onClick={onTogglePin}>
-    <UiIcon name="lock" size={12} /><span className={`sb-switch${pinnedModel === model.id ? ' on' : ''}`} aria-hidden />
-  </button>}</div>
+    aria-busy={pinPending || undefined} title={pinPending ? pinnedModel === model.id ? '正在解锁模型…' : '正在锁定模型…' : undefined}
+    disabled={disabled || pinPending || model.nikaHealth?.status === 'admin_disabled' && pinnedModel !== model.id} onClick={onTogglePin}>
+    {pinPending ? <span className="si-spinner" aria-hidden /> : <UiIcon name="lock" size={12} />}<span className={`sb-switch${pinnedModel === model.id ? ' on' : ''}`} aria-hidden />
+  </button> : <span className="nika-model-pin-spacer" aria-hidden />}</div>
 }
 
 /**

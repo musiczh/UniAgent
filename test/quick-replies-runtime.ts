@@ -37,7 +37,7 @@ class Rpc extends EventEmitter {
         this.emit('notification', 'turn/completed', { threadId: this.threadId, turn: { id: this.previousTurn, status: 'completed' } })
       }
       const text = params.outputSchema?.properties.replies
-        ? '{"replies":[{"label":"继续","text":"继续实施已确认的方案。"}]}' : '{"title":"实施方案","description":"按任务整体目标推进实施","needsClarification":false}'
+        ? '{"replies":[{"label":"继续","text":"继续实施已确认的方案。"}]}' : '{"title":"实施方案","description":"按任务整体目标推进实施"}'
       this.emit('notification', 'item/completed', { threadId: this.threadId, turnId, item: { type: 'agentMessage', text } })
       this.emit('notification', 'turn/completed', { threadId: this.threadId, turn: { id: turnId, status: 'completed' } })
       this.previousTurn = turnId

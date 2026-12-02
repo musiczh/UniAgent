@@ -23,6 +23,15 @@ try {
   assert.deepEqual((await store.get(id))?.events.map(item => item.state), ['registered','accepted','dispatching','dispatched'])
   assert.equal(await store.run(id.toUpperCase(), 'message', payload, payload.prompt, hooks), results[0])
   assert.equal(starts, 1)
+  const retryableId = randomUUID()
+  await assert.rejects(store.run(retryableId, 'message', payload, payload.prompt, {
+    execute: async () => { throw new Error('agent_not_available') }, existing: async (receipt: any) => receipt.sessionId
+  }), /agent_not_available/)
+  assert.equal((await store.get(retryableId))?.state, 'registered')
+  const switchedPayload = { ...payload, config: { ...payload.config, agentId: 'claude' } }
+  assert.equal(await store.run(retryableId, 'message', switchedPayload, payload.prompt, {
+    execute: async (receipt: any, accept: () => Promise<void>) => { await accept(); return receipt.sessionId }, existing: async (receipt: any) => receipt.sessionId
+  }), (await store.get(retryableId))?.sessionId)
   checks++
 
   for (const failAt of [1, 2, 3, 4]) {

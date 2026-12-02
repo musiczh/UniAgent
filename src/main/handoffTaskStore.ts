@@ -4,7 +4,9 @@ import { readFile } from 'node:fs/promises'
 import { EventEmitter } from 'node:events'
 import type { UAEvent } from '../shared/types.ts'
 import type { HandoffResult } from './handoff.ts'
-import { handoffTaskAction, handoffTaskIdFromResult, handoffTerminalStatus, isHandoffEndEvent } from '../shared/handoffEvents.ts'
+import { handoffPayloadResult, handoffTaskAction, handoffTaskIdFromResult, handoffTerminalStatus } from '../shared/handoffEvents.ts'
+import { isAsyncQuestion } from '../shared/interactionRequests.ts'
+import { isNewTurnReplyExecutionBoundary, joinReplyTexts } from '../shared/turnReplies.ts'
 
 const TERMINAL = new Set(['idle', 'completed', 'error', 'cancelled', 'interrupted', 'archived'])
 const TEXT_FIELDS = ['text', 'output', 'diff'] as const
@@ -33,6 +35,13 @@ interface TaskLog {
   pendingBytes: number
   fields: Map<string, string>
   turn: string
+  /** Explicit final answer id/text when the provider marks one. */
+  finalReplyId?: string
+  finalReply?: string
+  /** Replies since the last real execution boundary; one logical final answer. */
+  trailingReplies: Map<string, string>
+  /** Execution bodies already started in this turn; their late terminal snapshots are not boundaries. */
+  seenExecutions: Set<string>
   timer?: ReturnType<typeof setTimeout>
 }
 
@@ -69,7 +78,8 @@ export class HandoffTaskStore extends EventEmitter {
         ...(callerSessionId ? { callerSessionId } : {}),
         ts: Date.now(), done: false, lastSeq: 0, logBytes: 0, logComplete: false, staleAfterMs: 60_000
       },
-      seq: 0, pending: [], pendingBytes: 0, fields: new Map(), turn: ''
+      seq: 0, pending: [], pendingBytes: 0, fields: new Map(), turn: '',
+      trailingReplies: new Map(), seenExecutions: new Set()
     }
     this.tasks.set(id, task)
     this.append(task, 'status', { status: 'queued' })
@@ -89,9 +99,39 @@ export class HandoffTaskStore extends EventEmitter {
     if (event.type === 'turn_started') {
       task.turn = String(event.payload.turnId || event.seq)
       task.fields.clear()
+      task.finalReplyId = undefined
+      task.finalReply = undefined
+      task.trailingReplies.clear()
+      task.seenExecutions.clear()
+    } else if (event.type === 'user_message' || event.type === 'goal_message') {
+      task.finalReplyId = undefined
+      task.finalReply = undefined
+      task.trailingReplies.clear()
+      // A steer keeps the turn's already started background executions.
+      if (event.payload?.appendedToTurn !== true) task.seenExecutions.clear()
+    } else {
+      const isNewBoundary = isNewTurnReplyExecutionBoundary(event, task.seenExecutions)
+      // Keep the last usable reply while a started execution is still running.
+      if (isNewBoundary && !task.finalReply) task.trailingReplies.clear()
     }
-    if (event.type === 'agent_message' && typeof event.payload.text === 'string') {
-      task.snapshot.text = event.payload.text
+    if (event.type === 'agent_message' && !isAsyncQuestion(event) && event.payload?.kind !== 'plan' &&
+      event.payload?.kind !== 'thinking' && !['failed', 'cancelled'].includes(event.state || '') &&
+      typeof event.payload.text === 'string' && event.payload.text.trim().length > 0) {
+      const key = String(event.payload.messageId ?? event.payload.id ?? event.seq)
+      if (event.payload.phase === 'final_answer') {
+        if (!task.finalReplyId || task.finalReplyId === key) {
+          task.finalReplyId = key
+          task.finalReply = event.payload.text
+          task.snapshot.text = task.finalReply
+        }
+      } else if (!task.finalReply) {
+        if (event.payload.phase !== 'commentary') {
+          task.trailingReplies.set(key, event.payload.text)
+          task.snapshot.text = joinReplyTexts([...task.trailingReplies.values()])
+        } else if (task.trailingReplies.size === 0) {
+          task.snapshot.text = event.payload.text
+        }
+      }
     }
     if (task.snapshot.logError) return
     const payload = { ...event.payload }
@@ -155,20 +195,49 @@ export class HandoffTaskStore extends EventEmitter {
     }
   }
 
-  /** Restore per-task terminal facts without consulting the reusable Session status. */
+  /**
+   * Restore the main-process handoff milestones for a caller session.
+   *
+   * ACP clients never echo the task id (Antigravity completes a successful MCP
+   * call with `content: null`), so deriving ids from tool results dropped every
+   * card for those agents. The per-task status files are the authoritative record
+   * of what this caller dispatched, so replay them instead.
+   */
   async loadCallerEvents(sessionId: string, events: UAEvent[]): Promise<UAEvent[]> {
-    const ids = new Set(events.filter(event => event.type === 'tool_call' &&
-      ['create', 'followup'].includes(handoffTaskAction(event) || '')).map(event => handoffTaskIdFromResult(event.payload.result)).filter(Boolean))
-    for (const event of events) if (isHandoffEndEvent(event)) ids.delete(event.payload.taskId)
-    const saved = await Promise.all([...ids].map(async id => {
-      try {
-        const snapshot: TaskSnapshot = JSON.parse(await readFile(this.paths(id).statusFile, 'utf8'))
-        if (snapshot.done !== true || !handoffTerminalStatus(snapshot.status) || !snapshot.sessionId ||
-          snapshot.callerSessionId && snapshot.callerSessionId !== sessionId) return undefined
-        return this.endEvent(sessionId, { ...snapshot, taskId: id })
-      } catch { return undefined }
-    }))
-    return saved.filter((event): event is UAEvent => !!event)
+    const present = new Set(events.map(event => typeof event.payload?.id === 'string' ? event.payload.id : ''))
+    // A structured MCP tool call (Codex/Claude/DeepSeek) already renders its own
+    // start card from the tool result, so only its terminal fact is restored.
+    // ACP callers have no such call — their cards come from the notices replayed here.
+    const structured = new Set(events.filter(event => event.type === 'tool_call' &&
+      event.payload?.server === 'uniagent' && handoffTaskAction(event))
+      .map(event => handoffTaskIdFromResult(handoffPayloadResult(event.payload))).filter(Boolean))
+    const restored: UAEvent[] = []
+    for (const [id, raw] of await this.savedAsync()) {
+      if (raw.callerSessionId !== sessionId) continue
+      if (typeof raw.sessionId !== 'string' || !raw.sessionId) continue
+      const snapshot = { ...(raw as unknown as TaskSnapshot), taskId: id }
+      const startId = `handoff-start:${id}`
+      if (!present.has(startId) && !structured.has(id)) restored.push(this.startEvent(sessionId, snapshot))
+      if (snapshot.done === true && handoffTerminalStatus(snapshot.status)) {
+        const endId = `handoff-end:${id}`
+        if (!present.has(endId)) restored.push(this.endEvent(sessionId, snapshot))
+      }
+    }
+    return restored
+  }
+
+  private startEvent(sessionId: string, snapshot: TaskSnapshot): UAEvent {
+    const followup = !!snapshot.followupTaskId
+    return {
+      sessionId, seq: 0, ts: snapshot.ts, type: 'system_notice', state: 'success',
+      payload: {
+        id: `handoff-start:${snapshot.taskId}`, kind: 'handoff_start', taskId: snapshot.taskId,
+        targetSessionId: snapshot.sessionId,
+        agentId: snapshot.targetAgent?.id, agentName: snapshot.targetAgent?.name,
+        followup, delivery: followup ? 'delivered' : 'started',
+        ...(typeof snapshot.label === 'string' && snapshot.label ? { prompt: snapshot.label } : {})
+      },
+    }
   }
 
   private endEvent(sessionId: string, snapshot: TaskSnapshot): UAEvent {
@@ -279,6 +348,24 @@ export class HandoffTaskStore extends EventEmitter {
         const snapshot = this.read(join(this.root, name))
         return snapshot ? [[name.slice(0, -5), snapshot] as [string, Record<string, any>]] : []
       })
+    } catch (error) { this.report(error); return [] }
+  }
+
+  /**
+   * Same listing as `saved()`, but read off the main thread's sync path: history
+   * restore may scan a directory that keeps every finished task forever.
+   */
+  private async savedAsync(): Promise<Array<[string, Record<string, any>]>> {
+    try {
+      if (!existsSync(this.root)) return []
+      const names = readdirSync(this.root).filter(name => /^[a-zA-Z0-9_-]{1,160}\.json$/.test(name))
+      const rows = await Promise.all(names.map(async (name): Promise<Array<[string, Record<string, any>]>> => {
+        try {
+          const value = JSON.parse(await readFile(join(this.root, name), 'utf8'))
+          return value && typeof value === 'object' && !Array.isArray(value) ? [[name.slice(0, -5), value]] : []
+        } catch { return [] }
+      }))
+      return rows.flat()
     } catch (error) { this.report(error); return [] }
   }
 

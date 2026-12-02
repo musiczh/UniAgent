@@ -8,15 +8,35 @@ import {
   unlinkSync
 } from 'node:fs'
 import { join } from 'node:path'
+import { open, stat } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { isMainThread, Worker } from 'node:worker_threads'
-import type { UAEvent } from '../shared/types.ts'
+import type { TurnInterruption, UAEvent } from '../shared/types.ts'
+import { sanitizeTurnInterruption } from '../shared/turnInterruption.ts'
 import { interactionRequestKey } from '../shared/interactionRequests'
+import { parseTeamEventPrompt } from '../shared/teamEventPrompt'
 
 interface SessionLogStoreOptions {
   maxFileBytes?: number
   maxEntryBytes?: number
   background?: boolean
+}
+
+export interface RecordedTurnTiming {
+  type: 'user_message' | 'goal_message'
+  textHash: string
+  startedAt: number
+  completedAt: number
+  hasCompletion: boolean
+  toolTimestamps?: Record<string, number>
+  /** Terminal `turn_completed` state, replayed when native history lost it. */
+  completionState?: UAEvent['state']
+  /** Interruption already derived for this turn (`turn_completed.payload.interruption`). */
+  interruption?: TurnInterruption
+  /** Last terminal error of the turn; cleared again when a later reply succeeded. */
+  lastError?: { message: string; detail?: string }
+  /** Abnormal stop reason (quota/token/request limits, refusal). */
+  stopReason?: string
 }
 
 /** Best-effort, rolling JSONL diagnostics kept separately for every session. */
@@ -170,10 +190,155 @@ export class SessionLogStore {
     return [...latest.values()]
   }
 
+  /** Extract per-turn wall-clock bounds and tool start times from main-channel diagnostics. */
+  loadRecordedTurnTimings(sessionId: string, hashText: (text: string) => string): RecordedTurnTiming[] {
+    if (!this.root) return []
+    const turns: RecordedTurnTiming[] = []
+    let current: RecordedTurnTiming | undefined
+    const toolTypes = new Set(['tool_call', 'command_exec', 'file_change'])
+    const activeWorkTypes = new Set(['agent_message', 'tool_call', 'command_exec', 'file_change', 'reasoning'])
+    for (const suffix of ['.1', '']) {
+      const file = this.filePath(sessionId)! + suffix
+      if (!existsSync(file)) continue
+      try {
+        for (const line of readFileSync(file, 'utf8').split('\n')) {
+          if (!line) continue
+          let record: any
+          try { record = JSON.parse(line) } catch { continue }
+          const event: UAEvent | undefined = record?.kind === 'ua_event' && record.data?.channel === 'main'
+            ? record.data.event
+            : undefined
+          if (!event || typeof event.type !== 'string' || typeof event.ts !== 'number' || !Number.isFinite(event.ts) || event.ts <= 0) {
+            continue
+          }
+          if ((event.type === 'user_message' && event.payload?.appendedToTurn !== true) || event.type === 'goal_message') {
+            current = {
+              type: event.type as 'user_message' | 'goal_message',
+              textHash: hashText(String(event.payload?.text || '')),
+              startedAt: event.ts,
+              completedAt: event.ts,
+              hasCompletion: false,
+              toolTimestamps: {}
+            }
+            turns.push(current)
+            continue
+          }
+          if (!current) continue
+          if (event.type === 'user_message' && event.payload?.appendedToTurn === true) {
+            current.hasCompletion = false
+            current.completedAt = Math.max(current.completedAt, event.ts)
+            continue
+          }
+          if (event.type === 'turn_completed' && !event.payload?.recoveryIntermediate) {
+            current.completedAt = Math.max(current.completedAt, event.ts)
+            current.hasCompletion = true
+            if (event.state) current.completionState = event.state
+            const interruption = sanitizeTurnInterruption(event.payload?.interruption)
+            if (interruption) current.interruption = interruption
+            else delete current.interruption
+            const stopReason = typeof event.payload?.stopReason === 'string' ? event.payload.stopReason : ''
+            if (stopReason) current.stopReason = stopReason
+            continue
+          }
+          const isPostCompletion = event.payload?.postCompletion === true
+          // 终态错误/异常 stopReason 也要从老日志回溯出来，供重启恢复还原中断原因。
+          if (!isPostCompletion && event.type === 'error' && !event.payload?.recoveryIntermediate) {
+            current.lastError = {
+              message: typeof event.payload?.message === 'string' ? event.payload.message : '',
+              ...(typeof event.payload?.detail === 'string' ? { detail: event.payload.detail } : {})
+            }
+          } else if (!isPostCompletion && event.type === 'agent_message' &&
+            typeof event.payload?.text === 'string' && event.payload.text.trim()) {
+            // 错误之后又产出了正文，说明它不是本回合的终态错误。
+            delete current.lastError
+          }
+          if (!isPostCompletion && current.stopReason === undefined && event.type === 'system_notice' &&
+            typeof event.payload?.stopReason === 'string') {
+            current.stopReason = event.payload.stopReason
+          }
+          if (!current.hasCompletion) {
+            if (!(event.type === 'system_notice' && isPostCompletion)) {
+              current.completedAt = Math.max(current.completedAt, event.ts)
+            }
+            if (toolTypes.has(event.type) && typeof event.payload?.id === 'string' && event.payload.id && event.ts >= current.startedAt) {
+              const existing = current.toolTimestamps![event.payload.id]
+              if (existing === undefined || event.ts < existing) {
+                current.toolTimestamps![event.payload.id] = event.ts
+              }
+            }
+          } else if (activeWorkTypes.has(event.type) && !isPostCompletion) {
+            current.completedAt = Math.max(current.completedAt, event.ts)
+            if (toolTypes.has(event.type) && typeof event.payload?.id === 'string' && event.payload.id && event.ts >= current.startedAt) {
+              const existing = current.toolTimestamps![event.payload.id]
+              if (existing === undefined || event.ts < existing) {
+                current.toolTimestamps![event.payload.id] = event.ts
+              }
+            }
+          }
+        }
+      } catch { /* Missing or unreadable diagnostic logs must not block history loading. */ }
+    }
+    return turns
+  }
+
+  /**
+   * Team delivery receipts for crash reconciliation: only acknowledged team
+   * deliveries and persisted `team_event` notices count. A bare `user_message`
+   * is written before the turn actually starts and must never prove delivery.
+   * Reads are local, async and bounded so startup recovery never blocks on
+   * native history hydration or an ACP CLI.
+   */
+  async loadAcceptedTeamDeliveryEventIds(sessionId: string): Promise<Set<string>> {
+    const ids = new Set<string>()
+    const file = this.filePath(sessionId)
+    if (!this.root || !file) return ids
+    const tailBytes = Math.max(this.maxFileBytes, 64 * 1024)
+    for (const suffix of ['.1', '']) {
+      const path = file + suffix
+      try {
+        const info = await stat(path)
+        if (!info.isFile()) continue
+        const start = Math.max(0, info.size - tailBytes)
+        const length = info.size - start
+        if (length <= 0) continue
+        const handle = await open(path, 'r')
+        try {
+          const buffer = Buffer.allocUnsafe(length)
+          let offset = 0
+          while (offset < length) {
+            const { bytesRead } = await handle.read(buffer, offset, length - offset, start + offset)
+            if (bytesRead <= 0) break
+            offset += bytesRead
+          }
+          let text = buffer.subarray(0, offset).toString('utf8')
+          if (start > 0) {
+            const newline = text.indexOf('\n')
+            text = newline >= 0 ? text.slice(newline + 1) : ''
+          }
+          for (const line of text.split('\n')) {
+            if (!line || (!line.includes('team_delivery_accepted') && !line.includes('"team_event"'))) continue
+            let record: any
+            try { record = JSON.parse(line) } catch { continue }
+            if (record?.kind === 'team_delivery_accepted' && Array.isArray(record.data?.eventIds)) {
+              for (const eventId of record.data.eventIds) if (typeof eventId === 'string' && eventId) ids.add(eventId)
+              continue
+            }
+            const event = record?.kind === 'ua_event' && record.data?.channel === 'main' ? record.data.event : undefined
+            if (event?.type !== 'system_notice' || event.payload?.kind !== 'team_event') continue
+            const parsed = parseTeamEventPrompt(event.payload?.text)
+            if (parsed.kind !== 'parsed') continue
+            for (const item of parsed.payload.events || []) if (item.eventId) ids.add(item.eventId)
+          }
+        } finally { await handle.close().catch(() => undefined) }
+      } catch { /* A missing or unreadable diagnostic file must not block recovery. */ }
+    }
+    return ids
+  }
+
   private serialize(sessionId: string, kind: string, data: unknown): string {
     const record = { ts: new Date().toISOString(), sessionId, kind, data }
     const full = safeJson(record)
-    if (isReplyCheckpoint(kind, data) ||
+    if (isReplyCheckpoint(kind, data) || kind === 'team_delivery_accepted' ||
       (kind === 'ua_event' && (data as any)?.channel === 'main' &&
         replayCheckpointKey((data as any)?.event))) return full
     if (Buffer.byteLength(full) <= this.maxEntryBytes) return full

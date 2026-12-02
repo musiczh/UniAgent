@@ -17,8 +17,8 @@ import {
 import { inspectGrokInventory, type GrokInventoryOptions } from '../grokInventory.ts'
 import { qoderConfigRoot } from '../qoderPaths.ts'
 
-type FileInventoryAgentId = 'codex' | 'traex' | 'claude' | 'qoder'
-const AGENTS: FileInventoryAgentId[] = ['codex', 'traex', 'claude', 'qoder']
+type FileInventoryAgentId = 'codex' | 'traex' | 'claude' | 'qoder' | 'antigravity'
+const AGENTS: FileInventoryAgentId[] = ['codex', 'traex', 'claude', 'qoder', 'antigravity']
 async function qoderSharesSkills(home: string): Promise<boolean> {
   try {
     const root = qoderConfigRoot('cn', home)
@@ -40,10 +40,11 @@ const BUILTIN_TOOLS = [
 const digest = (value: string): string => createHash('sha256').update(value).digest('hex')
 const itemId = (agentId: CapabilityAgentId, scope: string, kind: string, identity: string): string =>
   `${agentId}:${scope}:${kind}:${digest(identity).slice(0, 24)}`
-export const managedInventoryId = (agentId: 'codex' | 'traex' | 'qoder', canonicalId: string): string =>
+export const managedInventoryId = (agentId: 'codex' | 'traex' | 'qoder' | 'antigravity', canonicalId: string): string =>
   itemId(agentId, 'agent', 'managed', canonicalId)
 
 function roots(agentId: FileInventoryAgentId, home: string): { root: string; skills: string } {
+  if (agentId === 'antigravity') return providerPaths(agentId, home)
   if (agentId === 'qoder') { const root = qoderConfigRoot('cn', home); return { root, skills: join(root, 'skills') } }
   if (agentId === 'codex') return { root: join(home, '.codex'), skills: join(home, '.codex/skills') }
   if (agentId === 'traex') return { root: join(home, '.trae'), skills: join(home, '.trae/skills') }
@@ -230,7 +231,7 @@ export async function listCapabilityInventories(
       items.push(...system.map(value => ({ ...discoveryItem(agentId, value), scope: 'builtin' as const,
         owner: 'system' as const, manageable: false, removal: undefined, readOnlyReason: 'Codex 内置技能，由 Agent 安装和更新维护。' })))
     }
-    items = [...items, ...(agentId === 'qoder' ? [] : plugins.get(agentId) || []).map(pluginItem), ...builtinItems(agentId)]
+    items = [...items, ...(agentId === 'qoder' || agentId === 'antigravity' ? [] : plugins.get(agentId) || []).map(pluginItem), ...builtinItems(agentId)]
     const identityParts = items.map(revisionIdentity).sort()
     inventories.push({ agentId, available, writable: layoutWritable || items.some(item => item.manageable), status,
       ...(issueCode ? { issueCode } : {}), revision: digest([...revisionParts, ...identityParts].sort().join('\0')), items })
@@ -262,7 +263,7 @@ async function skillFolderIndex(home: string, availableAgents: readonly string[]
         index.set(managedInventoryId(agentId, entry.id), { folder: entry.privateRef, manifest: join(entry.privateRef, 'SKILL.md'), kind: 'skill', name: entry.name })
       }
     }
-    for (const plugin of agentId === 'qoder' ? [] : await discoverInstalledPlugins(agentId, home)) {
+    for (const plugin of agentId === 'qoder' || agentId === 'antigravity' ? [] : await discoverInstalledPlugins(agentId, home)) {
       if (plugin.installedDir && plugin.manifestPath) index.set(capabilityPluginInventoryId(plugin.agentId, plugin.pluginId), {
         folder: plugin.installedDir, manifest: plugin.manifestPath, kind: 'plugin', name: plugin.displayName || plugin.name
       })

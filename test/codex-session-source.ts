@@ -88,4 +88,61 @@ try {
   runner.dispose()
   configureCodexAppServerArgsProvider()
 }
+
+for (const resumed of [false, true]) {
+  for (const outcome of ['success', 'nested-success', 'wrong-model', 'wrong-provider', 'missing-model', 'missing-provider', 'rejected', 'network'] as const) {
+    const transport = new class extends Transport {
+      override async request<T>(method: string, params: any): Promise<T> {
+        const result: any = await super.request(method, params)
+        if (method === 'thread/start' || method === 'thread/resume') {
+          if (outcome === 'nested-success') {
+            result.thread.model = result.model
+            result.thread.modelProvider = result.modelProvider
+            delete result.model; delete result.modelProvider
+          }
+          if (outcome === 'wrong-model') result.model = 'gpt-other'
+          if (outcome === 'wrong-provider') result.modelProvider = 'another-provider'
+          if (outcome === 'missing-model') delete result.model
+          if (outcome === 'missing-provider') delete result.modelProvider
+        }
+        if (method === 'turn/start' && outcome === 'rejected') throw new Error('model_not_found: gpt-6.2-sol')
+        if (method === 'turn/start' && outcome === 'network') throw new Error('network timeout')
+        return result as T
+      }
+    }()
+    const config: SessionConfig = { agentId: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh', modelSource: { kind: 'native' }, permissionMode: 'read-only', workdir: '/repo' }
+    const runner = new AppServerRunner(`unlisted-${resumed}-${outcome}`, { n: 0 }, agent, config,
+      resumed ? 'existing-thread' : undefined, undefined, () => transport)
+    const events: Array<{ type: string; payload?: any }> = []
+    const finished: Array<{ failed?: boolean }> = []
+    runner.on('event', event => events.push(event))
+    runner.on('done', done => finished.push(done))
+    try {
+      await runner.startTurn('继续原模型任务')
+      const connection = transport.requests.find(request => request.method === (resumed ? 'thread/resume' : 'thread/start'))!
+      assert.equal(connection.params.model, 'gpt-6.2-sol')
+      assert.equal(connection.params.modelProvider, 'user-native-provider')
+      const turns = transport.requests.filter(request => request.method === 'turn/start')
+      if (['wrong-model', 'wrong-provider', 'missing-model', 'missing-provider'].includes(outcome)) {
+        assert.equal(turns.length, 0, 'a mismatched or unconfirmed model must not receive the user prompt')
+        assert.match(events.find(event => event.type === 'error')?.payload?.message || '', /Codex 未应用所选模型或来源/)
+      } else {
+        assert.equal(turns.length, 1)
+        assert.equal(turns[0].params.model, 'gpt-6.2-sol')
+        assert.equal(turns[0].params.effort, 'xhigh')
+        if (outcome === 'success' || outcome === 'nested-success') {
+          assert.equal(finished.length, 0, 'accepting a turn is not successful completion')
+          transport.emit('notification', 'turn/completed', { threadId: runner.nativeThreadId(), turn: { id: 'turn', status: 'completed' } })
+        } else {
+          assert.match(events.find(event => event.type === 'error')?.payload?.message || '',
+            outcome === 'rejected' ? /model_not_found: gpt-6.2-sol/ : /network timeout/)
+        }
+      }
+      assert.equal(finished.length, 1)
+      assert.equal(finished[0].failed, outcome === 'success' || outcome === 'nested-success' ? undefined : true)
+      assert.equal(config.model, 'gpt-6.2-sol', 'runtime failures preserve the requested model')
+      assert.equal(config.effort, 'xhigh')
+    } finally { runner.dispose() }
+  }
+}
 console.log('codex session source: resume/fork isolation and runtime snapshots passed')

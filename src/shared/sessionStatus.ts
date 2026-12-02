@@ -10,6 +10,33 @@ export function isSessionBusy(status?: string): boolean {
     status === 'cancelling' || status === 'waiting_members'
 }
 
+/**
+ * Queued input only keeps a task running while the host can still dispatch it by itself.
+ * The queue is deliberately retained when a dispatch preparation fails, when the provider
+ * receipt is unknown, or when ZCode rejected or suspended the delivery: those entries wait
+ * for a human, so the session's real failure must stay visible instead of looking busy.
+ */
+export function hasAutoResumablePendingQueue(session: Session | undefined, status: string = session?.status || ''): boolean {
+  if (!session) return false
+  if (['error', 'interrupted', 'cancelled', 'archived'].includes(status)) return false
+  if (session.config.agentId === 'zcode' && session.zcodeState?.suspendedAfterStop) return false
+  const head = session.pendingQueue?.[0]
+  if (!head || head.state !== 'pending') return false
+  if (head.deliveryUncertain) return false
+  if (session.taskRegistration?.delivery === 'unknown' && head.id === session.taskRegistration.inputId) return false
+  if (session.config.agentId === 'zcode') {
+    const receipt = session.zcodeState?.deliveries.filter(record => record.queueItemId === head.id).at(-1)
+    if (receipt?.phase === 'failed' && !receipt.retryRequested) return false
+  }
+  return true
+}
+
+export function teamCanArchive(p: TeamProject): boolean {
+  return !p.archivedAt && !['initializing', 'running', 'stopping'].includes(p.status)
+    && !p.interactions.some(i => i.runId === p.runId && i.state === 'pending')
+    && (p.status === 'interrupted' || !p.assignments.some(a => a.runId === p.runId && ['queued', 'running', 'blocked', 'cancelling'].includes(a.status)))
+}
+
 /** One display state for the sidebar, timer, transcript and stop action. */
 export function sessionActivityStatus(session: Session, project?: TeamProject, sessions: readonly Session[] = []): SessionActivityStatus {
   const native = session.status

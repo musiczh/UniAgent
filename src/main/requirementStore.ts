@@ -19,6 +19,13 @@ import { requirementOwnerByUsage } from '../shared/requirementOwnership'
 import { initializeRequirement, publishRequirement, requirementContext, requirementSnapshot, requirementSync, requirementWrite, saveRequirementSync, readRequirementOverview, readingSources, readRequirementReading, saveRequirementReading, readingFailure, RequirementValidationError, type RequirementValidationIssue, type RequirementAccess } from './requirementSpace'
 
 const statusLabels = { active: '进行中', done: '已完成', archived: '已归档' }
+
+export function shouldRecoverRequirementSession(
+  session: Pick<import('../shared/types').Session, 'archived' | 'config'>,
+  requirement: Pick<Requirement, 'status'> | undefined
+): boolean {
+  return !!session.config.requirementId && !session.archived && !!requirement && requirement.status !== 'archived'
+}
 const digest = (text: string): string => createHash('sha256').update(text).digest('hex')
 export const sourceEventId = (event: UAEvent): string => digest(JSON.stringify([event.sessionId, event.type,
   stripAssistantContext(String(event.payload.displayText || event.payload.text || event.payload.output || ''))]))
@@ -184,7 +191,16 @@ export class RequirementStore {
     if (validate) this.require(r.id)
     return { ...next, requirementDir: r.dir, requirementDocPath: r.docPath, requirementName: r.name }
   }
-  migrateProjectBindings(sessions: Pick<import('../shared/types').Session, 'id' | 'config'>[], projectIds: ReadonlySet<string>): Promise<void> {
+  /**
+   * Legacy ownership migration. Requirements inferred to belong to an archived
+   * project are archived in the same write, so a migration can never leave an
+   * active requirement inside an archived project.
+   */
+  migrateProjectBindings(
+    sessions: Pick<import('../shared/types').Session, 'id' | 'config'>[],
+    projectIds: ReadonlySet<string>,
+    archivedProjectIds: ReadonlySet<string> | (() => ReadonlySet<string>) = new Set()
+  ): Promise<void> {
     return this.serial('index', async () => {
       const original = await readFile(this.index, 'utf8')
       const rows = this.parseIndex(original)
@@ -199,15 +215,23 @@ export class RequirementStore {
         if (group) group.push(session)
         else byRequirement.set(id, [session])
       }
-      const next = rows.map(row => row.ownershipVersion === 1 ? row : {
-        ...row, projectId: requirementOwnerByUsage(row, byRequirement.get(row.id) || [], projectIds), ownershipVersion: 1 as const
+      const liveArchived = typeof archivedProjectIds === 'function' ? archivedProjectIds() : archivedProjectIds
+      const next = rows.map(row => {
+        if (row.ownershipVersion === 1) return row
+        const projectId = requirementOwnerByUsage(row, byRequirement.get(row.id) || [], projectIds)
+        const archived = !!projectId && liveArchived.has(projectId) && row.status !== 'archived'
+        return {
+          ...row, projectId, ownershipVersion: 1 as const,
+          ...(archived ? { status: 'archived' as const, updatedAt: Date.now() } : {})
+        }
       })
       await requirementWrite(this.home, 'requirements.json', JSON.stringify(next, null, 2))
-      this.changed()
+      this.notifyChanged()
     })
   }
-  create(input: RequirementInput): Promise<Requirement> {
+  create(input: RequirementInput, validateInLock?: () => void): Promise<Requirement> {
     return this.serial('index', async () => {
+      validateInLock?.()
       const rows = this.list()
       const seed = safeName(input?.name)
       let name = seed, n = 2
@@ -255,11 +279,12 @@ export class RequirementStore {
       this.changed();return r
     })
   }
-  async update(id: string, patch: RequirementPatch, beforeRename?: () => void): Promise<Requirement> {
+  async update(id: string, patch: RequirementPatch, beforeRename?: () => void, validateInLock?: (old: Requirement) => void): Promise<Requirement> {
     if (this.renaming.has(id)) throw new Error('需求正在改名，请稍后重试')
     if (patch.name !== undefined) this.renaming.add(id)
     try { return await this.serial(id, () => this.serial('index', async () => {
       const old = this.require(id)
+      validateInLock?.(old)
       if (patch.projectId !== undefined && (typeof patch.projectId !== 'string' || !patch.projectId)) throw new Error('请选择有效空间')
       if (patch.name === undefined && patch.status === undefined && patch.projectId !== undefined) {
         const next: Requirement = { ...old, projectId: patch.projectId, ownershipVersion: 1, updatedAt: Date.now() }
@@ -306,20 +331,79 @@ export class RequirementStore {
       }
     })
   }
+  /**
+   * Cascade-archive every active requirement owned by a project. Runs regardless
+   * of the requirements switch: archived projects must not keep writable
+   * requirements merely because the feature was temporarily disabled.
+   */
+  archiveByProject(projectId: string): Promise<string[]> {
+    return this.archiveByProjects([projectId])
+  }
+  /**
+   * Idempotent batch cascade used by archiving and by cross-restart reconciliation.
+   * Accepts a lazy resolver so callers can re-check live project archive state
+   * inside the index lock. Tags post-commit cleanup failures with `committed=true`
+   * so outer transactions never roll back already-durable writes.
+   */
+  async archiveByProjects(projectIds: Iterable<string> | (() => Iterable<string>)): Promise<string[]> {
+    let committed = false
+    try {
+      return await this.serial('index', () => {
+        const scope = new Set(typeof projectIds === 'function' ? projectIds() : projectIds)
+        if (!scope.size) {
+          committed = true
+          return []
+        }
+        const archivedIds: string[] = []
+        const rows = this.list().map(r => {
+          if (!r.projectId || !scope.has(r.projectId) || r.status === 'archived') return r
+          archivedIds.push(r.id)
+          return { ...r, status: 'archived' as const, updatedAt: Date.now() }
+        })
+        if (archivedIds.length) {
+          atomicWrite(this.index, JSON.stringify(rows, null, 2))
+          committed = true
+          this.notifyChanged()
+        } else {
+          committed = true
+        }
+        return archivedIds
+      })
+    } catch (error) {
+      if (committed && error && typeof error === 'object') {
+        Object.defineProperty(error, 'committed', { value: true, configurable: true })
+      }
+      throw error
+    }
+  }
+  /** Notifications are best-effort: a committed index write must never roll back. */
+  private notifyChanged(): void {
+    try { this.changed() } catch { /* publisher failed after the write was committed */ }
+  }
   private contextAccess: { events?: (sessionId: string) => Promise<UAEvent[]>; requirementId?: (sessionId: string) => string | undefined; isTeam?: (sessionId: string) => boolean; isDelegated?: (sessionId: string) => boolean; workdir?: (sessionId: string) => string | undefined } = {}
   private pendingReads = new Map<string, { throughSeq: number; offset: number }>()
   configureContext(access: typeof this.contextAccess): void { this.contextAccess = access }
-  async recoverSession(id: string, sessionId: string): Promise<boolean> {
+  async recoverSession(id: string, sessionId: string, options?: { sessionUpdatedAt?: number; force?: boolean }): Promise<boolean> {
     if (!this.contextAccess.events || this.contextAccess.requirementId?.(sessionId) !== id) throw new Error('原会话资料不可用')
+    if (!options?.force && typeof options?.sessionUpdatedAt === 'number') {
+      const r = this.get(id)
+      if (!r || r.status === 'archived') return false
+      const sync = await requirementSync(r)
+      const cursor = sync.sessions[sessionId]
+      if (cursor && cursor.completedSeq === cursor.throughSeq &&
+        typeof cursor.syncedUpdatedAt === 'number' && cursor.syncedUpdatedAt >= options.sessionUpdatedAt) {
+        return false
+      }
+    }
     const events = await this.contextAccess.events(sessionId)
     if (this.contextAccess.requirementId?.(sessionId) !== id) return false
     const input = events.findLast(event => ['user_message', 'goal_message'].includes(event.type) || event.type === 'system_notice' && event.payload.kind === 'team_event')
     if (!input) return false
     const origin = this.contextAccess.isTeam?.(sessionId) || input.payload.source === 'mcp' || this.contextAccess.isDelegated?.(sessionId) && !input.payload.source ? 'team' : 'user'
-    await this.recordInput(id, input, origin)
+    const inputAdvanced = await this.recordInput(id, input, origin, undefined, options?.sessionUpdatedAt)
     const end = events.findLast(event => event.type === 'turn_completed' && event.seq > input.seq)
-    if (end) await this.finishTurn(id, end)
-    return true
+    const turnAdvanced = end ? await this.finishTurn(id, end, options?.sessionUpdatedAt) : false
+    return inputAdvanced || turnAdvanced
   }
   invalidateKnowledge(id: string, projectId?: string): Promise<void> {
     return this.serial(id, async () => {
@@ -463,7 +547,7 @@ export class RequirementStore {
         source.eventId = sourceEventId(event)
         return source.kind === 'agent' ? 'reference' : source.kind
   }
-  recordInput(id: string, event: UAEvent, origin: 'user' | 'team' = 'user', projectId?: string): Promise<void> {
+  recordInput(id: string, event: UAEvent, origin: 'user' | 'team' = 'user', projectId?: string, sessionUpdatedAt?: number): Promise<boolean> {
     return this.serial(id, async () => {
       let r = this.require(id)
       if (projectId && !r.projectId) r = await this.serial('index', async () => {
@@ -474,24 +558,46 @@ export class RequirementStore {
         this.changed()
         return next
       })
-      if (!await requirementSnapshot(r)) return
+      if (!await requirementSnapshot(r)) return false
       const sync = await requirementSync(r)
       const old = sync.sessions[event.sessionId]
-      if (old && old.throughSeq >= event.seq) return
-      sync.sessions[event.sessionId] = { throughSeq: event.seq, completedSeq: old?.completedSeq ?? -1, processedSeq: old?.processedSeq ?? -1, processedOffset: old?.processedOffset ?? 0, origin, status: 'pending' }
+      const nextSyncedAt = typeof sessionUpdatedAt === 'number' && Number.isFinite(sessionUpdatedAt)
+        ? Math.max(old?.syncedUpdatedAt ?? 0, sessionUpdatedAt)
+        : old?.syncedUpdatedAt
+      if (old && old.throughSeq >= event.seq) {
+        if (nextSyncedAt !== undefined && old.completedSeq === old.throughSeq && nextSyncedAt > (old.syncedUpdatedAt ?? -1)) {
+          old.syncedUpdatedAt = nextSyncedAt
+          await saveRequirementSync(r, sync)
+        }
+        return false
+      }
+      sync.sessions[event.sessionId] = {
+        throughSeq: event.seq,
+        completedSeq: old?.completedSeq ?? -1,
+        processedSeq: old?.processedSeq ?? -1,
+        processedOffset: old?.processedOffset ?? 0,
+        origin,
+        status: 'pending',
+        ...(nextSyncedAt !== undefined ? { syncedUpdatedAt: nextSyncedAt } : {})
+      }
       await saveRequirementSync(r, sync)
+      return true
     })
   }
-  finishTurn(id: string, event: UAEvent): Promise<void> {
+  finishTurn(id: string, event: UAEvent, sessionUpdatedAt?: number): Promise<boolean> {
     return this.serial(id, async () => {
       const r = this.require(id)
-      if (!await requirementSnapshot(r)) return
+      if (!await requirementSnapshot(r)) return false
       const sync = await requirementSync(r), cursor = sync.sessions[event.sessionId]
-      if (!cursor || event.seq <= cursor.throughSeq) return
+      if (!cursor || event.seq <= cursor.throughSeq) return false
       cursor.throughSeq = event.seq
       cursor.completedSeq = event.seq
       cursor.status = event.state === 'success' ? 'pending' : 'interrupted'
+      if (typeof sessionUpdatedAt === 'number' && Number.isFinite(sessionUpdatedAt)) {
+        cursor.syncedUpdatedAt = Math.max(cursor.syncedUpdatedAt ?? 0, sessionUpdatedAt)
+      }
       await saveRequirementSync(r, sync)
+      return true
     })
   }
   private serial<T>(id: string, operation: () => T | Promise<T>): Promise<T> {

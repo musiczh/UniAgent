@@ -76,6 +76,11 @@ const revisionHash = (parts: Array<string | Buffer>): string => {
 }
 
 export function providerPaths(id: CapabilityProviderId, home: string): ProviderPaths {
+  if (id === 'antigravity') {
+    const root = join(home, '.gemini')
+    return { root, skills: join(root, 'config/skills'), config: join(root, 'config/mcp_config.json'),
+      memories: [], agents: join(root, 'AGENTS.md'), layoutKnown: existsSync(root) }
+  }
   if (id === 'qoder') {
     const root = qoderConfigRoot('cn', home)
     return { root, skills: join(root, 'skills'), config: join(root, 'settings.json'), memories: MEMORY_NAMES.map(name => join(root, name)), agents: join(root, 'AGENTS.md'), layoutKnown: existsSync(root) }
@@ -536,7 +541,7 @@ export async function discoverProvider(id: CapabilityProviderId, home: string): 
     }
   }
 
-  const configResult = id === 'qoder' && !existsSync(paths.config) ? { ok: true as const, text: '{}' } : await safeRegularFile(paths.config, home, 'unsafe_config_path')
+  const configResult = (id === 'qoder' || id === 'antigravity') && !existsSync(paths.config) ? { ok: true as const, text: '{}' } : await safeRegularFile(paths.config, home, 'unsafe_config_path')
   if (!configResult.ok) {
     layoutKnown = false
     items.push(invalidItem('mcp:__invalid_config__', 'mcp', 'MCP 配置', configResult.issue, paths.config))
@@ -550,10 +555,10 @@ export async function discoverProvider(id: CapabilityProviderId, home: string): 
       for (const server of parseMcpBlocks(configResult.text)) {
         items.push({
           id: capabilityId('mcp', server.privateKey), kind: 'mcp', name: server.name, owner: 'user',
-          fingerprint: semanticHash(server.body), compatible: id !== 'qoder' || !['sse', 'ws'].includes(String(server.value.type)), privateRef: paths.config, privateKey: server.privateKey, secretShape: server.secretShape
+          fingerprint: semanticHash(server.body), compatible: !['qoder', 'antigravity'].includes(id) || !['sse', 'ws'].includes(String(server.value.type)), privateRef: paths.config, privateKey: server.privateKey, secretShape: server.secretShape
         })
       }
-      for (const key of ['model', 'model_reasoning_effort']) {
+      for (const key of id === 'antigravity' ? [] : ['model', 'model_reasoning_effort']) {
         const value = rootPreference(config, key)
         if (value !== undefined) items.push({
           id: `preference:${key}`, kind: 'global-preference', name: key, owner: 'user',
@@ -610,6 +615,14 @@ export async function discoverProvider(id: CapabilityProviderId, home: string): 
 
   for (const path of new Set([paths.skills, paths.config, ...paths.memories, paths.agents, shared])) {
     if (!existsSync(path) || isTransactionArtifact(path)) continue
+    if (id === 'antigravity' && path === paths.skills) {
+      // The first sync may create an empty native Skills directory for staging.
+      // Its safe empty state is equivalent to absence; real entries still affect the revision.
+      try {
+        await assertSafePathChain(path, home)
+        if (!(await readdir(path)).some(name => !isTransactionArtifact(join(path, name)))) continue
+      } catch { revisionParts.push('path-state-invalid'); continue }
+    }
     try { revisionParts.push('path-state', await pathState(path, home)) } catch { revisionParts.push('path-state-invalid') }
   }
 

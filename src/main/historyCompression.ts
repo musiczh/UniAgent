@@ -90,7 +90,7 @@ let decoderNodePromise: Promise<string> | undefined
  * the API, so the ledger decoder runs in the Node that DeepSeek itself requires:
  * the app-private runtime when one was installed, otherwise the user's `node`.
  */
-function decoderNode(): Promise<string> {
+function decoderNode(userData = resolveUserDataHome()): Promise<string> {
   decoderNodePromise ??= (async () => {
     const override = process.env.UNIAGENT_TOKEN_NODE_BIN
     if (override) {
@@ -99,7 +99,7 @@ function decoderNode(): Promise<string> {
     }
     const candidates: string[] = []
     try {
-      const bin = privateNodeBin(join(resolveUserDataHome(), 'deepseek'))
+      const bin = privateNodeBin(join(userData, 'deepseek'))
       if (bin) candidates.push(join(bin, process.platform === 'win32' ? 'node.exe' : 'node'))
     } catch { /* a damaged private-runtime record must not break the stats panel */ }
     candidates.push('node')
@@ -226,9 +226,9 @@ export interface RolloutDecodeRequest { src: string; dst: string; error: string 
  * process per rollout dominates a cold full-history scan (1382 files here);
  * batching keeps that scan to seconds instead of minutes.
  */
-export async function decodeRolloutBatch(jobs: RolloutDecodeRequest[]): Promise<void> {
+export async function decodeRolloutBatch(jobs: RolloutDecodeRequest[], userData?: string): Promise<void> {
   if (!jobs.length) return
-  const command = await decoderNode()
+  const command = await decoderNode(userData)
   const child = spawn(command, ['-e', ZSTD_BATCH_DECODE_SCRIPT], {
     stdio: ['pipe', 'ignore', 'pipe'],
     timeout: 300_000

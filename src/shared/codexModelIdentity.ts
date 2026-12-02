@@ -1,4 +1,4 @@
-import type { CodexModelSourceRef, SessionConfig } from './types'
+import type { AgentDef, CodexModelSourceRef, SessionConfig } from './types'
 
 const PREFIX = 'uniagent-model:'
 
@@ -20,6 +20,17 @@ export function parseCodexModelKey(key: string): { model: string; source: CodexM
 
 export function codexWireModel(config: Pick<SessionConfig, 'model'>): string | undefined {
   return config.model ? parseCodexModelKey(config.model)?.model ?? config.model : undefined
+}
+
+/** Codex accepts native model IDs that its discovery catalog may omit. */
+export function isUnlistedCodexNativeModel(
+  agent: Pick<AgentDef, 'adapter' | 'models'>,
+  config: Pick<SessionConfig, 'model' | 'modelSource'>
+): boolean {
+  return agent.adapter === 'codex' && !!config.model &&
+    !config.model.startsWith(PREFIX) && !config.model.startsWith('ferry-') &&
+    (!config.modelSource || config.modelSource.kind === 'native') &&
+    !agent.models.some(model => model.id === config.model)
 }
 
 export function codexSessionProvider(source?: CodexModelSourceRef): string | undefined {

@@ -56,7 +56,7 @@ export async function renderEventStream(events, status, sessionId, { setup = '',
         }))
       } }, rendererRuntimePlugin(directory)]
     })
-    await writeFile(join(directory, 'index.html'), '<link rel="stylesheet" href="renderer.css"><div id="root"></div><div id="dock"></div><script src="renderer.js"></script>')
+    await writeFile(join(directory, 'index.html'), '<meta charset="UTF-8"><link rel="stylesheet" href="renderer.css"><div id="root"></div><div id="dock"></div><script src="renderer.js"></script>')
     await writeFile(join(directory, 'main.cjs'), `const {app,BrowserWindow}=require('electron');
       const fs=require('node:fs'); app.setPath('userData', ${JSON.stringify(join(directory, 'user-data'))});
       app.disableHardwareAcceleration();

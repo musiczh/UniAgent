@@ -47,16 +47,24 @@ export class WorktreeArchiveRuntime {
   }
   close(): void { this.closed = true; for (const request of this.requests.values()) this.cancel(request) }
 
-  async prepare(session: Session): Promise<ArchivePermit | undefined> {
-    if (this.closed) throw new Error(ARCHIVE_CANCELLED)
+  async prepare(session: Session, signal?: AbortSignal): Promise<ArchivePermit | undefined> {
+    if (this.closed || signal?.aborted) throw new Error(ARCHIVE_CANCELLED)
     const trees = this.related(session).filter(s => s.config.worktree)
     if (!trees.length) return
     if (this.requests.has(session.id)) throw new Error('该任务已有归档检查，请先处理当前提醒')
-    let resolve!: Request['resolve'], reject!: Request['reject']
-    const promise = new Promise<ArchivePermit>((yes, no) => { resolve = yes; reject = no })
+    let resolve!: Request['resolve'], reject!: Request['reject'], onAbort: (() => void) | undefined
+    const cleanup = () => { if (signal && onAbort) signal.removeEventListener('abort', onAbort) }
+    const promise = new Promise<ArchivePermit>((yes, no) => {
+      resolve = permit => { cleanup(); yes(permit) }
+      reject = error => { cleanup(); no(error) }
+    })
     const request: Request = { session, resolve, reject, controller: new AbortController(),
       view: { id: randomUUID(), taskId: session.id, title: session.title, version: 0, phase: 'checking', checks: [] } }
     this.requests.set(session.id, request)
+    if (signal) {
+      onAbort = () => this.cancel(request)
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
     void this.inspect(request)
     return promise
   }

@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
-import { parseAssistantConversationSelection, resolveAssistantConversationConfig } from '../src/shared/assistantConversation'
-import type { AssistantConversationSelection } from '../src/shared/assistantConversation'
+import {
+  applyAssistantAppStartRuntimeConfig,
+  parseAssistantAppStartInput,
+  parseAssistantConversationSelection,
+  resolveAssistantAppStartConfig,
+  resolveAssistantConversationConfig
+} from '../src/shared/assistantConversation'
+import type { AssistantAppStartSelection, AssistantConversationSelection } from '../src/shared/assistantConversation'
 import type { PersonalAssistant } from '../src/shared/assistant'
 import type { AgentDef, AgentPref } from '../src/shared/types'
 
@@ -9,7 +15,7 @@ const agent: AgentDef = { id: 'codex', name: 'Codex', adapter: 'codex', bin: '',
   lifecycle: { availability: 'available', auth: 'authenticated', health: 'healthy' }, defaultModel: 'b',
   capabilities: { startupSystemPrompt: true, modelSelect: true, reasoningEffort: true, permissionModes: [{ id: 'ask', label: '询问', hint: '' }] },
   models: [{ id: 'a', label: 'A', efforts: ['low', 'xhigh'], defaultEffort: 'low', modelSource: { kind: 'native' } },
-    { id: 'b', label: 'B', efforts: ['low', 'high'], defaultEffort: 'high' }] }
+    { id: 'b', label: 'B', efforts: ['low', 'high'], defaultEffort: 'high', supportsFast: true }] }
 const pref: AgentPref = { defaultModel: 'b', defaultEffort: 'xhigh', model: 'b', effort: 'low' }
 const before = structuredClone({ assistant, agent, pref })
 const resolve = (selection?: AssistantConversationSelection) => resolveAssistantConversationConfig(assistant, agent, pref, selection)
@@ -55,5 +61,58 @@ for (const value of [null, [], {}, { agentId: '' }, { agentId: 'codex', effort: 
   assert.throws(() => parseAssistantConversationSelection(value), /参数无效/)
 }
 assert.equal(parseAssistantConversationSelection(undefined), undefined)
+const appInput = parseAssistantAppStartInput({ requestId: 'app-start-1', prompt: '你好', agentId: 'codex', model: 'b', effort: 'low', permissionMode: 'ask', fastMode: true, nativeSelection: { candidateIds: ['skill:one'] }, activatePlan: true })
+assert.equal(appInput.prompt, '你好')
+assert.equal(appInput.fastMode, true)
+assert.deepEqual(appInput.nativeSelection, { candidateIds: ['skill:one'] })
+const appSelection: AssistantAppStartSelection = { agentId: 'codex', model: 'b', effort: 'low', permissionMode: 'ask', fastMode: true }
+const appConfig = resolveAssistantAppStartConfig(assistant, agent, pref, appSelection)
+assert.equal(appConfig.model, 'b')
+assert.equal(appConfig.effort, 'low')
+assert.equal(appConfig.permissionMode, 'ask')
+assert.equal(appConfig.fastMode, true)
+assert.equal(appConfig.useAssistant, true)
+assert.throws(() => resolveAssistantAppStartConfig(assistant, agent, pref, { ...appSelection, permissionMode: 'full-access' }), /权限模式/)
+assert.throws(() => resolveAssistantAppStartConfig(assistant, agent, pref, { ...appSelection, fastMode: true, model: 'a' }), /快速模式/)
+assert.throws(() => resolveAssistantAppStartConfig(assistant, agent, pref, { ...appSelection, maxMode: true }), /Max/)
+assert.throws(() => resolveAssistantAppStartConfig(assistant, agent, pref, { ...appSelection, qoderContextWindow: 1000 }), /上下文窗口/)
+assert.throws(() => parseAssistantAppStartInput({ prompt: 'x', agentId: 'codex', extra: true }), /未知字段/)
+assert.throws(() => parseAssistantAppStartInput({ prompt: 'x', agentId: 'codex', requestId: 'bad request' }), /请求标识/)
+assert.throws(() => parseAssistantAppStartInput({ prompt: 'x', agentId: 'codex', nativeSelection: { candidateIds: [1] } }), /技能或插件/)
+for (const badAttachments of [[null], [{}], [{ kind: 'file', path: '', name: 'a' }], [{ kind: 'bad', path: '/a', name: 'a' }], [{ kind: 'file', path: '/a', name: 'a', extra: true }], [{ kind: 'image', path: '/a.png', name: 'a.png', mime: 123 }]]) {
+  assert.throws(() => parseAssistantAppStartInput({ prompt: 'x', agentId: 'codex', attachments: badAttachments as any }), /附件参数无效/)
+}
+const validAttachmentInput = parseAssistantAppStartInput({ prompt: 'x', agentId: 'codex', attachments: [{ kind: 'image', path: '/tmp/a.png', name: 'a.png', mime: 'image/png' }] })
+assert.deepEqual(validAttachmentInput.attachments, [{ kind: 'image', path: '/tmp/a.png', name: 'a.png', mime: 'image/png' }])
+assert.throws(() => parseAssistantAppStartInput({ prompt: 'x', agentId: 'codex', activatePlan: true, nativeAction: { type: 'goal.set', objective: 'x' } }), /不能同时使用/)
+assert.equal(applyAssistantAppStartRuntimeConfig(appConfig, { activatePlan: true }).collaborationMode, 'plan', 'activatePlan configures plan collaboration mode on the initial session config')
+assert.equal(applyAssistantAppStartRuntimeConfig(appConfig, { activatePlan: false }).collaborationMode, undefined)
+assert.throws(() => applyAssistantAppStartRuntimeConfig(appConfig, { activatePlan: true, nativeAction: { type: 'goal.set', objective: 'x' } }), /不能同时使用/)
+const qoder: AgentDef = { ...agent, id: 'qoder', adapter: 'qoder', defaultModel: 'q', models: [{ id: 'q', label: 'Q', efforts: [], qoderContextWindows: [1000, 2000], qoderThinkingDisabled: true }] }
+const qoderConfig = resolveAssistantAppStartConfig(assistant, qoder, {}, { agentId: 'qoder', model: 'q', permissionMode: 'ask', qoderContextWindow: 2000, qoderThinkingDisabled: true })
+assert.equal(qoderConfig.qoderContextWindow, 2000)
+assert.equal(qoderConfig.qoderThinkingDisabled, true)
+const nika: AgentDef = { ...agent, id: 'nika', adapter: 'nika', defaultModel: 'n', models: [{ id: 'n', label: 'N', efforts: [] }] }
+assert.equal(resolveAssistantAppStartConfig(assistant, nika, {}, { agentId: 'nika', model: 'n', nikaPinnedModel: 'n' }).nikaPinnedModel, 'n')
+assert.throws(() => resolveAssistantAppStartConfig(assistant, nika, {}, { agentId: 'nika', model: 'n', nikaPinnedModel: 'other' }), /锁定模型/)
+const duplicateSource: AgentDef = { ...agent, models: [
+  { id: 'shared', label: 'Native', efforts: ['low'], modelSource: { kind: 'native' } },
+  { id: 'shared', label: 'Third party', efforts: ['high'], modelSource: { kind: 'third-party', sourceId: 'provider' } }
+] }
+const sourceConfig = resolveAssistantAppStartConfig(assistant, duplicateSource, {}, { agentId: 'codex', model: 'shared', modelSource: { kind: 'third-party', sourceId: 'provider' }, effort: 'high' })
+assert.equal(sourceConfig.effort, 'high')
+assert.deepEqual(sourceConfig.modelSource, { kind: 'third-party', sourceId: 'provider' }, 'model source selects the matching duplicate-id capability set')
+assert.throws(() => resolveAssistantAppStartConfig(assistant, duplicateSource, {}, { agentId: 'codex', modelSource: { kind: 'native' } }), /同时指定模型/)
+// Model sources are shared beyond Codex: any carrier whose own catalog declares the source
+// may start a draft with it, and an unknown source is still rejected.
+const sourced: AgentDef = { ...agent, id: 'deepseek', adapter: 'deepseek', models: [
+  { id: 'ds', label: 'Native', efforts: [] },
+  { id: 'ds', label: 'Ark', efforts: ['high'], modelSource: { kind: 'third-party', sourceId: 'ark' } }
+] }
+const sourcedConfig = resolveAssistantAppStartConfig(assistant, sourced, {}, { agentId: 'deepseek', model: 'ds', modelSource: { kind: 'third-party', sourceId: 'ark' }, effort: 'high' })
+assert.equal(sourcedConfig.model, 'ds')
+assert.deepEqual(sourcedConfig.modelSource, { kind: 'third-party', sourceId: 'ark' }, 'a non-Codex carrier keeps the catalog-declared model source')
+assert.equal(sourcedConfig.effort, 'high', 'the chosen source keeps its own capability set')
+assert.throws(() => resolveAssistantAppStartConfig(assistant, sourced, {}, { agentId: 'deepseek', model: 'ds', modelSource: { kind: 'third-party', sourceId: 'unknown' } }), /模型来源不可用/)
 assert.deepEqual({ assistant, agent, pref }, before, 'creation choices never mutate assistant settings, catalog or global preferences')
-console.log('PASS assistant conversation config: defaults, one-off choices, model identity, native Thinking and invalid input')
+console.log('PASS assistant conversation config: defaults, one-off choices, model identity, native Thinking, strict App start input and capability validation')

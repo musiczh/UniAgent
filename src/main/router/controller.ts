@@ -5,7 +5,7 @@ import { isSessionBusy } from '../../shared/sessionStatus'
 import { ROUTER_SYSTEM_PROMPT, routerConfig, resolveRouterConfig, parseRouterDecision, routerInputId, routerObjectScope, routerScopeKey, routerScanFor, type RouterConfig, type RouterDecision, type RouterInput, type RouterObject, type RouterRequest, type RouterResolution, type RouterSnapshot, type RouterQuery, type RouterReading, type RouterScan } from '../../shared/router'
 import { parseRouterFeedback, parseRouterReviewDeletion, type RouterFeedback, type RouterFeedbackInput, type RouterReviewQuery, type RouterReviewTarget, type RouterReviewDeletionItem } from '../../shared/routerReview'
 import type { RouterStore } from './store'
-import { RouterMcpBridge, projectMemoryCliGuide, runtimeContextCliGuide } from './mcp'
+import { RouterMcpBridge, ROUTER_TOOLS, projectMemoryCliGuide, runtimeContextCliGuide } from './mcp'
 import { routerTargetVersion } from './target'
 import type { Orchestrator } from '../orchestrator'
 import { taskRequestFingerprint } from '../../shared/taskRequest'
@@ -14,7 +14,9 @@ import { DeepSeekHostError } from '../deepseekHostClient'
 import { RequirementRoutingService } from '../requirementRouting'
 import type { RequirementStore } from '../requirementStore'
 import { assertRouterScope, RouterToolError, routerError } from './errors'
-import { canRetryRouterRequest, routerBusinessInput, routerRoutingInput } from '../../shared/router'
+import { canRetryRouterRequest, resolveRouterModel, routerBusinessInput, routerRoutingInput } from '../../shared/router'
+import { agentRunBlockReason } from '../../shared/agentReadiness'
+import { sameModelSource } from '../../shared/agentChoices'
 import { submittedTextHash } from '../submittedUserMessages'
 import { PROJECT_MEMORY_GUIDE } from '../../shared/projectMemory'
 
@@ -22,11 +24,15 @@ interface RouterDependencies {
   runtimeContext?: (sessionId: string, tool: string, args: unknown) => Promise<unknown>
   projectMemory?: (sessionId: string, args: unknown) => Promise<unknown>
   agents: () => AgentDef[]
+  detectAgent?: (agentId: string) => Promise<void>
   config: () => RouterConfig | undefined
   saveConfig: (config: RouterConfig) => void
   orchestrator: Pick<Orchestrator,'getSessionById'|'getEvents'|'getQueue'|'sendMessage'|'createRouterDraft'|'updateSessionConfig'|'acceptRoutedInput'|'setInitialRequirementContext'|'appendSystemNotice'|'interrupt'|'managedSessions'|'disposeSession'>
   objects: () => Promise<RouterObject[]>
   newTask: (request: RouterRequest, decision: RouterDecision, execution: SessionConfig) => Promise<Session>
+  /** agent 团队只是新建任务时的一种特殊执行方；复用任务时与普通 Agent 一样被忽略。 */
+  newTeamTask?: (request: RouterRequest, decision: RouterDecision, teamId: string) => Promise<Session>
+  team?: (teamId: string) => { id: string; name: string; available: boolean; reason?: string } | undefined
   recoverTask: (request: RouterRequest) => Promise<Session | undefined>
   beforeDispatch?: (request: RouterRequest, session: Session) => Promise<void>
   changed: () => void
@@ -84,8 +90,12 @@ export class RouterController {
     this.sourceRefreshTimer = setTimeout(() => { this.sourceRefreshTimer = undefined; void this.refreshObjects().catch(this.deps.error) }, 1500)
     this.sourceRefreshTimer.unref?.()
   }
+  private withSelectedModel(config: RouterConfig): RouterConfig {
+    const model = resolveRouterModel(this.deps.agents().find(agent => agent.id === config.agentId), config)
+    return model ? routerConfig({ ...config, model: model.id, modelSource: model.modelSource }) : config
+  }
   async snapshot(): Promise<RouterSnapshot> {
-    const config = routerConfig(this.deps.config())
+    const config = this.withSelectedModel(routerConfig(this.deps.config()))
     const [recent, pending] = await Promise.all([this.store.requests(), this.store.pending()])
     const requests = [...new Map([...recent, ...pending].map(request => [request.requestId, request])).values()].sort((a,b)=>a.createdAt-b.createdAt)
     return {config,...resolveRouterConfig(config,this.deps.agents()),sessionId:this.session,activeRequestId:this.active,switchingSession:!!this.switching,
@@ -134,7 +144,9 @@ export class RouterController {
     if (this.savingConfig) throw new Error('Router 配置正在保存，请稍后重试')
     const previous=routerConfig(this.deps.config())
     if (previous.version!==expectedVersion) throw new Error('Router 配置已变化，请重新读取后保存')
-    const next=routerConfig({...config,version:previous.version+1})
+    const normalized = routerConfig({...config,version:previous.version+1})
+    if (config.modelSource != null && !normalized.modelSource) throw new Error('所选模型来源无效')
+    const next=this.withSelectedModel(normalized)
     const availability=resolveRouterConfig(next,this.deps.agents())
     if (next.enabled && !availability.available) throw new Error(availability.reason)
     const deferred = !!this.active || !!this.pumping || !!this.opening || !!this.switching || isSessionBusy(this.deps.orchestrator.getSessionById(this.session || '')?.status)
@@ -151,7 +163,8 @@ export class RouterController {
   }
   async open(runConfig?: RouterConfig): Promise<Session | undefined> {
     const savedConfig = routerConfig(this.deps.config())
-    const config=runConfig || (savedConfig.enabled ? (await this.store.pending()).find(row => row.state === 'queued' && row.autoRecovery)?.config : undefined) || savedConfig
+    const queued = !runConfig && savedConfig.enabled ? (await this.store.pending()).find(row => row.state === 'queued') : undefined
+    const config = this.withSelectedModel(runConfig || (queued?.autoRecovery?.attempts ? queued.config : savedConfig))
     if (!config.enabled) return this.session?this.deps.orchestrator.getSessionById(this.session):undefined
     const availability=resolveRouterConfig(config,this.deps.agents())
     if (!availability.available) throw new Error(availability.reason)
@@ -165,11 +178,11 @@ export class RouterController {
         return this.switchSession(id, undefined, { fromAgentId: previous.config.agentId, toAgentId: config.agentId, switchedAt: Date.now() }, config)
       }
       await this.bridge.bind(id)
-      const session=this.deps.orchestrator.createRouterDraft({agentId:config.agentId,model:config.model,effort:config.effort,
+      const session=this.deps.orchestrator.createRouterDraft({agentId:config.agentId,model:config.model,modelSource:config.modelSource,effort:config.effort,
         workdir:homedir(),permissionMode:'full-access',managedPurpose:'router'},id)
       this.session=id
-      if (!isSessionBusy(session.status) && (session.config.model!==config.model||session.config.effort!==config.effort)) {
-        try { await this.deps.orchestrator.updateSessionConfig(id,{model:config.model,effort:config.effort}) }
+      if (!isSessionBusy(session.status) && (session.config.model!==config.model||session.config.effort!==config.effort||!sameModelSource(session.config.modelSource,config.modelSource))) {
+        try { await this.deps.orchestrator.updateSessionConfig(id,{model:config.model,modelSource:config.modelSource,effort:config.effort}) }
         catch (error) {
           if (!(error instanceof DeepSeekHostError) || error.code !== 'connection-lost-reopen-session') throw error
           this.deps.error(error) // Keep history accessible; pump verifies delivery before replacing this Session.
@@ -185,7 +198,7 @@ export class RouterController {
     if (!expectedId || expectedId !== this.session) return Promise.reject(new Error('Router 会话已变化，请刷新后重试'))
     if (this.switching) return this.switchSource === expectedId ? this.switching : Promise.reject(new Error('Router 会话已变化，请刷新后重试'))
     const operation = (async () => {
-      const config = runConfig || retry?.config || routerConfig(this.deps.config()), availability = resolveRouterConfig(config, this.deps.agents())
+      const config = this.withSelectedModel(runConfig || retry?.config || routerConfig(this.deps.config())), availability = resolveRouterConfig(config, this.deps.agents())
       if (!config.enabled || !availability.available) throw new Error(availability.reason || 'RouterAgent 尚未启用')
       if (!retry) {
         if (this.active || isSessionBusy(this.deps.orchestrator.getSessionById(expectedId)?.status)) throw new Error('正在分配任务，请等待处理结束后新建会话')
@@ -195,7 +208,7 @@ export class RouterController {
       if (!agentSwitch) await this.opening?.catch(() => {})
       if (this.closed || expectedId !== this.session) throw new Error('Router 会话已变化，请刷新后重试')
       const id = 's_' + randomUUID()
-      const next = this.deps.orchestrator.createRouterDraft({ agentId: config.agentId, model: config.model, effort: config.effort,
+      const next = this.deps.orchestrator.createRouterDraft({ agentId: config.agentId, model: config.model, modelSource: config.modelSource, effort: config.effort,
         workdir: homedir(), permissionMode: 'full-access', managedPurpose: 'router' }, id)
       await this.store.replaceSession(expectedId, id, retry ? { requestId: retry.requestId, version: retry.version } : undefined, agentSwitch)
       this.session = id
@@ -232,11 +245,18 @@ export class RouterController {
     this.pumpAgain = true; this.pump()
   }
   async submit(input: RouterInput): Promise<RouterRequest> {
-    const config=routerConfig(this.deps.config())
+    const config=this.withSelectedModel(routerConfig(this.deps.config()))
     if (!config.enabled) throw new Error('RouterAgent 尚未启用')
     const availability=resolveRouterConfig(config,this.deps.agents())
     if (!availability.available) throw new Error(availability.reason)
     if (input.execution?.managedPurpose || input.execution?.assistantSnapshot || input.execution?.roleSnapshot || input.execution?.initializationTargetAgentId) throw new Error('该任务模式请使用原新建入口')
+    if (input.team !== undefined) {
+      if (typeof input.team?.teamId !== 'string' || !input.team.teamId || input.team.teamId.length > 128) throw new Error('invalid_router_team')
+      if (!this.deps.newTeamTask) throw new Error('当前无法按 agent 团队创建任务')
+      const team = this.deps.team?.(input.team.teamId)
+      if (!team) throw new Error('所选 agent 团队不存在或已被删除')
+      if (!team.available) throw new Error(team.reason || `所选 agent 团队（${team.name}）当前不可用`)
+    }
     const scope=input.scope||{kind:'global'}
     if (!['global','space','requirement'].includes(scope.kind) || scope.kind==='space'&&!scope.projectId || scope.kind==='requirement'&&!scope.requirementId) throw new Error('invalid_router_scope')
     const request=await this.store.register({...input,scope},config)
@@ -260,12 +280,12 @@ export class RouterController {
     this.retryTimer = setTimeout(() => { this.retryTimer = undefined; this.retryAt = undefined; this.pump() }, Math.max(0, at - Date.now()))
     this.retryTimer.unref?.()
   }
-  private async automatic(request: RouterRequest, reason: string, phase: 'routing' | 'delivery'): Promise<RouterRequest> {
+  private async automatic(request: RouterRequest, reason: string, phase: 'routing' | 'delivery', preparationConfig?: RouterConfig): Promise<RouterRequest> {
     const previous = request.autoRecovery, attempts = previous?.attempts || 0
     if (attempts >= 2) return this.change(request, { ...(phase === 'routing' ? { state: 'failed' as const } : {}), error: phase === 'routing' ? '自动恢复后仍未完成分配：' + reason : reason,
       autoRecovery: previous && { ...previous, nextAt: undefined } })
     const nextAt = Date.now() + (attempts ? 8000 : 2000)
-    const next = await this.change(request, { ...(phase === 'routing' ? { state: 'queued' as const, delivery: 'pending' as const, decision: undefined, question: undefined } : {}),
+    const next = await this.change(request, { ...(phase === 'routing' ? { state: 'queued' as const, delivery: 'pending' as const, decision: undefined, question: undefined, config: preparationConfig } : {}),
       error: undefined, autoRecovery: { attempts: attempts + 1, total: (previous?.total || 0) + 1, phase, reason, nextAt } })
     this.wakeAt(nextAt); return next
   }
@@ -273,13 +293,16 @@ export class RouterController {
     const code = (error as { code?: unknown })?.code
     return typeof code === 'string' && ['ECONNRESET','ECONNREFUSED','ETIMEDOUT','EAI_AGAIN','connection-lost','rate_limit_exceeded','server_error','service_unavailable','router-tool-recovery','429','503'].includes(code) || code === 429 || code === 503
   }
-  private async routingFailed(request: RouterRequest, error: unknown, retryable: boolean): Promise<RouterRequest> {
+  private async routingFailed(request: RouterRequest, error: unknown, retryable: boolean, preparationConfig?: RouterConfig): Promise<RouterRequest> {
     if (request.targetId || !['pending','failed'].includes(request.delivery)) return this.automatic(await this.change(request, {
       state: request.targetId ? 'bound' : 'failed', delivery: 'unknown', error: String(error) }), String(error), 'delivery')
-    return retryable ? this.automatic(request, String(error), 'routing') : this.change(request, { state: 'failed', error: String(error),
+    return retryable ? this.automatic(request, String(error), 'routing', preparationConfig) : this.change(request, { state: 'failed', error: String(error),
       autoRecovery: request.autoRecovery && { ...request.autoRecovery, nextAt: undefined } })
   }
   private async checkDelivery(request: RouterRequest): Promise<RouterRequest> {
+    // 团队任务没有 acceptRoutedInput 账本：创建回执本身就是投递凭据，团队创建
+    // 完成即表示 Leader 已接收本轮输入。只核对团队任务是否真实存在，不重发。
+    if (request.team) return this.checkTeamDelivery(request)
     try {
       const target = request.targetId ? this.deps.orchestrator.getSessionById(request.targetId) : await this.deps.recoverTask(request)
       if (!target) return this.automatic(request, '暂时无法读取原目标，投递结果仍待核对。', 'delivery')
@@ -306,6 +329,17 @@ export class RouterController {
       return this.automatic(request, '暂时无法确认目标是否已接收，未重复发送；可再次核对或查看原任务。', 'delivery')
     } catch (error) { return this.automatic(request, String(error), 'delivery') }
   }
+  private async checkTeamDelivery(request: RouterRequest): Promise<RouterRequest> {
+    try {
+      const target = request.targetId ? this.deps.orchestrator.getSessionById(request.targetId) : await this.deps.recoverTask(request)
+      if (target) return this.change(request, { state: 'bound', delivery: 'accepted', targetId: target.id, targetTitle: target.taskMetadata?.title || target.title,
+        error: undefined, failure: undefined, autoRecovery: request.autoRecovery && { ...request.autoRecovery, nextAt: undefined } })
+      return this.change(request, { state: 'failed', delivery: 'failed', error: '未能确认 agent 团队任务是否创建，未重复创建；请重试。',
+        autoRecovery: request.autoRecovery && { ...request.autoRecovery, nextAt: undefined } })
+    } catch (error) {
+      return this.automatic(request, String(error), 'delivery')
+    }
+  }
   private supplement(request: RouterRequest, answer?: string, attachments?: Attachment[], sourceId?: string): Pick<RouterRequest, 'resolution' | 'supplements'> {
     if (answer !== undefined && (typeof answer !== 'string' || answer.length > 4000) || sourceId !== undefined && (typeof sourceId !== 'string' || sourceId.length > 200)) throw new Error('补充信息无效或过长')
     const text = answer?.trim() || ''
@@ -317,7 +351,7 @@ export class RouterController {
     return { resolution, supplements: [...request.supplements || [], { text, ...(request.question ? { question: request.question } : {}), ...(attachments?.length ? { attachments } : {}), ...(sourceId ? { sourceId } : {}) }] }
   }
   private pump(): void {
-    if(this.closed||!this.restoreComplete||this.active||this.switching||this.savingConfig)return
+    if(this.closed||!this.restoreComplete||this.switching||this.savingConfig)return
     if(this.pumping){this.pumpAgain=true;return}
     this.pumpAgain=false
     this.pumping=(async()=>{
@@ -329,10 +363,11 @@ export class RouterController {
         if (current?.delivery === 'unknown' && current.autoRecovery?.nextAt && current.autoRecovery.nextAt <= Date.now()) await this.checkDelivery(current)
       })
       for (const row of pending) if (row.autoRecovery?.nextAt && row.autoRecovery.nextAt > Date.now() && (row.state === 'queued' || row.delivery === 'unknown')) this.wakeAt(row.autoRecovery.nextAt)
+      if(this.active)return
       const next=pending.find(row=>row.state==='queued')
       if (next?.autoRecovery?.nextAt && next.autoRecovery.nextAt > Date.now()) { this.wakeAt(next.autoRecovery.nextAt); return }
       if(!next||this.switching||this.closed||this.savingConfig)return
-      const config = next.autoRecovery ? next.config : savedConfig
+      const config = this.withSelectedModel(next.autoRecovery?.attempts ? next.config : savedConfig)
       const availability = resolveRouterConfig(config, this.deps.agents())
       if (!availability.available) {
         await this.serial(next.requestId, async () => { const current = await this.store.request(next.requestId); if (current?.state === 'queued') await this.routingFailed(current, availability.reason || 'RouterAgent 当前不可用', false) })
@@ -341,14 +376,14 @@ export class RouterController {
       let session: Session | undefined
       try { session = await this.open(config) }
       catch (error) {
-        await this.serial(next.requestId, async () => { const current = await this.store.request(next.requestId); if (current?.state === 'queued') await this.routingFailed(current, error, this.transient(error)) })
+        await this.serial(next.requestId, async () => { const current = await this.store.request(next.requestId); if (current?.state === 'queued') await this.routingFailed(current, error, this.transient(error), config) })
         this.deps.error(error); this.pumpAgain = true; return
       }
       if(!session||this.savingConfig||this.switching||isSessionBusy(session.status))return
       let history: UAEvent[]
       try { history = await this.deps.orchestrator.getEvents(session.id) }
       catch (error) {
-        await this.serial(next.requestId, async () => { const current = await this.store.request(next.requestId); if (current?.state === 'queued') await this.routingFailed(current, error, this.transient(error)) })
+        await this.serial(next.requestId, async () => { const current = await this.store.request(next.requestId); if (current?.state === 'queued') await this.routingFailed(current, error, this.transient(error), config) })
         this.deps.error(error); this.pumpAgain = true; return
       }
       this.traceStartSeq = history.reduce((seq, event) => Math.max(seq, event.seq), -1)
@@ -368,7 +403,7 @@ export class RouterController {
       }
       this.active=request.requestId
       try {
-        await this.deps.orchestrator.updateSessionConfig(session.id,{model:request.config.model,effort:request.config.effort})
+        await this.deps.orchestrator.updateSessionConfig(session.id,{model:request.config.model,modelSource:request.config.modelSource,effort:request.config.effort})
         if (this.closed || this.session !== session.id || (await this.store.request(request.requestId))?.state !== 'routing') return
         await this.refreshObjects()
         const context = { requestId: request.requestId, version: request.version, catalogRevision: await this.store.catalogRevision(), asOf: Date.now(),
@@ -387,7 +422,7 @@ export class RouterController {
         }
         this.deps.error(error)
       }
-    })().catch(this.deps.error).finally(()=>{this.pumping=undefined;const again=this.pumpAgain;this.pumpAgain=false;if(again&&!this.active&&!this.closed)this.pump()})
+    })().catch(this.deps.error).finally(()=>{this.pumping=undefined;const again=this.pumpAgain;this.pumpAgain=false;if(again&&!this.closed)this.pump()})
   }
   async event(event: UAEvent): Promise<void> {
     if (event.sessionId === this.session && ['error','turn_completed'].includes(event.type) && event.seq <= this.completedSeq) return
@@ -523,6 +558,9 @@ export class RouterController {
       return this.receipt(request)
     }).catch(error => this.serial(args.requestId as string, async () => {
       const id = args.requestId as string, request = await this.store.request(id), data = routerError(error)
+      if (['invalid_router_arguments', 'invalid_router_scope', 'invalid_router_fields', 'router_target_required', 'invalid_clarification_options'].includes(data.code)) {
+        data.inputSchema = ROUTER_TOOLS.find(row => row.name === tool)?.inputSchema
+      }
       const nestedTaskId = (args.reuseAssessment as RouterDecision['reuseAssessment'])?.taskId
       const rawScope = args.selectedScope as RouterQuery['selectedScope']
       const targetId = typeof args.taskId === 'string' ? args.taskId : typeof args.requirementId === 'string' ? args.requirementId : typeof args.objectId === 'string' ? args.objectId : typeof args.projectId === 'string' ? args.projectId : typeof nestedTaskId === 'string' ? nestedTaskId :
@@ -561,7 +599,7 @@ export class RouterController {
           data.recovery = { action: 'query', arguments: { requestId: id, ...(target.kind === 'task' ? { mode: 'task_detail', taskId: target.id } : { mode: 'object_detail', objectId: target.id }) } }
         }
         else {
-          if (data.code === 'invalid_router_arguments') data.message = '请按工具声明修正参数；router_query 仅支持 catalog、object_detail、task_briefs、task_detail。本轮基础信息已随输入提供。'
+          if (data.code === 'invalid_router_arguments') data.message = 'router_query必填requestId和mode，查询不接受version；mode为catalog、object_detail、task_briefs或task_detail。catalog另填kind；object_detail填objectId；task_briefs填selectedScope；task_detail填taskId。请按inputSchema修正参数。'
           if (data.code === 'router_revision_conflict') data.message = '请求状态或版本已变化，请使用 current 中的最新版本修正本次提交；已结束的请求不得重投。'
           data.recovery = { action: 'retry' }
         }
@@ -580,6 +618,16 @@ export class RouterController {
     return {requestId:request.requestId,version:request.version,state:request.state,delivery:request.delivery,taskId:request.targetId,
       title:request.targetTitle,project:request.projectName,requirement:request.requirementName,reason:request.decision?.reason,question:request.question,error:request.error}
   }
+  private targetAgentBlockReason(agentId: string, fallback?: unknown): string | undefined {
+    const agent = this.deps.agents().find(row => row.id === agentId)
+    if (agent) {
+      const reason = agentRunBlockReason(agent, agentId)
+      if (reason) return reason
+    }
+    const text = fallback instanceof Error ? fallback.message : fallback !== undefined ? String(fallback) : ''
+    if (text === 'agent_not_available' || text === 'Error: agent_not_available') return agentRunBlockReason(agent, agentId) || `所选 Agent（${agent?.name || agentId}）当前不可用，请重新检测或改选其他 Agent。`
+    return undefined
+  }
   private async assign(request: RouterRequest,decision: RouterDecision): Promise<RouterRequest> {
     if (decision.initialRequirementContext) await this.store.validateInitialRequirementContext(decision.initialRequirementContext)
     if(decision.action==='clarify'){
@@ -590,8 +638,8 @@ export class RouterController {
     const objects=await this.deps.objects(), rawObject=objects.find(row=>row.id===id)
     if (!rawObject) throw new Error('object_not_found')
     const object=await this.store.object(id!)
-    const names={projectName:objects.find(row=>row.kind==='space'&&row.id===object?.projectId)?.title,
-      requirementName:object?.kind==='requirement'?object.title:objects.find(row=>row.kind==='requirement'&&row.id===object?.requirementId)?.title}
+    const names={projectName:object.kind==='space'?object.title:objects.find(row=>row.kind==='space'&&row.id===object?.projectId)?.title,
+      requirementName:decision.action==='create_requirement_and_task'?decision.requirementName:object?.kind==='requirement'?object.title:objects.find(row=>row.kind==='requirement'&&row.id===object?.requirementId)?.title}
     if(object.kind!==(decision.action==='reuse_task'?'task':decision.action==='create_task_in_requirement'?'requirement':'space'))throw new Error('router_target_kind_conflict')
     if(decision.action==='reuse_task'&&(decision.projectId&&decision.projectId!==object.projectId||decision.requirementId&&decision.requirementId!==object.requirementId)||decision.action==='create_task_in_requirement'&&decision.projectId&&decision.projectId!==object.projectId)throw new Error('router_scope_conflict')
     assertRouterScope(request, object)
@@ -609,18 +657,54 @@ export class RouterController {
         return next.delivery === 'unknown' ? this.automatic(next, '接收回执待确认，正在核对原任务。', 'delivery') : next
       }catch(error){return this.automatic(await this.change(request,{state:'bound',delivery:'unknown',error:String(error)}), String(error), 'delivery')}
     }
-    if(!request.execution)return this.change(request,{...names,state:'needs_input',decision,question:'已确定归属，请选择本次任务的 Agent、模型与权限。',error:undefined,failure:undefined})
+    const team = request.team ? this.deps.team?.(request.team.teamId) : undefined
+    if (request.team && (!team || !team.available || !this.deps.newTeamTask)) {
+      const unavailable = !this.deps.newTeamTask ? '当前无法按 agent 团队创建任务'
+        : !team ? '所选 agent 团队不存在或已被删除'
+        : team.reason || `所选 agent 团队（${team.name}）当前不可用`
+      return this.change(request, { ...names, targetTitle: decision.title, state: 'failed', delivery: 'pending', decision,
+        error: unavailable, failure: { code: 'router-team-unavailable', sessionId: this.session || '' },
+        autoRecovery: request.autoRecovery && { ...request.autoRecovery, nextAt: undefined } })
+    }
+    if(!request.execution && !request.team)return this.change(request,{...names,targetTitle:decision.title,state:'needs_input',decision,question:'已确定归属，请选择本次任务的 Agent、模型与权限。',error:undefined,failure:undefined})
     const execution = request.execution
-    request=await this.change(request,{state:'committing',decision,delivery:'dispatching',error:undefined,failure:undefined})
+    if (!request.team) {
+      const preflightReason = this.targetAgentBlockReason(execution!.agentId)
+      if (preflightReason) {
+        const agentName = this.deps.agents().find(row => row.id === execution!.agentId)?.name || execution!.agentId
+        return this.change(request, { ...names, targetTitle: decision.title, state: 'needs_input', delivery: 'pending', decision,
+          question: `已确定归属，但目标 Agent（${agentName}）当前不可用。请重新检测后重试投递，或改用其他可用 Agent 创建任务。`,
+          error: preflightReason, failure: { code: 'target-agent-unavailable', sessionId: this.session || '', agentId: execution!.agentId },
+          autoRecovery: request.autoRecovery && { ...request.autoRecovery, nextAt: undefined } })
+      }
+    }
+    request=await this.change(request,{...names,targetTitle:decision.title,state:'committing',decision,delivery:'dispatching',error:undefined,failure:undefined})
     try {
-      const target=await this.deps.newTask({...request,...routerBusinessInput(request)},decision,execution)
-      const next = await this.change(request,{...names,state:'bound',targetId:target.id,targetTitle:target.taskMetadata?.title||target.title,delivery:target.taskRegistration?.delivery==='unknown'?'unknown':'accepted',projectName:object.kind==='space'?object.title:names.projectName,requirementName:decision.action==='create_requirement_and_task'?decision.requirementName:names.requirementName})
+      const target=request.team
+        ? await this.deps.newTeamTask!({...request,...routerBusinessInput(request)},decision,request.team.teamId)
+        : await this.deps.newTask({...request,...routerBusinessInput(request)},decision,execution!)
+      const next = await this.change(request,{...names,state:'bound',targetId:target.id,targetTitle:target.taskMetadata?.title||target.title,delivery:target.taskRegistration?.delivery==='unknown'?'unknown':'accepted'})
       return next.delivery === 'unknown' ? this.automatic(next, '任务接收结果暂时未知，正在核对原任务。', 'delivery') : next
     }catch(error){
       let target: Session | undefined
       try { target = await this.deps.recoverTask(request) }
-      catch (failure) { return this.automatic(await this.change(request, { state: 'failed', delivery: 'unknown', error: String(failure) }), String(failure), 'delivery') }
-      const next = await this.change(request,{state:target?'bound':'failed',delivery:target?'unknown':'failed',targetId:target?.id,targetTitle:target?.taskMetadata?.title||target?.title,error:String(error)})
+      catch (failure) { return this.automatic(await this.change(request, { ...names, targetTitle: decision.title, state: 'failed', delivery: 'unknown', error: String(failure) }), String(failure), 'delivery') }
+      if (request.team) {
+        const next = await this.change(request,{...names,state:target?'bound':'failed',delivery:target?'accepted':'failed',targetId:target?.id,
+          targetTitle:target?.taskMetadata?.title||target?.title||decision.title,error:target?undefined:String(error)})
+        return target ? next : this.routingFailed(next, error, this.transient(error))
+      }
+      if (!target) {
+        const blockReason = this.targetAgentBlockReason(execution!.agentId, error)
+        if (blockReason) {
+          const agentName = this.deps.agents().find(row => row.id === execution!.agentId)?.name || execution!.agentId
+          return this.change(request, { ...names, targetTitle: decision.title, state: 'needs_input', delivery: 'pending', decision,
+            question: `已确定归属，但目标 Agent（${agentName}）当前不可用。请重新检测后重试投递，或改用其他可用 Agent 创建任务。`,
+            error: blockReason, failure: { code: 'target-agent-unavailable', sessionId: this.session || '', agentId: execution!.agentId },
+            autoRecovery: request.autoRecovery && { ...request.autoRecovery, nextAt: undefined } })
+        }
+      }
+      const next = await this.change(request,{...names,state:target?'bound':'failed',delivery:target?'unknown':'failed',targetId:target?.id,targetTitle:target?.taskMetadata?.title||target?.title||decision.title,error:String(error)})
       return target ? this.automatic(next, String(error), 'delivery') : this.routingFailed(next, error, this.transient(error))
     }
   }
@@ -657,6 +741,11 @@ export class RouterController {
       if(resolution.action==='continue_original'){
         if(decision.action!=='reuse_task')throw new Error('invalid_router_resolution')
         request=await this.change(request,{execution:undefined,state:'routing',question:undefined})
+      }else if(resolution.action==='redetect_and_retry'){
+        const targetExecution = resolution.execution || request.execution
+        if(!targetExecution?.agentId)throw new Error('请选择执行配置')
+        await this.deps.detectAgent?.(targetExecution.agentId)
+        request=await this.change(request,{execution:targetExecution,state:'routing',question:undefined})
       }else{
         if(!resolution.execution)throw new Error('请选择执行配置')
         if(decision.action==='reuse_task'){
@@ -672,7 +761,11 @@ export class RouterController {
       }
       try {
         const result = await this.assign(request,decision)
-        await this.reviewStep(request.requestId, 'user_resolution', { resolution, result: this.receipt(result) }); return result
+        await this.reviewStep(request.requestId, 'user_resolution', { resolution, result: this.receipt(result) })
+        if (resolution.action === 'redetect_and_retry' && result.state === 'needs_input' && result.failure?.code === 'target-agent-unavailable') {
+          throw new Error(result.error || '目标 Agent 检测仍未通过，请检查后重试或改用其他可用 Agent。')
+        }
+        return result
       } catch (error) {
         if ((error instanceof Error ? error.message : String(error)) === 'object_revision_changed') {
           const preference = resolution.action === 'continue_original' ? '用户已确认按原任务配置继续；重新读取资料并判断任务是否仍可复用。' : '用户已确认按本次执行配置新建任务；重新读取资料并确定归属。'
@@ -681,7 +774,8 @@ export class RouterController {
           await this.reviewStep(request.requestId, 'user_resolution', { resolution, reread: true, error: String(error) })
           this.pump(); return request
         }
-        await this.change(request, { state: 'needs_input', question: String(error), error: String(error) })
+        const current = await this.store.request(request.requestId)
+        if (current && current.state !== 'needs_input') await this.change(current, { state: 'needs_input', question: String(error), error: String(error) })
         throw error
       }
     })

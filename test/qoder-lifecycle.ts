@@ -46,7 +46,10 @@ assert.deepEqual(refreshCalls, ['reloadPlugins', 'reloadSkills'], 'reused native
 const root = await mkdtemp(join(tmpdir(), 'qoder-lifecycle-'))
 const qoderAgent = { id: 'qoder', adapter: 'qoder', bin: '/fixture/qoderclicn', name: 'Qoder', capabilities: { permissionModes: [{ id: 'ask', label: 'Ask' }], sideChat: true }, models: [] } as any
 const teamRole = { id: 'r', name: 'Qoder role', agentId: 'qoder', instructions: '', permissionMode: 'ask' }
-assert.doesNotThrow(() => (TeamService.prototype as any).validateTeam.call({ agents: () => [qoderAgent] }, { leaderMemberId: 'leader', members: [{ id: 'leader', role: teamRole }, { id: 'member', role: teamRole }] }), 'Qoder supports the existing team MCP transport')
+const validateQoderTeam = () => (TeamService.prototype as any).validateTeam.call(Object.assign(Object.create(TeamService.prototype), { agents: () => [qoderAgent] }), { leaderMemberId: 'leader', members: [{ id: 'leader', role: teamRole }, { id: 'member', role: teamRole }] })
+assert.throws(validateQoderTeam, /不支持运行中补充（steer）/, 'Qoder supports the team MCP transport but still needs steer')
+qoderAgent.capabilities.steer = true
+assert.doesNotThrow(validateQoderTeam, 'a steer-capable Qoder joins the team like any other team MCP agent')
 const orchestrator = new Orchestrator(id => id === 'qoder' ? qoderAgent : undefined, new SessionStore(join(root, 'sessions.json')), join(root, 'artifacts'))
 let disposeCalled = false, release!: () => void
 const disposed = new Promise<void>(resolve => { release = resolve })

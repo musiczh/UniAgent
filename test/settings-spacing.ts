@@ -345,11 +345,14 @@ const result = await renderEventStream([], 'idle', 'settings-spacing', {
       ['agent','button[aria-label="查看 Codex 详情"]','','.set-detail-top'],
       ['agent','button[aria-label="查看 DeepSeek Harness 详情"]','','.set-detail-top'],
       ['assistants','button[role="tab"]','session飞书管理','.assistant-bind-form'],
-      ['codex-sources','button','＋ 添加数据源','.model-source-form .set-detail-bar'],
+      ['codex-sources','button','添加数据源','.model-source-form .ms-save-dock'],
       ['roles','button','添加角色','.role-detail-top'],
       ['teams','button','创建团队','.team-form']
     ]) {
       const content = await window.__mountSettings(category,true,1280);
+      if (category === 'codex-sources' && content.querySelector('.ms-page-head h2')) {
+        throw new Error('Windowed 模型配置 must not render a duplicate page heading');
+      }
       await click(content,selector,text,expected);
       measure(content,category+'/detail/'+(text || selector));
       if (selector.includes('DeepSeek Harness')) {

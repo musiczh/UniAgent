@@ -1,11 +1,12 @@
 import { Fragment, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, type MouseEvent, type KeyboardEvent } from 'react'
-import DOMPurify from 'dompurify'
+import DOMPurify, { type UponSanitizeAttributeHook } from 'dompurify'
 import { Streamdown, defaultRehypePlugins, type Components } from 'streamdown'
 import type { FileBrowserListResult } from '@shared/types'
 import { applyAnnotations, stripAnnotations, type Annotation } from '../textAnnotations'
 import { parsePreviewMarkdown, splitMarkdownMetadata } from '../htmlPreview'
 import { markdownCode } from '../markdownHighlight'
 import { HtmlPreview, HtmlPreviewSessionContext } from './HtmlPreview'
+import { MarkdownErrorBoundary } from './ErrorBoundary'
 import { MermaidDiagram } from './MermaidDiagram'
 
 const useBrowserLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect
@@ -146,6 +147,18 @@ export function classifyExternalHref(raw: string): string | null {
     return null
   }
 }
+
+function localFileHref(raw: string): string | null {
+  if (!/^file:\/\/(?:\/|localhost\/)/i.test(raw)) return null
+  try {
+    const url = new URL(raw)
+    if (url.hostname || url.search || (url.hash && !/^#L\d+$/.test(url.hash)) || /%2f|%5c/i.test(url.pathname)) return null
+    return url.pathname + url.hash
+  } catch {
+    return null
+  }
+}
+
 /**
  * Classify a raw markdown-link href (需求8). Returns a local-path candidate
  * (relative or absolute, optional `:line` / `:line:col` / `#Lline` suffix) when
@@ -154,7 +167,9 @@ export function classifyExternalHref(raw: string): string | null {
  */
 export function classifyAnchorHref(raw: string): { path: string; line?: number } | null {
   let href = raw.trim()
-  if (!href || URI_SCHEME.test(href) || EXTERNAL_HREF.test(href)) return null
+  if (/^file:/i.test(href)) href = localFileHref(href) || ''
+  else if (URI_SCHEME.test(href) || EXTERNAL_HREF.test(href)) return null
+  if (!href) return null
   href = normalizeLocalPath(href) || ''
   if (!href) return null
   const m = /^(.*?)(?::(\d+)(?::\d+)?|#L(\d+))?$/.exec(href)
@@ -166,6 +181,23 @@ export function classifyAnchorHref(raw: string): { path: string; line?: number }
   const line = parseLine(lineStr)
   if (lineStr && line == null) return null
   return { path, line }
+}
+
+const normalizeFileLink: UponSanitizeAttributeHook = (node, attribute) => {
+  if (node.nodeName !== 'A' || attribute.attrName !== 'href' || !/^file:/i.test(attribute.attrValue)) return
+  const href = localFileHref(attribute.attrValue)
+  attribute.keepAttr = !!href && !!classifyAnchorHref(href)
+  if (attribute.keepAttr) attribute.attrValue = href!
+}
+
+function sanitizeMarkdownHtml(html: string): string {
+  // Convert only local anchor URLs; keep the sanitizer's protocol allowlist intact.
+  if (typeof window !== 'undefined') DOMPurify.addHook('uponSanitizeAttribute', normalizeFileLink)
+  try {
+    return DOMPurify.sanitize(html, { ADD_ATTR: ['target', 'rel'], ALLOWED_URI_REGEXP: MARKDOWN_URI_ALLOWLIST })
+  } finally {
+    if (typeof window !== 'undefined') DOMPurify.removeHook('uponSanitizeAttribute', normalizeFileLink)
+  }
 }
 
 /** Wrap detected local paths inside a text node with clickable spans. */
@@ -299,6 +331,11 @@ export async function canOpenLocalPath(
   }
 }
 
+// Marks elements the decoration pass already handled, so a later re-scan skips
+// them and only looks at markup that appeared afterwards.
+const LINK_SCANNED = 'mdLinkScanned'
+const LINK_SELECTOR = 'a[href], a[data-local-href], .md-path-candidate'
+
 function verifyLocalPaths(
   root: HTMLElement,
   sessionId: string,
@@ -315,36 +352,97 @@ function verifyLocalPaths(
     return pending
   }
 
-  const candidates = Array.from(root.querySelectorAll<HTMLElement>('.md-path-candidate'))
-  root.querySelectorAll<HTMLAnchorElement>('a[href], a[data-local-href]').forEach((anchor) => {
-    const rawHref = anchor.getAttribute('href') || anchor.dataset.localHref || ''
-    if (/^uniagent-session:s_[A-Za-z0-9_-]+$/.test(rawHref)) return
-    const local = classifyAnchorHref(rawHref)
-    if (!local && classifyExternalHref(rawHref)) return
-    anchor.classList.add('md-local-path')
-    anchor.dataset.localHref = rawHref
-    anchor.removeAttribute('href')
-    if (!local || !verifyFiles) return
-    anchor.dataset.path = local.path
-    if (local.line != null) anchor.dataset.line = String(local.line)
-    candidates.push(anchor)
-  })
-
-  candidates.forEach((candidate) => {
-    candidate.classList.remove('md-path')
-    const rawPath = candidate.dataset.path
-    if (!rawPath) return
-    const path = documentPath(rawPath, filePath)
-    candidate.dataset.path = path
-    void canOpenLocalPath(sessionId, path, homeDir, listDirectory).then((openable) => {
-      if (!current || !openable) return
-      candidate.classList.add('md-path')
-      if (candidate instanceof HTMLAnchorElement && candidate.dataset.localHref) {
-        candidate.setAttribute('href', candidate.dataset.localHref)
-      }
+  // A reply's DOM can be replaced after the first pass — React re-renders on
+  // annotation/streaming updates, and a fresh `<a href>` looks blue and clickable
+  // (hand cursor + hover underline) while `openLink` only opens verified
+  // `.md-path` targets. Without a re-scan such a link stays silently dead, so
+  // every pass is resumable and runs again when new nodes show up.
+  const scan = (): void => {
+    if (!current) return
+    const candidates: HTMLElement[] = []
+    root.querySelectorAll<HTMLElement>('.md-path-candidate').forEach((candidate) => {
+      if (candidate.dataset[LINK_SCANNED]) return
+      candidate.dataset[LINK_SCANNED] = '1'
+      candidates.push(candidate)
     })
+    root.querySelectorAll<HTMLAnchorElement>('a[href], a[data-local-href]').forEach((anchor) => {
+      if (anchor.dataset[LINK_SCANNED]) return
+      anchor.dataset[LINK_SCANNED] = '1'
+      const rawHref = anchor.getAttribute('href') || anchor.dataset.localHref || ''
+      if (/^uniagent-session:s_[A-Za-z0-9_-]+$/.test(rawHref)) return
+      const local = classifyAnchorHref(rawHref)
+      if (!local && classifyExternalHref(rawHref)) return
+      anchor.classList.add('md-local-path')
+      anchor.dataset.localHref = rawHref
+      anchor.removeAttribute('href')
+      if (!local || !verifyFiles) return
+      anchor.dataset.path = local.path
+      if (local.line != null) anchor.dataset.line = String(local.line)
+      candidates.push(anchor)
+    })
+
+    candidates.forEach((candidate) => {
+      candidate.classList.remove('md-path')
+      const rawPath = candidate.dataset.path
+      if (!rawPath) return
+      const path = documentPath(rawPath, filePath)
+      candidate.dataset.path = path
+      void canOpenLocalPath(sessionId, path, homeDir, listDirectory).then((openable) => {
+        if (!current || !openable) return
+        candidate.classList.add('md-path')
+        if (candidate instanceof HTMLAnchorElement && candidate.dataset.localHref) {
+          candidate.setAttribute('href', candidate.dataset.localHref)
+        }
+      })
+    })
+  }
+
+  scan()
+
+  if (typeof MutationObserver === 'undefined') return () => { current = false }
+  let scheduled = false
+  // Only structural additions that carry a link/candidate can bring undecorated
+  // markup here: annotation marks, badges and plain streaming text must not
+  // schedule a re-scan, and our own class/attribute updates never do.
+  const bringsLink = (node: Node): boolean =>
+    node.nodeType === Node.ELEMENT_NODE &&
+    ((node as Element).matches(LINK_SELECTOR) || !!(node as Element).querySelector(LINK_SELECTOR))
+  const observer = new MutationObserver((records) => {
+    if (scheduled) return
+    for (const record of records) {
+      for (const node of Array.from(record.addedNodes)) {
+        if (!bringsLink(node)) continue
+        scheduled = true
+        queueMicrotask(() => {
+          scheduled = false
+          scan()
+        })
+        return
+      }
+    }
   })
-  return () => { current = false }
+  observer.observe(root, { childList: true, subtree: true })
+  return () => {
+    current = false
+    observer.disconnect()
+  }
+}
+
+// Verify one local target on demand: used when a click lands on a link that the
+// decoration pass has not turned actionable yet (fresh DOM, slow directory check).
+async function openLocalTarget(
+  sessionId: string,
+  element: HTMLElement,
+  path: string,
+  line: number | undefined,
+  onOpenFile?: (path: string, line?: number) => void
+): Promise<void> {
+  if (!onOpenFile) return
+  const openable = await canOpenLocalPath(sessionId, path, window.uniagent.homeDir || '')
+  if (!openable) return
+  element.classList.add('md-path')
+  element.dataset.path = path
+  onOpenFile(path, line)
 }
 
 /**
@@ -376,7 +474,7 @@ function MarkdownView({
   const document = useMemo(() => splitMarkdownMetadata(text || ''), [text])
   const parts = useMemo(() => parsePreviewMarkdown(document.body).map((part) => {
     if (!('html' in part)) return part
-    const html = DOMPurify.sanitize(part.html, { ADD_ATTR: ['target', 'rel'], ALLOWED_URI_REGEXP: MARKDOWN_URI_ALLOWLIST })
+    const html = sanitizeMarkdownHtml(part.html)
     if (!supportsFileLinks || typeof window === 'undefined') return { html }
     // Decorate a detached tree, so React never owns text nodes that linkification replaces.
     const container = window.document.createElement('div')
@@ -430,18 +528,32 @@ function MarkdownView({
       onOpenFile?.(pathSpan.dataset.path, line)
       return
     }
-    const anchor = target.closest('a[href]')
+    // Undecorated local markup (a late re-render) would otherwise swallow the
+    // click while still looking clickable: blue + hand cursor + hover underline.
+    // Already-scanned-but-rejected targets stay inert on purpose.
+    const candidate = onOpenFile ? target.closest<HTMLElement>('.md-path-candidate') : null
+    if (candidate?.dataset.path && !candidate.dataset[LINK_SCANNED]) {
+      event.preventDefault()
+      event.stopPropagation()
+      void openLocalTarget(sessionId || '', candidate, documentPath(candidate.dataset.path, filePath),
+        candidate.dataset.line ? Number(candidate.dataset.line) : undefined, onOpenFile)
+      return
+    }
+    const anchor = target.closest<HTMLAnchorElement>('a[href], a[data-local-href]')
     if (!(anchor instanceof HTMLAnchorElement)) return
     event.preventDefault()
     event.stopPropagation()
     // A markdown link may point at a local file (需求8) — the browser resolves
     // `anchor.href` to an absolute URL, so classify the *raw* attribute instead.
-    const rawHref = anchor.getAttribute('href') || ''
+    const rawHref = anchor.getAttribute('href') || anchor.dataset.localHref || ''
     if (/^uniagent-session:s_[A-Za-z0-9_-]+$/.test(rawHref)) { window.dispatchEvent(new CustomEvent('uniagent-open-assistant-session', { detail: rawHref.slice('uniagent-session:'.length) })); return }
     if (isDangerousHref(rawHref.trim())) return
     const local = onOpenFile ? classifyAnchorHref(rawHref) : null
     if (local) {
       if (anchor.classList.contains('md-path')) onOpenFile?.(local.path, local.line)
+      // An href that survived the decoration pass means this anchor was inserted
+      // later than the last scan; verify it now instead of ignoring the click.
+      else if (anchor.hasAttribute('href')) void openLocalTarget(sessionId || '', anchor, documentPath(local.path, filePath), local.line, onOpenFile)
       return
     }
     const external = classifyExternalHref(rawHref)
@@ -470,10 +582,17 @@ function MarkdownView({
         <pre>{document.metadata.raw}</pre>
       </details>}
       {parts.map((part, index) => 'html' in part
-        ? <Fragment key={annotations?.length ? part.html : index}><Streamdown mode="static" plugins={markdownPlugins}
-          components={markdownComponents} rehypePlugins={markdownRehypePlugins} linkSafety={{ enabled: false }} translations={markdownTranslations} portal={portal}>
-          {part.html}
-        </Streamdown>{part.html.endsWith('\n') && <span className="md-tail" dangerouslySetInnerHTML={{ __html: part.html.match(/\n+$/)![0] }} />}</Fragment>
+        ? <Fragment key={annotations?.length ? part.html : index}>
+          {/* A failing block (e.g. a stale highlighted-body chunk) must degrade
+              to plain text instead of unmounting the conversation. */}
+          <MarkdownErrorBoundary resetKey={part.html} fallbackText={part.html}>
+            <Streamdown mode="static" plugins={markdownPlugins}
+              components={markdownComponents} rehypePlugins={markdownRehypePlugins} linkSafety={{ enabled: false }} translations={markdownTranslations} portal={portal}>
+              {part.html}
+            </Streamdown>
+          </MarkdownErrorBoundary>
+          {part.html.endsWith('\n') && <span className="md-tail" dangerouslySetInnerHTML={{ __html: part.html.match(/\n+$/)![0] }} />}
+        </Fragment>
         : 'preview' in part
           ? <HtmlPreview key={index} reference={part.preview} onOpenFile={onOpenFile} />
           : <MermaidDiagram key={index} source={part.mermaid} />)}

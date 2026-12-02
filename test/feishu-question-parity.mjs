@@ -38,6 +38,8 @@ try {
     },
     threadStore: {
       bySession: () => link, byThread: () => link, byRootMessage: () => link,
+      forSession: id => id === link.sessionId ? [link] : [],
+      topic: (id, root) => id === link.sessionId && root === link.rootMessageId ? link : undefined,
       patch: (_id, change) => { link = { ...link, ...change } },
     },
     getSettings: () => ({ enabled: true, notifyOnlyWhenLocked: false }), getAgents: () => [], onStatus() {}, onError: error => errors.push(error),

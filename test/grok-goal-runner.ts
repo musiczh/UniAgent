@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { GrokACPRunner } from '../src/main/grokACPRunner.ts'
+import { UNIAGENT_SESSION_PREFIX } from '../src/main/handoff.ts'
 import type { AgentDef, UAEvent } from '../src/shared/types.ts'
 
 const root = await mkdtemp(join(tmpdir(), 'uniagent-grok-goal-runner-'))
@@ -94,7 +95,7 @@ try {
   const interjections = frames.filter(frame => frame.method === '_x.ai/interject').map(frame => frame.params.text)
   assert.equal(interjections.length, 2)
   assert.match(interjections[0], /^<uniagent_initial_context>\n[\s\S]*<\/uniagent_initial_context>\n\n<uniagent_channel_context>\n当前消息通道：UniAgent App\n<\/uniagent_channel_context>\n\nactive-steer$/, 'the first non-slash input delivers the deferred fixed rules and channel while preserving the exact request')
-  assert.match(interjections[0], /你通过 UniAgent 服务用户。/)
+  assert.ok(interjections[0].includes(UNIAGENT_SESSION_PREFIX))
   assert.match(interjections[0], /UniAgent MCP 可使用对象：/)
   assert.equal((interjections[0].match(/<uniagent_initial_context>/g) || []).length, 1)
   assert.equal((interjections[0].match(/<uniagent_channel_context>/g) || []).length, 1)

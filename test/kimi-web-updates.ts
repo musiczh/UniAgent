@@ -24,7 +24,11 @@ try {
     ['missing API', { version: '2.3.0', missingApi: true }, 'incompatible', 'official_api_unsupported'],
     ['invalid events spec', { version: '2.3.0', invalidEvents: true }, 'incompatible', 'official_events_unsupported'],
     ['changed WS protocol', { version: '2.3.0', protocol: 3 }, 'incompatible', 'protocol_version'],
-    ['unauthenticated server', { version: '2.3.0', bypassAuth: true }, 'incompatible', 'server_identity_invalid']
+    ['unauthenticated server', { version: '2.3.0', bypassAuth: true }, 'incompatible', 'server_identity_invalid'],
+    ['KAP 1.0.0 compatible', { version: '2.8.1', kap: true }, 'ready'],
+    ['KAP 1.0.0 without server_hello', { version: '2.8.1', kap: true, noHello: true }, 'ready'],
+    ['KAP 1.0.0 unauthenticated server', { version: '2.8.1', kap: true, bypassAuth: true }, 'incompatible', 'server_identity_invalid'],
+    ['KAP 1.0.0 without goal and turns', { version: '2.8.1', kap: true, noGoalNoTurns: true }, 'incompatible', 'official_api_unsupported']
   ] as const) {
     const home = join(root, name); await mkdir(home)
     const bin = join(home, 'kimi')
@@ -37,8 +41,13 @@ fs.writeFileSync(process.env.KIMI_CODE_HOME + '/server.token', 'fixture-token', 
 const server = http.createServer((req,res) => {
  if(req.headers.authorization !== 'Bearer fixture-token') { res.writeHead(401); return res.end(); }
  let data = {};
- if(req.url === '/api/v1/meta') data = {dangerous_bypass_auth:!!options.bypassAuth,backend:'v2',server_version:options.version};
- else if(req.url === '/openapi.json') return res.end(JSON.stringify({paths: options.missingApi ? {} : {
+ if(req.url === '/api/v1/meta') data = options.kap
+   ? {dangerous_bypass_auth:!!options.bypassAuth,kimi_agent_protocol_version:'1.0.0',server_version:options.version}
+   : {dangerous_bypass_auth:!!options.bypassAuth,backend:'v2',server_version:options.version};
+ else if(req.url === '/openapi.json') return res.end(JSON.stringify({paths: options.missingApi ? {} : options.kap ? {
+ ...(options.noGoalNoTurns ? {} : {'/api/v1/sessions/{session_id}/agents/{agent_id}/turns':{get:{}}}),
+ '/api/v1/sessions/{session_id}/profile':{post:{}},
+ '/api/v1/sessions/{session_id}/prompts':{post:{}},'/api/v1/sessions/{session_id}/prompts/{tail}':{post:{}}} : {
  '/api/v1/sessions/{session_id}/goal':{get:{}},'/api/v1/sessions/{session_id}/profile':{post:{}},
  '/api/v1/sessions/{session_id}/prompts':{post:{}},'/api/v1/sessions/{session_id}/prompts/{tail}':{post:{}}}}));
  else if(req.url === '/asyncapi.json') return res.end(JSON.stringify({asyncapi: options.invalidEvents ? 3 : '3.0.0'}));
@@ -50,7 +59,7 @@ const server = http.createServer((req,res) => {
  res.end(JSON.stringify({code:0,data}));
 });
 const wss = new WebSocketServer({server});
-wss.on('connection', socket => socket.send(JSON.stringify({type:'server_hello',payload:{protocol_version:options.protocol ?? 2}})));
+wss.on('connection', socket => { if(!options.noHello) socket.send(JSON.stringify({type:'server_hello',payload:{protocol_version:options.protocol ?? 2}})); });
 server.listen(0,'127.0.0.1',() => console.log('Kimi server: http://127.0.0.1:' + server.address().port + '/'));
 `, { mode: 0o700 })
     startupFailure = undefined

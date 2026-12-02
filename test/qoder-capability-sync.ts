@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
+import DOMPurify from 'dompurify'
 import { mkdtemp, mkdir, readFile, writeFile, rm, access } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { CapabilitySyncService } from '../src/main/capability-sync/service.ts'
 import { parseNativeConfig, stringifyNativeConfig, discoverProvider } from '../src/main/capability-sync/provider.ts'
 import { projectQoderByok, validateQoderByok } from '../src/main/qoderByok.ts'
@@ -11,6 +14,9 @@ import { getAgentToolDetail, listAgentToolInventories } from '../src/main/agentT
 import { writeForkTarget } from '../src/main/forkContext.ts'
 import { listCapabilityInventories } from '../src/main/capability-sync/inventory.ts'
 import { qoderHistoryForkPoints } from '../src/main/historyFork.ts'
+import { EventStream } from '../src/renderer/components/EventStream.tsx'
+
+Object.assign(DOMPurify, { sanitize: (html: string) => html })
 
 const native = { enabledPlugins: { demo: true }, mcpServers: { demo: { type: 'http', url: 'https://example.com/mcp', headers: { 'X-Api-Key': 'fixture-secret' } } } }
 const canonical = parseNativeConfig(JSON.stringify(native))
@@ -22,12 +28,51 @@ assert.deepEqual(projectQoderByok([{ providerId: 'p', displayName: 'P', baseUrl:
   [{ id: 'p', name: 'P', baseUrl: 'https://example.com', protocol: 'anthropic', kind: 'provider', models: ['m'] }])
 const transcript = projectQoderHistory([{ type: 'user', uuid: 'u', timestamp: '2026-11-09T00:00:00Z', message: { content: 'question' } },
   { type: 'assistant', uuid: 'a', timestamp: '2026-11-09T00:00:01Z', message: { content: [{ type: 'text', text: 'answer' }] } }], 'native')
-assert.deepEqual(transcript.map(event => [event.type, event.payload.nativeMessageId]), [['user_message', 'u'], ['agent_message', 'a']])
+assert.deepEqual(transcript.map(event => [event.type, event.payload.nativeMessageId]), [['user_message', 'u'], ['agent_message', 'a'], ['turn_completed', undefined]])
 assert.equal(transcript[0].ts, Date.parse('2026-11-09T00:00:00Z'))
+assert.equal(transcript[2].ts, Date.parse('2026-11-09T00:00:01Z'))
 const live = transcript.map(event => ({ ...event, seq: event.seq + 100, payload: { ...event.payload, nativeMessageId: 'stream-envelope' } }))
 assert.deepEqual(qoderHistoryForkPoints(live, transcript), [{ eventSeq: 101, kind: 'message', nativeId: 'a' }])
 assert.deepEqual(qoderHistoryForkPoints(live, [...transcript, { ...transcript[1], payload: { ...transcript[1].payload, nativeMessageId: 'another' } }]), [], 'ambiguous repeated replies cannot invent a native boundary')
 assert.deepEqual(qoderHistoryForkPoints(transcript, [...transcript, { ...transcript[1], payload: { ...transcript[1].payload, nativeMessageId: 'another' } }]), [{ eventSeq: 1, kind: 'message', nativeId: 'a' }])
+
+const multiQoder = projectQoderHistory([
+  { type: 'user', uuid: 'u1', timestamp: '2026-11-09T00:00:00Z', message: { content: 'first' } },
+  { type: 'assistant', uuid: 'a1', timestamp: '2026-11-09T00:00:01Z', message: { content: [{ type: 'thinking', thinking: 'think' }, { type: 'tool_use', id: 'bash-1', name: 'Bash', input: { command: 'pwd' } }] } },
+  { type: 'user', uuid: 'u1-res', timestamp: '2026-11-09T00:00:02Z', message: { content: [{ type: 'tool_result', tool_use_id: 'bash-1', content: '/repo', is_error: false }] } },
+  { type: 'assistant', uuid: 'a2', timestamp: '2026-11-09T00:00:04Z', message: { content: [{ type: 'text', text: 'first done' }] } },
+  { type: 'user', uuid: 'u2', timestamp: '2026-11-09T00:01:00Z', message: { content: 'second' } },
+  { type: 'assistant', uuid: 'a3', timestamp: '2026-11-09T00:01:02Z', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'second done' }] } },
+  { type: 'result', subtype: 'success', is_error: false, timestamp: '2026-11-09T00:01:03Z' },
+  { type: 'user', uuid: 'u3', timestamp: '2026-11-09T00:02:00Z', message: { content: 'third fail' } },
+  { type: 'assistant', uuid: 'a4', timestamp: '2026-11-09T00:02:01Z', message: { content: [{ type: 'text', text: 'partial' }] } },
+  { type: 'result', subtype: 'error_during_execution', is_error: true, result: 'boom', timestamp: '2026-11-09T00:02:02Z' }
+], 'native-multi')
+assert.deepEqual(multiQoder.filter(e => e.type === 'turn_completed').map(e => [e.state, e.ts]), [
+  ['success', Date.parse('2026-11-09T00:00:04Z')],
+  ['success', Date.parse('2026-11-09T00:01:03Z')],
+  ['failed', Date.parse('2026-11-09T00:02:02Z')]
+], 'Qoder history closes completed and failed turns with accurate timestamps')
+const qoderMarkup = renderToStaticMarkup(createElement(EventStream, { sessionId: 'qoder-restored', status: 'idle', events: multiQoder }))
+assert.equal((qoderMarkup.match(/processed-fold closed/g) || []).length, 1, 'Qoder turn with thinking/tool work collapses after restore')
+assert.equal((qoderMarkup.match(/processed-fold open/g) || []).length, 0, '中断/报错回合也默认折叠，不再强制展开过程')
+assert.match(qoderMarkup, /turn-interrupted-body kind-error is-partial/,
+  'failed turn explains the interruption in the reply body (终态错误提升到正文，不再单独成折叠步骤)')
+assert.match(qoderMarkup, /执行错误[\s\S]*boom/, 'the terminal error message stays visible outside the fold')
+assert.match(qoderMarkup, /partial/, 'the partial reply is kept above the interruption reason')
+
+const unfinishedQoder = projectQoderHistory([
+  { type: 'user', uuid: 'uo1', timestamp: '2026-11-09T00:03:00Z', message: { content: 'pending tool' } },
+  { type: 'assistant', uuid: 'ao1', timestamp: '2026-11-09T00:03:01Z', message: { content: [{ type: 'text', text: 'running' }, { type: 'tool_use', id: 'bash-open', name: 'Bash', input: { command: 'sleep 1' } }] } }
+], 'native-unfinished')
+assert.equal(unfinishedQoder.some(e => e.type === 'turn_completed'), false, 'unresolved tool_use without result must not emit turn_completed')
+
+const trailingToolQoder = projectQoderHistory([
+  { type: 'user', uuid: 'ut1', timestamp: '2026-11-09T00:04:00Z', message: { content: 'narration then tool' } },
+  { type: 'assistant', uuid: 'at1', timestamp: '2026-11-09T00:04:01Z', message: { content: [{ type: 'text', text: 'step' }, { type: 'tool_use', id: 'bash-tail', name: 'Bash', input: { command: 'ls' } }] } },
+  { type: 'user', uuid: 'ut1-res', timestamp: '2026-11-09T00:04:02Z', message: { content: [{ type: 'tool_result', tool_use_id: 'bash-tail', content: 'ok', is_error: false }] } }
+], 'native-trailing')
+assert.equal(trailingToolQoder.some(e => e.type === 'turn_completed'), false, 'narration + tool without final reply must stay open')
 const context = computeContext([{ sessionId: 's', seq: 0, ts: 0, type: 'system_notice', payload: { kind: 'usage', usage: { inputTokens: 0, outputTokens: 0, contextUsedPercentage: 21.5 } } }])
 assert.equal(context.used, 0)
 assert.equal(context.usedPercentage, 21.5)

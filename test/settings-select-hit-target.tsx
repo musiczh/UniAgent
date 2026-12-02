@@ -14,9 +14,13 @@ function renderFeishuSettings(configured = true): ReactElement {
   dispatcher.current = {
     useState(initial: unknown) {
       const index = stateIndex++
-      // feishu 状态位于 SettingsPanel 主组件 useState 序列的第 27 个（紧邻 assistantPage 的 'config' 状态之后）；
-      // 在此之前新增 useState 时需同步更新该索引。
-      const value = index === 27 && configured
+      // feishu 状态位于 SettingsPanel 主组件 useState 序列的第 29 个（assistantPage 之前）。
+      // 当前顺序：category, detailView, diag, teams, teamUnavailableReasons, teamMemberUnavailableReasons,
+      // teamError, roles, rolesError, presets, copied, logFilter, selectedDiagnostics, appConfig,
+      // shortcutSaving, shortcutError, appVersion, appUpdate, appUpdateBusy, prefs, projects, prefsError,
+      // busyAgent, bulkUpdate, checkingAgent, lifecycleError, redetectingAgents, quotaByAgent,
+      // updateBlocked, feishu, assistantPage。在此之前新增 useState 时需同步更新该索引。
+      const value = index === 29 && configured
         ? { appId: 'cli_test', connected: true }
         : initial === 'config' ? 'feishu' : typeof initial === 'function' ? (initial as () => unknown)() : initial
       return [value, () => {}]

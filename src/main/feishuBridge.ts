@@ -1,20 +1,27 @@
 import { buildDecisionAnswer } from '../shared/approvalDecision'
 import { INTERNAL_DISTRIBUTION } from '../shared/distribution'
 export { buildDecisionAnswer } from '../shared/approvalDecision'
-import { parseAssistantCommand } from '../shared/assistant'
-import type { AssistantConversationSelection } from '../shared/assistantConversation'
+import { parseAssistantCommand, type PersonalAssistant } from '../shared/assistant'
+import { resolveAssistantConversationConfig, type AssistantConversationSelection } from '../shared/assistantConversation'
+import {
+  assistantEligibleAgents,
+  confirmSelectionFromView,
+  feishuAssistantNewCard,
+  feishuAssistantNewSummary,
+  resolveAssistantNewCardView
+} from './feishuAssistantNewCard'
 import { resolveAgentModel, resolveAgentPermission, resolveModelEffort, withLastAgentChoices } from '../shared/agentChoices'
 import { powerMonitor, systemPreferences } from 'electron'
 import { WSClient, EventDispatcher, Client, defaultHttpInstance, normalizeCardAction } from '@larksuiteoapi/node-sdk'
-import { constants, readFileSync } from 'node:fs'
+import { constants } from 'node:fs'
 import { randomUUID, createHash } from 'node:crypto'
 import { mkdir, open, realpath, rm, stat, type FileHandle } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Orchestrator } from './orchestrator'
-import { teamInteractionForUser, teamQuestionParams } from '../shared/teamQuestions'
+import { teamInteractionForUser } from '../shared/teamQuestions'
 import type { TeamService, TeamInitialTurn } from './teamService'
-import type { TeamCreateProjectInput, TeamDefinition, TeamProject, TeamInteraction } from '../shared/teamTypes'
+import type { TeamCreateProjectInput, TeamDefinition, TeamProject } from '../shared/teamTypes'
 import type { Requirement } from '../shared/requirementTypes'
 import type { FeishuThreadStore } from './feishuThreadStore'
 import { appendFeishuContext, splitFeishuContext } from '../shared/feishuContext'
@@ -22,9 +29,10 @@ import { stripAssistantContext } from './assistant/context'
 import { asInteractionRequest, planFeedbackInAnswer } from '../shared/interactionRequests'
 import { agentForSession, isToolSession } from '../shared/types'
 import { isSessionBusy } from '../shared/sessionStatus'
-import { feishuModelCard, feishuModelPatch, feishuModelSummary, modelDepth, selectFeishuModel, type FeishuModelSelection } from './feishuModelCard'
+import { feishuModelCard, feishuModelPatch, feishuModelSummary, modelDepth, selectFeishuModel, unknownAntigravityDepth, type FeishuModelSelection } from './feishuModelCard'
 import { canRetryRouterRequest, type RouterInput, type RouterRequest, type RouterResolution } from '../shared/router'
-import { feishuRouteAnswer, feishuRouteCard, feishuRouteId, feishuRouteSourceMatches } from './feishuRouting'
+import { feishuRouteAnswer, feishuRouteCard, feishuRouteExecution, feishuRouteId, feishuRouteSourceMatches } from './feishuRouting'
+import { stopReasonExceptionReason } from '../shared/turnInterruption'
 import {
   normalizeQuestions,
   encodeAnswer,
@@ -115,8 +123,10 @@ export interface FeishuBridgeDeps {
    *  refresh — its 话题 ↔ session binding wasn't visible in the app. */
   onSessionCreated?: (session: Session) => void
   onSessionUpdated?: (session: Session) => void
+  getAssistant?: () => Promise<PersonalAssistant>
   assistantCommand?: (sessionId: string, command: 'new' | 'clear', requestId: string, selection?: AssistantConversationSelection) => Promise<Session>
   acceptsSession?: (session: Session) => boolean
+  createAssistantDraft?: (selection: AssistantConversationSelection | undefined, bind: (session: Session) => void, assertCurrent: () => void) => Promise<Session>
   createAssistantSession?: (text: string, attachments: Attachment[], bind: (session: Session) => void, assertCurrent: () => void) => Promise<Session>
 }
 
@@ -137,7 +147,7 @@ interface PendingAnswerable {
 interface RequestCardState {
   sessionId: string
   requestSeq: number
-  messageId?: string
+  messages: Map<string, { link: FeishuThreadLink; messageId: string }>
   kind: string
   v2: boolean
   source?: 'feishu'
@@ -184,6 +194,23 @@ interface ModelCardState {
   id: string
   link: FeishuThreadLink
   selection: FeishuModelSelection
+  unknownDepth?: boolean
+  messageId?: string
+  submitting?: boolean
+  resolved?: object
+}
+
+interface AssistantNewCardState {
+  id: string
+  scopeKey: string
+  mode: 'bound' | 'unbound'
+  chatId: string
+  anchorId: string
+  threadId?: string
+  inGroup: boolean
+  botAppId?: string
+  link?: FeishuThreadLink
+  selection?: AssistantConversationSelection
   messageId?: string
   submitting?: boolean
   resolved?: object
@@ -194,6 +221,11 @@ interface ProgressCardState {
   teamWaiting?: boolean
   lastTurnEvent?: UAEvent
   sessionId: string
+  pendingSession?: Session
+  pendingLink?: FeishuThreadLink
+  mirrors?: Map<string, ProgressCardState>
+  mirrored?: true
+  inputPending?: boolean
   turnId?: string
   previous?: ProgressCardState
   cardId?: string
@@ -216,7 +248,7 @@ interface ProgressCardState {
   lastEventSeq: number
   lastSuccessAt?: number
   lastHealthAt?: number
-  final?: { event: UAEvent; success: boolean; result: string; endedAt: number; link?: FeishuThreadLink; sending?: boolean; sent?: boolean; replySkipped?: boolean; retryAt?: number; failureCount?: number }
+  final?: { event: UAEvent; success: boolean; result: string; endedAt: number; link?: FeishuThreadLink; sending?: boolean; sent?: boolean; replySkipped?: boolean; gaveUp?: boolean; retryAt?: number; failureCount?: number }
   cardFinished?: boolean
   streamingClosed?: boolean
   failureCount?: number
@@ -291,8 +323,8 @@ export class FeishuBridge {
   private pending = new Map<string, PendingAnswerable>()
   private teamPushRevisions = new Map<string, string>()
   private teamPushPending = new Map<string, symbol>()
+  private teamPushFailures = new Map<string, { runId: number; count: number; retryAt?: number; stopped?: boolean }>()
   private teamCards = new Map<string, { revision: number; messageId?: string; source?: 'feishu'; submitting?: boolean }>()
-  private teamMaterialMessages = new Set<string>()
   /** sessionId/requestId → each approval awaiting a button decision. Lets the
    *  resolved card echo WHAT was approved (which files / command), mirroring the
    *  question card that replays the answered questions after submit. */
@@ -300,7 +332,7 @@ export class FeishuBridge {
   private requestCards = new Map<string, RequestCardState>()
   private requestEvents = new Map<string, UAEvent>()
   /** sessionId → the inbound message we reacted to (removed when the turn ends). */
-  private ack = new Map<string, { messageId: string; reactionId?: string }>()
+  private ack = new Map<string, { sessionId: string; messageId: string; reactionId?: string }>()
   /** message_ids WE sent (root/replies) — inbound echoes of these are dropped so
    *  the bot never treats its own message as user input (self-reply death loop). */
   private sentMessageIds = new Set<string>()
@@ -311,6 +343,7 @@ export class FeishuBridge {
   /** Explicit business failures may retry in-process even while disk says pending. */
   private retryableInbound = new Set<string>()
   private progressCards = new Map<string, ProgressCardState>()
+  private mirroredCards = new Set<ProgressCardState>()
   private finishingCards = new Set<ProgressCardState>()
   private clientAppId: string | undefined
   private clientAppSecret: string | undefined
@@ -567,6 +600,8 @@ export class FeishuBridge {
     if (this.routeRetryTimer) clearTimeout(this.routeRetryTimer)
     this.routeRetryTimer = undefined
     this.modelCards.clear()
+    this.assistantNewCards.clear()
+    this.activeAssistantNewCards.clear()
     this.log(undefined, 'connection_stop', { preserved: preserveProgress, cards: this.allProgressCards().length })
     const ws = this.ws
     this.ws = null
@@ -590,14 +625,15 @@ export class FeishuBridge {
       this.requestEvents.clear()
       this.teamPushRevisions.clear()
       this.teamPushPending.clear()
+      this.teamPushFailures.clear()
       this.teamCards.clear()
-      this.teamMaterialMessages.clear()
       this.ack.clear()
       for (const state of this.allProgressCards()) {
         if (state.timer) clearInterval(state.timer)
         this.logProgress(state, 'progress_discarded', { reason: 'bridge_stopped_or_bot_changed' })
       }
       this.progressCards.clear()
+      this.mirroredCards.clear()
       this.finishingCards.clear()
       this.sentMessageIds.clear()
     }
@@ -619,9 +655,10 @@ export class FeishuBridge {
     for (const [key, card] of this.requestCards) {
       if (card.resolved) this.enqueuePush(card.sessionId, () => this.patchRequestCard(key, card))
     }
-    for (const [key, event] of this.requestEvents) {
-      if (event.state === 'pending' && !event.payload.interactionExpired && !this.requestCards.has(key) && this.shouldPushFor(event.sessionId) && (!this.deps.orchestrator.getSessionById(event.sessionId)?.teamBinding || event.payload.method === 'local/plan' || event.payload.channel === 'side')) this.enqueuePush(event.sessionId, () => this.pushEvent(event))
+    for (const event of this.requestEvents.values()) {
+      if (event.state === 'pending' && !event.payload.interactionExpired && this.shouldPushFor(event.sessionId) && (!this.deps.orchestrator.getSessionById(event.sessionId)?.teamBinding || event.payload.method === 'local/plan' || event.payload.channel === 'side')) this.enqueuePush(event.sessionId, () => this.pushEvent(event))
     }
+    this.teamPushFailures.clear()
     this.handleTeamChanged()
     void this.syncThreadTitles()
     void this.syncRouterRequests().catch(error => this.deps.onError?.(safeErr(error)))
@@ -629,20 +666,20 @@ export class FeishuBridge {
 
   private async syncThreadTitles(): Promise<void> {
     const client = this.client
-    for (const link of this.deps.threadStore.all()) {
+    for (const sessionId of new Set(this.deps.threadStore.all().map(link => link.sessionId))) {
       if (this.client !== client) return
-      const session = this.deps.orchestrator.getSessionById(link.sessionId)
+      const session = this.deps.orchestrator.getSessionById(sessionId)
       if (session) this.handleSessionUpdated(session)
-      await this.pushChains.get(link.sessionId)
+      await this.pushChains.get(sessionId)
     }
   }
 
   private allProgressCards(): ProgressCardState[] {
-    return [...this.progressCards.values(), ...this.finishingCards]
+    return [...this.progressCards.values(), ...this.mirroredCards, ...this.finishingCards]
   }
 
   private ownsProgress(progress: ProgressCardState): boolean {
-    return this.progressCards.get(progress.sessionId) === progress || this.finishingCards.has(progress)
+    return this.progressCards.get(progress.sessionId) === progress || this.finishingCards.has(progress) || this.mirroredCards.has(progress)
   }
 
   /** Detach powerMonitor listeners; call on app teardown. */
@@ -864,12 +901,18 @@ export class FeishuBridge {
       !(ev.payload.source === 'mcp' && this.deps.orchestrator.getSessionById(ev.sessionId)?.teamBinding)) {
       this.deps.threadStore.patch(ev.sessionId, {
         driver: ev.payload.source === 'feishu' ? 'feishu' : 'app',
-        lastPushedSeq: 0
+        ...(this.deps.threadStore.forSession(ev.sessionId).length <= 1 ? { lastPushedSeq: 0 } : {})
       })
     }
     if (!this.deps.getSettings()?.enabled) return
     this.mirrorAssistantInput(ev)
     const { type, state } = ev
+    if (ev.payload.postCompletion) {
+      if (type === 'agent_message' && ev.payload.phase === 'final_answer' && ev.payload.channel !== 'side' && this.shouldPushFor(ev.sessionId)) {
+        this.enqueuePush(ev.sessionId, () => this.pushEvent(ev))
+      }
+      return
+    }
     if (type === 'system_notice' && ev.payload.kind === 'assistant_management_result') {
       if (this.shouldPushFor(ev.sessionId)) this.enqueuePush(ev.sessionId, () => this.pushEvent(ev))
       return
@@ -894,6 +937,7 @@ export class FeishuBridge {
       current.lastEventAt = Date.now()
       current.lastEventType = ev.type
       current.lastEventSeq = ev.seq
+      if (type === 'user_message' || type === 'turn_started') current.inputPending = false
     }
     const continued = type === 'user_message' && ev.payload.source === 'feishu' && ev.payload.appendedToTurn === true && !ev.payload.asyncQuestion &&
       !!current && !current.final && !current.interruptRequested
@@ -917,8 +961,7 @@ export class FeishuBridge {
       this.enqueuePush(ev.sessionId, () => this.clearAck(ev.sessionId))
       const progress = this.progressCards.get(ev.sessionId)
       const team = this.deps.orchestrator.getSessionById(ev.sessionId)?.teamBinding && this.deps.teams ? this.deps.teams.binding(ev.sessionId).p : undefined
-      if (progress && team && state === 'success' && ['running', 'waiting_members', 'waiting_user'].includes(team.status) &&
-        (team.assignments.some(a => a.runId === team.runId && (!a.endedAt || a.status === 'succeeded' && !a.review)) || team.interactions.some(i => i.runId === team.runId && i.state === 'pending') || team.inbox.some(i => i.runId === team.runId && i.state === 'pending'))) {
+      if (progress && team && state === 'success' && !team.error && ['running', 'waiting_members', 'waiting_user'].includes(team.status) && hasPendingTeamWork(team)) {
         progress.teamWaiting = true; progress.lastTurnEvent = ev; progress.teamRunId = team.runId; progress.status = 'waiting'
         progress.segments.set('__team__', 'Leader 本轮处理完成，等待团队交付或用户答复。')
         this.scheduleProgressFlush(progress); this.queueProgressFlush(progress)
@@ -927,10 +970,14 @@ export class FeishuBridge {
       if (progress) {
         const success = state === 'success'
         const latestAnswer = this.deps.orchestrator.latestAgentMessageText(ev.sessionId).trim()
-        const lastSegment = [...progress.segments.values()].at(-1) || ''
+        const lastSegment = [...progress.segments.entries()].filter(([id]) => !id.startsWith('__')).at(-1)?.[1] || ''
+        const stopReasonText = success ? undefined : stopReasonExceptionReason(ev.payload?.stopReason)
+        const failureDetail = lastSegment || progress.answer || latestAnswer
         const result = success
           ? latestAnswer || progress.answer || lastSegment || '任务已完成。'
-          : lastSegment || progress.answer || latestAnswer || '任务未完成。'
+          : stopReasonText
+            ? failureDetail && !failureDetail.includes(stopReasonText) ? `${stopReasonText}\n${failureDetail}` : stopReasonText
+            : failureDetail || '任务未完成。'
         progress.final = { event: ev, success, result, endedAt: Date.now(), link: this.deps.threadStore.bySession(ev.sessionId) }
         this.progressCards.delete(ev.sessionId)
         this.finishingCards.add(progress)
@@ -947,13 +994,8 @@ export class FeishuBridge {
     if (!current && !this.shouldPushFor(ev.sessionId)) return
     if (type === 'turn_started' || continued) {
       if (!this.progressCards.has(ev.sessionId)) {
-        this.progressCards.set(ev.sessionId, {
-          sessionId: ev.sessionId, replyUuid: randomUUID(),
-          ...(continued ? { turnId: current?.turnId, previous: current } : {}),
-          sequence: 0, startedAt: Date.now(), lastEventAt: Date.now(), status: 'running',
-          lastEventType: ev.type, lastEventSeq: ev.seq,
-          segments: new Map([['__start__', continued ? '已收到补充要求，正在继续处理。' : 'Agent 已开始处理任务。']])
-        })
+        this.createProgress(ev, continued ? '已收到补充要求，正在继续处理。'
+          : 'Agent 已开始处理任务。', continued ? current : undefined)
       }
       const progress = this.progressCards.get(ev.sessionId)!
       if (progress.teamWaiting) { progress.teamWaiting = false; progress.status = 'running'; progress.segments.delete('__team__') }
@@ -992,30 +1034,65 @@ export class FeishuBridge {
       const sid = p.memberSessions[p.team.leaderMemberId]
       if (!sid || !this.deps.orchestrator.getSessionById(sid)) continue
       const progress = this.progressCards.get(sid)
-      if (progress?.teamWaiting && progress.teamRunId === p.runId) {
-        if (['completed', 'failed', 'interrupted'].includes(p.status) && progress.lastTurnEvent) {
-          progress.final = { event: { ...progress.lastTurnEvent, state: p.status === 'completed' ? 'success' : p.status === 'interrupted' ? 'cancelled' : 'failed' }, success: p.status === 'completed', result: p.error || progress.answer || this.deps.orchestrator.latestAgentMessageText(sid), endedAt: Date.now(), link: this.deps.threadStore.bySession(sid) }
+      if (progress?.teamWaiting) {
+        if (progress.teamRunId !== p.runId && progress.lastTurnEvent) {
+          // A new team run started while this card still waited for the old one; it
+          // can never receive another update, so close it instead of leaking it.
+          progress.final = {
+            event: { ...progress.lastTurnEvent, state: 'cancelled' }, success: false,
+            result: '团队已进入新一轮执行，本张进度卡片已结束。', endedAt: Date.now(), replySkipped: true,
+            link: this.deps.threadStore.bySession(sid)
+          }
+          this.progressCards.delete(sid); this.finishingCards.add(progress)
+        } else if (progress.teamRunId === p.runId && ['completed', 'failed', 'interrupted'].includes(p.status) && progress.lastTurnEvent) {
+          progress.final = { event: { ...progress.lastTurnEvent, state: p.status === 'completed' ? 'success' : p.status === 'interrupted' ? 'cancelled' : 'failed' }, success: p.status === 'completed', result: p.error || progress.answer || this.deps.orchestrator.latestAgentMessageText(sid) || (p.status === 'completed' ? '任务已完成。' : '任务未完成。'), endedAt: Date.now(), link: this.deps.threadStore.bySession(sid) }
           this.progressCards.delete(sid); this.finishingCards.add(progress)
         } else {
           progress.segments.set('__team__', `团队进展：${p.assignments.filter(a => a.runId === p.runId && a.status === 'succeeded').length} 项已交付 · ${p.interactions.some(i => i.state === 'pending' && teamInteractionForUser(i, p.team.leaderMemberId)) ? '等待你的答复' : '等待 Leader 继续处理'}`)
+          if (progress.teamRunId === p.runId && p.status === 'waiting_user' && progress.lastTurnEvent && !hasPendingTeamWork(p)) {
+            this.scheduleIdleTeamProgressSettle(p.id, sid, progress)
+          }
         }
         this.scheduleProgressFlush(progress); this.queueProgressFlush(progress)
       }
       if (p.archivedAt || this.teamPushPending.has(p.id)) continue
+      const failure = this.teamPushFailures.get(p.id)
+      if (failure && failure.runId !== p.runId) this.teamPushFailures.delete(p.id)
+      else if (failure && (failure.stopped || (failure.retryAt || 0) > Date.now())) continue
       const updateOnly = !this.shouldPushFor(sid)
       if (updateOnly && !p.interactions.some(i => this.teamCards.has(i.id) && this.teamCards.get(i.id)!.revision !== i.revision)) continue
       const signature = JSON.stringify([updateOnly, p.runId, p.status, p.phase, p.summary, p.error, p.activeMs, p.finalResult?.summary, p.assignments.map(a => [a.id, a.title, a.status, a.activeMs]), p.interactions.filter(i => !updateOnly || this.teamCards.has(i.id)).map(i => [i.id, i.revision, i.state])])
       if (signature === this.teamPushRevisions.get(p.id)) continue
       const token = Symbol(p.id)
+      const client = this.client
       const generation = this.connectionGeneration
       this.teamPushPending.set(p.id, token)
       this.enqueuePush(sid, async () => {
         try {
           if (!await this.pushTeamProject(p, updateOnly)) return
+          this.teamPushFailures.delete(p.id)
           this.teamPushRevisions.set(p.id, signature)
           setImmediate(() => this.handleTeamChanged())
-        }
-        finally {
+        } catch (error) {
+          if (this.client !== client || this.connectionGeneration !== generation) return
+          const previous = this.teamPushFailures.get(p.id)
+          const count = (previous?.runId === p.runId ? previous.count : 0) + 1
+          const details = feishuErrorDetails(error)
+          const permanent = details.httpStatus === 403
+          const retryStopped = permanent || count >= PROGRESS_MAX_FAILURES
+          const retryInMs = retryStopped
+            ? undefined
+            : Math.min(PROGRESS_RETRY_MAX_MS, PROGRESS_RETRY_BASE_MS * 2 ** Math.min(count - 1, 4))
+          this.teamPushFailures.set(p.id, {
+            runId: p.runId,
+            count,
+            retryAt: retryInMs === undefined ? undefined : Date.now() + retryInMs,
+            stopped: retryStopped
+          })
+          this.reportError('feishu_push_failed', '推送飞书消息', error, {
+            sessionId: sid, projectId: p.id, failureCount: count, retryInMs, retryStopped
+          })
+        } finally {
           if (this.teamPushPending.get(p.id) === token) {
             this.teamPushPending.delete(p.id)
             if (this.connectionGeneration !== generation) setImmediate(() => this.handleTeamChanged())
@@ -1023,6 +1100,32 @@ export class FeishuBridge {
         }
       })
     }
+  }
+
+  /**
+   * Re-verify after synchronous runtime hooks (such as `tick()` waking the Leader
+   * right after `syncRuntime()`) before retiring a waiting Leader progress card.
+   */
+  private scheduleIdleTeamProgressSettle(projectId: string, sessionId: string, progress: ProgressCardState): void {
+    queueMicrotask(() => {
+      if (!this.client || !this.deps.teams) return
+      if (this.progressCards.get(sessionId) !== progress || !progress.teamWaiting || progress.final || !progress.lastTurnEvent) return
+      const latest = this.deps.teams.catalog().projects.find(item => item.id === projectId)
+      if (!latest || latest.runId !== progress.teamRunId || latest.status !== 'waiting_user' || hasPendingTeamWork(latest)) return
+      if (Object.values(latest.memberSessions).some(id => isSessionBusy(this.deps.orchestrator.getSessionById(id)?.status))) return
+      const isFailed = Boolean(latest.error)
+      progress.final = {
+        event: { ...progress.lastTurnEvent, state: isFailed ? 'failed' : 'success' },
+        success: !isFailed,
+        result: latest.error || this.deps.orchestrator.latestAgentMessageText(sessionId).trim() || progress.answer || '任务已完成。',
+        endedAt: Date.now(),
+        link: this.deps.threadStore.bySession(sessionId)
+      }
+      this.progressCards.delete(sessionId)
+      this.finishingCards.add(progress)
+      this.scheduleProgressFlush(progress)
+      this.queueProgressFlush(progress)
+    })
   }
 
   private async pushTeamProject(p: TeamProject, updateOnly = false): Promise<boolean> {
@@ -1035,6 +1138,8 @@ export class FeishuBridge {
     if (!link) throw new Error('team_notification_thread_unavailable')
     let synced = true
     for (const i of p.interactions.filter(i => teamInteractionForUser(i, p.team.leaderMemberId))) {
+      // Historical leader questions are no longer answerable or published as cards.
+      if (i.kind === 'leader_question') continue
       const old = this.teamCards.get(i.id)
       if (old?.revision === i.revision || (!old && (updateOnly || i.state !== 'pending'))) continue
       const role = p.team.members.find(m => m.id === i.memberId)?.role.name || 'Leader'
@@ -1045,18 +1150,12 @@ export class FeishuBridge {
           const { kind, method, params, submittedAnswer } = i.event!.payload
           const answerKind = questionAnswerKind(kind, method)
           detail = questionAnswerDetail(normalizeQuestions(answerKind, params), i.answer ?? submittedAnswer, answerKind)
-        } else if (i.state === 'answered' && i.kind === 'leader_question') {
-          const fields = normalizeQuestions('question', teamQuestionParams(i))
-          detail = questionAnswerDetail(fields, i.answer ?? { answers: Object.fromEntries((i.questions || []).map(q => [q.id, { answers: q.answer ? [q.answer] : [] }])) }, 'question')
         }
         const answer = (i.answer ?? i.event?.payload.submittedAnswer) as any
         const planLabel = answer?.decision === 'approved' ? '已确认' : answer?.decision === 'rejected' ? '已反馈' : '已跳过'
         const label = i.state !== 'answered' ? '已失效' : i.event?.payload.kind === 'planMode' ? (old?.source === 'feishu' ? planLabel : '已在 UniAgent App 处理 · ' + planLabel) : i.kind === 'native_approval' ? '已处理'
           : old?.source === 'feishu' ? '已回答' : '已在 UniAgent App 回复'
         card = resolvedCard(label, detail, i.kind !== 'native_approval' || i.event?.payload.kind === 'planMode')
-      } else if (i.kind === 'leader_question') {
-        const fields = normalizeQuestions('question', teamQuestionParams(i))
-        card = questionFormCard('question', i.id, i.sessionId, fields)
       } else if (i.kind === 'native_question') {
         const ev = i.event!
         const answerKind = questionAnswerKind(ev.payload.kind, ev.payload.method)
@@ -1065,14 +1164,6 @@ export class FeishuBridge {
       } else {
         const ev = i.event!
         card = approvalCard(ev.payload.kind, ev.payload.method, i.requestId!, i.sessionId, ev.payload.params, ev.payload.options)
-      }
-      let materialError = false
-      try { await this.addTeamMaterials(card, p, i, link, client, generation) } catch (error) {
-        if (this.client !== client || this.connectionGeneration !== generation) return false
-        materialError = true; synced = false
-        card = noteCard('决策材料发送失败', '完整材料尚未发送成功，请点击「重发完整材料」；发送成功后，可在本卡填写并提交回答。' + '\n\n' + safeErr(error))
-        ;(card as any).elements.push({ tag: 'action', actions: [button('重发完整材料', 'primary', { sessionId: i.sessionId, requestId: i.requestId || i.id, act: 'retryTeamMaterials' })] })
-        this.reportError('team_material_send_failed', '发送团队决策材料', error, { sessionId: leader.id, interactionId: i.id })
       }
       if (this.client !== client || this.connectionGeneration !== generation) return false
       // Pin the revision in every action. A stale card must never answer a newer question.
@@ -1090,39 +1181,12 @@ export class FeishuBridge {
       }
       if (this.client !== client || this.connectionGeneration !== generation) return false
       const tracked: { revision: number; messageId?: string; source?: 'feishu'; submitting?: boolean } = old || { revision: 0 }
-      Object.assign(tracked, { revision: materialError ? 0 : i.revision, messageId })
+      Object.assign(tracked, { revision: i.revision, messageId })
       this.teamCards.set(i.id, tracked)
     }
     if (updateOnly) return true
     if (!Object.values(p.memberSessions).some(id => ['running', 'awaiting-approval', 'queued'].includes(this.deps.orchestrator.getSessionById(id)?.status || ''))) await this.clearAck(leader.id)
     return synced
-  }
-
-  private async addTeamMaterials(card: any, p: TeamProject, interaction: TeamInteraction, link: FeishuThreadLink, client: Client, generation: number): Promise<void> {
-    if (!interaction.decision) return
-    const descriptions: string[] = []
-    for (const ref of interaction.decision.materials) {
-      const artifact = this.deps.teams!.artifact(p.id, ref.artifactId)
-      const label = [ref.questionId, ref.optionLabel, artifact.title].filter(Boolean).join(' · ')
-      const key = `${link.rootMessageId}/${artifact.id}`
-      if (!this.teamMaterialMessages.has(key)) {
-        const buffer = artifact.path ? readFileSync(artifact.path) : Buffer.from(artifact.text || '')
-        if (buffer.length > FILE_LIMIT || createHash('sha256').update(buffer).digest('hex') !== artifact.sha256) throw new Error('决策材料已变化或超出飞书文件大小限制，请在 App 查看')
-        const isImage = !!artifact.path && IMAGE_EXTENSIONS.has(extname(artifact.path).toLowerCase()) && buffer.length <= IMAGE_LIMIT
-        const uploaded = isImage
-          ? await client.im.v1.image.create({ data: { image_type: 'message', image: buffer } })
-          : await client.im.v1.file.create({ data: { file_type: 'stream', file_name: artifact.path ? basename(artifact.path) : artifact.title.replace(/[\/]/g, '_') + '.md', file: buffer } })
-        if (this.client !== client || this.connectionGeneration !== generation) throw new Error('connection_changed')
-        const mediaKey = isImage ? (uploaded as any)?.image_key : (uploaded as any)?.file_key
-        if (!mediaKey) throw new Error('决策材料上传失败')
-        await this.replyMessage(link, isImage ? 'image' : 'file', isImage ? { image_key: mediaKey } : { file_key: mediaKey }, createHash('sha256').update(key).digest('hex').slice(0, 32), client)
-        if (this.client !== client || this.connectionGeneration !== generation) throw new Error('connection_changed')
-        this.teamMaterialMessages.add(key)
-      }
-      descriptions.push(`• ${label}`)
-    }
-    const materialText = `**${interaction.decision.title}**${descriptions.length ? `\n\n固定材料已发送到本话题：\n${descriptions.join('\n')}` : ''}`
-    card.body?.elements?.unshift({ tag: 'markdown', content: materialText })
   }
 
   private async onTeamCardAction(sessionId: string, requestId: string, value: Record<string, unknown>, raw: unknown): Promise<unknown> {
@@ -1133,12 +1197,7 @@ export class FeishuBridge {
       const card = this.teamCards.get(i.id)
       if (!card || card.submitting) throw new Error('回答正在提交，请稍候')
       const act = String(value.act || '')
-      if (act === 'retryTeamMaterials') {
-        this.teamPushRevisions.delete(p.id)
-        setImmediate(() => this.handleTeamChanged())
-        return { toast: { type: 'info', content: '正在重新发送完整材料，发送成功后可在此卡回答' } }
-      }
-      if (card.revision !== i.revision) throw new Error('请先重新发送完整材料后再回答')
+      if (card.revision !== i.revision) throw new Error('问题已更新，请使用最新卡片')
       const pin = (node: any): void => { if (!node || typeof node !== 'object') return; if (node.value?.requestId) Object.assign(node.value, { teamRevision: i.revision, teamInteractionId: i.id }); for (const child of Object.values(node)) if (child && typeof child === 'object') pin(child) }
       if (act === 'revisePlan' && i.event?.payload.kind === 'planMode') {
         const preview = planConfirmationCard(sessionId, requestId, i.event.payload.method, i.event.payload.params, true)
@@ -1148,12 +1207,7 @@ export class FeishuBridge {
       const form = ((raw as any)?.action?.form_value || {}) as Record<string, unknown>
       let answer: unknown
       let feedback: string | undefined
-      if (i.kind === 'leader_question') {
-        const fields = normalizeQuestions('question', teamQuestionParams(i))
-        const encoded = encodeAnswer('question', fields, collectFormValue(fields, form)) as { answers: Record<string, { answers: string[] }> }
-        validateQuestionAnswer('question', fields, encoded)
-        answer = i.decision ? encoded : Object.fromEntries(Object.entries(encoded.answers).map(([key, item]) => [key, item.answers.join('、')]))
-      } else if (i.kind === 'native_question') {
+      if (i.kind === 'native_question') {
         const answerKind = questionAnswerKind(i.event!.payload.kind, i.event!.payload.method)
         if (act === 'cancelQuestion' && (answerKind === 'elicitation' || answerKind === 'zcode')) answer = { action: 'cancel' }
         else if (act === 'submitQuestion') {
@@ -1186,10 +1240,10 @@ export class FeishuBridge {
           }
         } catch (error) {
           card.source = undefined
-          this.reportError('feishu_team_question_submit_failed', '提交专家团回答', error, { sessionId, requestId })
+          this.reportError('feishu_team_question_submit_failed', '提交agent团队回答', error, { sessionId, requestId })
           const leaderId = p.memberSessions[p.team.leaderMemberId]
           const link = this.deps.threadStore.bySession(leaderId)
-          if (link) this.enqueuePush(leaderId, () => this.replyText(link, '专家团回答提交失败：' + safeErr(error) + '。请使用对应卡片重试。'))
+          if (link) this.enqueuePush(leaderId, () => this.replyText(link, 'agent团队回答提交失败：' + safeErr(error) + '。请使用对应卡片重试。'))
         } finally { card.submitting = false }
       })
       return { toast: { type: 'info', content: '正在向 Agent 提交，请等待确认' } }
@@ -1296,7 +1350,7 @@ export class FeishuBridge {
 
   private async startProgressCard(session: Session, progress: ProgressCardState, client: Client): Promise<void> {
     const appId = this.clientAppId
-    const link = await this.progressRequest(progress, 'ensure_thread', () => this.ensureThread(session))
+    const link = progress.pendingLink || await this.progressRequest(progress, 'ensure_thread', () => this.ensureThread(session))
     if (!this.ownsProgress(progress) || this.client !== client) return
     if (!link) throw new Error('飞书话题尚未就绪')
     if (!progress.cardId) {
@@ -1350,7 +1404,7 @@ export class FeishuBridge {
   /** Rebuild the running card every second so elapsed time advances during silent
    *  gaps and stays in sync with the current status and accumulated 模型思考. */
   private scheduleProgressFlush(progress: ProgressCardState): void {
-    if (progress.timer || progress.disabled && (!progress.final || progress.final.sent || progress.final.replySkipped)) return
+    if (progress.timer || progress.disabled && (!progress.final || progress.final.sent || progress.final.replySkipped || progress.final.gaveUp)) return
     progress.timer = setInterval(() => {
       this.queueProgressFlush(progress)
     }, PROGRESS_TICK_MS)
@@ -1359,9 +1413,11 @@ export class FeishuBridge {
 
   private queueProgressFlush(progress: ProgressCardState): void {
     if (!this.ownsProgress(progress)) return
+    if (!progress.mirrored) this.syncProgressMirrors(progress)
     const now = Date.now()
     const final = progress.final
-    if (final && !final.replySkipped && !final.sent && !final.sending && (final.retryAt || 0) <= now && this.client &&
+    if (final && (final.event.state !== 'failed' || progress.disabled) &&
+      !final.replySkipped && !final.sent && !final.gaveUp && !final.sending && (final.retryAt || 0) <= now && this.client &&
       (progress.messageId || progress.failureCount || progress.disabled)) {
       void this.sendProgressFinal(progress)
     }
@@ -1384,13 +1440,49 @@ export class FeishuBridge {
     void this.flushProgressCard(progress)
   }
 
+  private syncProgressMirrors(progress: ProgressCardState): void {
+    const topics = this.deps.threadStore.forSession(progress.sessionId)
+    for (const link of topics.slice(1)) {
+      if (link.botAppId !== this.clientAppId) continue
+      let copy = progress.mirrors?.get(link.rootMessageId)
+      const flushNow = !copy || copy.interruptRequested !== progress.interruptRequested || copy.teamWaiting !== progress.teamWaiting || !!progress.final && !copy.final
+      if (!copy) {
+        if (progress.final) continue
+        copy = {
+          sessionId: progress.sessionId, pendingLink: link, mirrored: true, replyUuid: randomUUID(),
+          startedAt: progress.startedAt, sequence: 0, status: progress.status, segments: progress.segments,
+          lastEventAt: progress.lastEventAt, lastEventType: progress.lastEventType, lastEventSeq: progress.lastEventSeq,
+          teamWaiting: progress.teamWaiting, teamRunId: progress.teamRunId,
+          previous: progress.previous?.mirrors?.get(link.rootMessageId)
+        }
+        ;(progress.mirrors ??= new Map()).set(link.rootMessageId, copy)
+        this.mirroredCards.add(copy)
+        this.scheduleProgressFlush(copy)
+      }
+      copy.status = progress.status
+      copy.turnId = progress.turnId
+      copy.answer = progress.answer
+      copy.interruptRequested = progress.interruptRequested
+      copy.teamWaiting = progress.teamWaiting
+      copy.teamRunId = progress.teamRunId
+      copy.lastEventAt = progress.lastEventAt
+      copy.lastEventType = progress.lastEventType
+      copy.lastEventSeq = progress.lastEventSeq
+      if (progress.final && !copy.final) {
+        const { event, success, result, endedAt, replySkipped } = progress.final
+        copy.final = { event, success, result, endedAt, replySkipped }
+      }
+      if (flushNow) this.queueProgressFlush(copy)
+    }
+  }
+
   private async flushProgressCard(progress: ProgressCardState): Promise<void> {
     const client = this.client
     if (!client || progress.flushing || !this.ownsProgress(progress)) return
     if (progress.previous && !progress.previous.messageId && !progress.previous.disabled && this.ownsProgress(progress.previous)) return
     progress.previous = undefined
     const { sessionId } = progress
-    const session = this.deps.orchestrator.getSessionById(sessionId)
+    const session = this.deps.orchestrator.getSessionById(sessionId) || progress.pendingSession
     if (!session) {
       this.logProgress(progress, 'progress_discarded', { reason: 'session_missing' })
       this.removeProgress(progress)
@@ -1436,7 +1528,8 @@ export class FeishuBridge {
       if (!this.ownsProgress(progress) || this.client !== client) return
       const failureCount = (progress.failureCount || 0) + 1
       const details = feishuErrorDetails(error)
-      const permanent = [INVALID_CARD_IMAGE_KEY_CODE, 200780, 230072, 230075].includes(Number(details.feishuCode)) ||
+      const permanent = details.httpStatus === 403 ||
+        [INVALID_CARD_IMAGE_KEY_CODE, 200780, 230072, 230075].includes(Number(details.feishuCode)) ||
         details.feishuCode === 230099 && /\bErrCode:\s*(?:200570|200780)\b/.test(String(details.feishuMessage))
       const retryStopped = permanent || failureCount >= PROGRESS_MAX_FAILURES
       const retryInMs = retryStopped
@@ -1476,6 +1569,13 @@ export class FeishuBridge {
     }))
     if (!this.ownsProgress(progress)) return
     progress.cardFinished = true
+    if (progress.final?.event.state === 'failed') {
+      progress.final.replySkipped = true
+      if (!progress.pendingSession) {
+        if (!progress.mirrored) this.deliveredReplySeqs.set(progress.sessionId, Math.max(this.deliveredReplySeqs.get(progress.sessionId) ?? -1, progress.final.event.seq))
+        if (progress.mirrored || !this.progressCards.has(progress.sessionId)) this.bump(progress.sessionId, progress.final.event.seq, progress.pendingLink?.rootMessageId)
+      }
+    }
     this.queueProgressFlush(progress)
   }
 
@@ -1486,38 +1586,49 @@ export class FeishuBridge {
     final.sending = true
     try {
       await withFeishuDeadline('send_final_reply', async () => {
-        const session = this.deps.orchestrator.getSessionById(progress.sessionId)
+        const session = this.deps.orchestrator.getSessionById(progress.sessionId) || progress.pendingSession
         if (!session) { this.removeProgress(progress); return }
-        const link = final.link || await this.ensureThread(session)
+        const link = final.link || progress.pendingLink || await this.ensureThread(session)
         if (!this.ownsProgress(progress)) return
         if (!link) throw new Error('飞书会话尚未就绪')
         final.link = link
+        const uuid = progress.pendingSession ? `${progress.replyUuid}-final` : eventReplyId(link, final.event)
         await this.replyMessage(link, 'post', {
           zh_cn: { content: [[{ tag: 'md', text: final.result.trim() || (final.success ? '任务已完成。' : '任务未完成。') }]] }
-        }, `${progress.replyUuid}-final`, client)
+        }, uuid, client)
         if (!this.ownsProgress(progress) || this.clientAppId !== appId) return
         // Record late success too: a timed-out request may have reached Feishu.
         final.sent = true
-        this.deliveredReplySeqs.set(progress.sessionId, Math.max(this.deliveredReplySeqs.get(progress.sessionId) ?? -1, final.event.seq))
+        if (!progress.mirrored) this.deliveredReplySeqs.set(progress.sessionId, Math.max(this.deliveredReplySeqs.get(progress.sessionId) ?? -1, final.event.seq))
         final.retryAt = undefined
         // A newer turn may already own the session's push watermark.
-        if (!this.progressCards.has(progress.sessionId)) this.bump(progress.sessionId, final.event.seq)
+        if (progress.mirrored || !this.progressCards.has(progress.sessionId)) this.bump(progress.sessionId, final.event.seq, link.rootMessageId)
         this.completeProgress(progress)
       })
     } catch (error) {
       if (!this.ownsProgress(progress) || this.client !== client) return
       final.failureCount = (final.failureCount || 0) + 1
-      const retryInMs = Math.min(PROGRESS_RETRY_MAX_MS, PROGRESS_RETRY_BASE_MS * 2 ** Math.min(final.failureCount - 1, 4))
-      final.retryAt = Date.now() + retryInMs
+      const details = feishuErrorDetails(error)
+      const permanent = details.httpStatus === 403
+      const retryStopped = permanent || final.failureCount >= PROGRESS_MAX_FAILURES
+      const retryInMs = retryStopped
+        ? undefined
+        : Math.min(PROGRESS_RETRY_MAX_MS, PROGRESS_RETRY_BASE_MS * 2 ** Math.min(final.failureCount - 1, 4))
+      final.retryAt = retryInMs === undefined ? undefined : Date.now() + retryInMs
+      if (retryStopped) final.gaveUp = true
       this.reportError('feishu_final_reply_failed', '发送飞书最终回复', error, {
-        sessionId: progress.sessionId, replyUuid: progress.replyUuid, failureCount: final.failureCount, retryInMs
+        sessionId: progress.sessionId, replyUuid: progress.replyUuid, failureCount: final.failureCount, retryInMs, retryStopped
       })
+      if (retryStopped) {
+        this.logProgress(progress, 'final_reply_disabled', { reason: permanent ? 'permanent_rejection' : 'retry_limit' })
+        this.completeProgress(progress)
+      }
     } finally { final.sending = false }
   }
 
   private completeProgress(progress: ProgressCardState): void {
     const final = progress.final
-    if (!final || !(final.sent || final.replySkipped) || !progress.cardFinished && !progress.disabled || !this.ownsProgress(progress)) return
+    if (!final || !(final.sent || final.replySkipped || final.gaveUp) || !progress.cardFinished && !progress.disabled || !this.ownsProgress(progress)) return
     this.logProgress(progress, 'progress_finished', { endedAt: final.endedAt })
     this.removeProgress(progress)
   }
@@ -1525,23 +1636,20 @@ export class FeishuBridge {
   private removeProgress(progress: ProgressCardState): void {
     if (progress.timer) clearInterval(progress.timer)
     if (this.progressCards.get(progress.sessionId) === progress) this.progressCards.delete(progress.sessionId)
+    this.mirroredCards.delete(progress)
     this.finishingCards.delete(progress)
   }
 
   private async pushEvent(ev: UAEvent, progress?: ProgressCardState): Promise<void> {
     const session = this.deps.orchestrator.getSessionById(ev.sessionId)
     if (!session) return
-    const link = await this.ensureThread(session)
-    if (!link) return
-    // Dedupe by the水位 — never re-push an event we already delivered.
-    if (ev.seq <= link.lastPushedSeq && ev.type !== 'approval_request') return
-
+    if (!await this.ensureThread(session)) return
+    const links = this.deps.threadStore.forSession(session.id)
     if (ev.type === 'agent_message' || ev.type === 'system_notice' && ev.payload.kind === 'assistant_management_result') {
       const text = String(ev.payload?.text || '').trim()
-      if (text) await this.replyText(link, text)
-      this.bump(ev.sessionId, ev.seq)
+      if (text) await this.pushTextToTopics(ev, links, ev.payload.postCompletion ? `**补充信息**\n\n${text}` : text)
     } else if (ev.type === 'approval_request') {
-      await this.pushApproval(link, ev, progress)
+      await this.pushApproval(links, ev, progress)
     }
   }
 
@@ -1553,12 +1661,23 @@ export class FeishuBridge {
     if (!session) return
     const text = this.deps.orchestrator.latestAgentMessageText(ev.sessionId).trim()
     if (!text) return
-    const link = await this.ensureThread(session)
-    if (!link) return
-    if (ev.seq <= link.lastPushedSeq) return
-    await this.replyText(link, text)
-    this.deliveredReplySeqs.set(ev.sessionId, Math.max(this.deliveredReplySeqs.get(ev.sessionId) ?? -1, ev.seq))
-    this.bump(ev.sessionId, ev.seq)
+    if (!await this.ensureThread(session)) return
+    await this.pushTextToTopics(ev, this.deps.threadStore.forSession(session.id), text)
+  }
+
+  private async pushTextToTopics(ev: UAEvent, links: readonly FeishuThreadLink[], text: string): Promise<void> {
+    const results = await Promise.allSettled(links.map(async link => {
+      if (ev.seq <= link.lastPushedSeq || link.botAppId && link.botAppId !== this.clientAppId) return
+      await withFeishuDeadline('send_session_reply', () => this.replyMessage(link, 'post', {
+        zh_cn: { content: [[{ tag: 'md', text: clip(text) }]] }
+      }, eventReplyId(link, ev)))
+      this.bump(ev.sessionId, ev.seq, link.rootMessageId)
+      if (ev.type === 'turn_completed' && this.deps.threadStore.bySession(ev.sessionId)?.rootMessageId === link.rootMessageId) {
+        this.deliveredReplySeqs.set(ev.sessionId, Math.max(this.deliveredReplySeqs.get(ev.sessionId) ?? -1, ev.seq))
+      }
+    }))
+    const failed = results.find(result => result.status === 'rejected')
+    if (failed) throw failed.reason
   }
 
   /** Remove the "received" reaction once the session's turn ends. */
@@ -1575,9 +1694,9 @@ export class FeishuBridge {
     } catch { /* reaction may already be gone */ }
   }
 
-  private bump(sessionId: string, seq: number): void {
-    const link = this.deps.threadStore.bySession(sessionId)
-    if (link && seq > link.lastPushedSeq) this.deps.threadStore.patch(sessionId, { lastPushedSeq: seq })
+  private bump(sessionId: string, seq: number, rootMessageId?: string): void {
+    const link = rootMessageId === undefined ? this.deps.threadStore.bySession(sessionId) : this.deps.threadStore.topic(sessionId, rootMessageId)
+    if (link && seq > link.lastPushedSeq) this.deps.threadStore.patch(sessionId, { lastPushedSeq: seq }, rootMessageId)
   }
 
   /**
@@ -1625,31 +1744,27 @@ export class FeishuBridge {
       })
     }
     const title = this.threadTitle(session)
-    try {
-      const res = await this.client.im.v1.message.create({
-        data: { receive_id: chatId, msg_type: 'text', content: JSON.stringify({ text: `🧵 ${title}` }) },
-        params: { receive_id_type: 'chat_id' }
-      })
-      const rootId = res.data?.message_id
-      const threadId = res.data?.thread_id
-      if (!rootId) return undefined
-      if (this.clientAppId !== appId) return undefined
-      this.sentMessageIds.add(rootId)
-      return this.deps.threadStore.upsert({
-        sessionId: session.id,
-        chatId,
-        rootMessageId: rootId,
-        rootAppId: appId,
-        botAppId: appId,
-        rootTitle: title,
-        threadId,
-        lastPushedSeq: 0,
-        driver: 'app'
-      })
-    } catch (error) {
-      this.deps.onError?.(safeErr(error))
-      return undefined
-    }
+    const res = await this.client.im.v1.message.create({
+      data: { receive_id: chatId, msg_type: 'text', content: JSON.stringify({ text: `🧵 ${title}` }) },
+      params: { receive_id_type: 'chat_id' }
+    })
+    if (res.code) throw new FeishuBusinessError(res.code, res.msg)
+    const rootId = res.data?.message_id
+    const threadId = res.data?.thread_id
+    if (!rootId) return undefined
+    if (this.clientAppId !== appId) return undefined
+    this.sentMessageIds.add(rootId)
+    return this.deps.threadStore.upsert({
+      sessionId: session.id,
+      chatId,
+      rootMessageId: rootId,
+      rootAppId: appId,
+      botAppId: appId,
+      rootTitle: title,
+      threadId,
+      lastPushedSeq: 0,
+      driver: 'app'
+    })
   }
 
   /** chatId a session should thread into, learned from an inbound private msg. */
@@ -1683,6 +1798,17 @@ export class FeishuBridge {
   }
 
   private async replyMessage(link: FeishuThreadLink, msgType: string, content: object, uuid?: string, client = this.client): Promise<string> {
+    return (await this.replyMessageWithMeta(link, msgType, content, uuid, client)).messageId
+  }
+
+  private async replyMessageWithMeta(
+    link: FeishuThreadLink,
+    msgType: string,
+    content: object,
+    uuid?: string,
+    client = this.client,
+    assertCurrent?: () => void
+  ): Promise<{ messageId: string; threadId?: string }> {
     if (!client) throw new Error('飞书 Bot 未连接')
     if (this.client !== client) throw new Error('飞书 Bot 已停止或切换')
     const appId = this.clientAppId
@@ -1698,13 +1824,15 @@ export class FeishuBridge {
     if (res.code) throw new FeishuBusinessError(res.code, res.msg)
     const mid = res.data?.message_id
     if (!mid) throw new Error('飞书未返回消息 ID')
+    assertCurrent?.()
     if (this.clientAppId !== appId) throw new Error('飞书 Bot 已停止或切换')
     this.sentMessageIds.add(mid)
     const threadId = res.data?.thread_id
-    if (link.replyInThread !== false && threadId && threadId !== link.threadId && this.deps.threadStore.bySession(link.sessionId)?.rootMessageId === link.rootMessageId) {
-      this.deps.threadStore.patch(link.sessionId, { threadId })
+    if (link.replyInThread !== false && threadId && link.sessionId &&
+      this.deps.threadStore.topic(link.sessionId, link.rootMessageId)?.threadId !== threadId) {
+      this.deps.threadStore.patch(link.sessionId, { threadId }, link.rootMessageId)
     }
-    return mid
+    return { messageId: mid, threadId }
   }
 
   private async uploadAttachment(link: FeishuThreadLink, name: string, buffer: Buffer, image: boolean, client: Client, assertCurrent: () => void, uuid?: string): Promise<void> {
@@ -1823,12 +1951,16 @@ export class FeishuBridge {
   }
 
   /** §5.3/5.4 — push an approval/question as a card into the thread. */
-  private async pushApproval(link: FeishuThreadLink, ev: UAEvent, progress?: ProgressCardState): Promise<void> {
-    const key = `${link.sessionId}/${ev.payload.requestId}`
+  private async pushApproval(links: readonly FeishuThreadLink[], ev: UAEvent, progress?: ProgressCardState): Promise<void> {
+    const key = `${ev.sessionId}/${ev.payload.requestId}`
     const latest = this.requestEvents.get(key) || ev
-    if (latest.state !== 'pending' || latest.payload.interactionExpired || this.requestCards.has(key)) return
+    const existing = this.requestCards.get(key)
+    if (latest.state !== 'pending' || latest.payload.interactionExpired || existing?.settled) return
+    const destinations = links.filter(link => (!link.botAppId || link.botAppId === this.clientAppId) && !existing?.messages.has(link.rootMessageId))
+    if (!destinations.length) return
+    const { sessionId } = ev
     const isStale = (): boolean => ev.payload.delivery !== 'async' && ev.payload.method !== 'local/plan' && !!progress && (
-      !!progress.interruptRequested || !!progress.final || this.progressCards.get(link.sessionId) !== progress
+      !!progress.interruptRequested || !!progress.final || this.progressCards.get(sessionId) !== progress
     )
     if (!this.client || isStale()) return
     const { requestId, method, kind, params } = ev.payload
@@ -1845,39 +1977,41 @@ export class FeishuBridge {
       const answerKind = questionAnswerKind(kind, method)
       const fields = normalizeQuestions(answerKind, params)
       card = fields.length
-        ? questionFormCard(answerKind, requestId, link.sessionId, fields, ev.payload.delivery)
-        : noteCard('❓ ' + kindTitle(kind), `${questionPrompt(params)}\n\n请在${link.replyInThread === false ? '聊天' : '本话题'}内直接回复你的答复。`)
+        ? questionFormCard(answerKind, requestId, sessionId, fields, ev.payload.delivery)
+        : noteCard('❓ ' + kindTitle(kind), `${questionPrompt(params)}\n\n请在${links[0].replyInThread === false ? '聊天' : '本话题'}内直接回复你的答复。`)
       const qid = firstQuestionId(params)
       const prop = firstElicitProp(params)
-      this.pending.set(key, { sessionId: link.sessionId, requestId, kind, method, qid, prop, fields })
+      if (!existing) this.pending.set(key, { sessionId, requestId, kind, method, qid, prop, fields })
     } else {
-      card = approvalCard(effectiveKind, method, requestId, link.sessionId, params, ev.payload.options)
+      card = approvalCard(effectiveKind, method, requestId, sessionId, params, ev.payload.options)
       // Remember what this approval is about so the resolved card can echo it
       // (which files / command) after the user presses a button — same idea as
       // the question card replaying the answered questions.
-      this.pendingApprovals.set(key, { sessionId: link.sessionId, requestId, kind: effectiveKind, method, params, options: ev.payload.options })
+      if (!existing) this.pendingApprovals.set(key, { sessionId, requestId, kind: effectiveKind, method, params, options: ev.payload.options })
     }
     const pin = (node: any): void => { if (!node || typeof node !== 'object') return; if (node.value?.requestId) node.value.requestSeq = ev.seq; for (const child of Object.values(node)) if (child && typeof child === 'object') pin(child) }
     pin(card)
-    const tracked: RequestCardState = { sessionId: link.sessionId, requestSeq: ev.seq, kind: effectiveKind, v2: 'schema' in card }
+    const tracked: RequestCardState = existing || { sessionId, requestSeq: ev.seq, kind: effectiveKind, v2: 'schema' in card, messages: new Map() }
     if (ev.payload.channel === 'side') (card as any).header.title.content = '侧边对话 · ' + (card as any).header.title.content
     this.requestCards.set(key, tracked)
-    try {
-      const mid = await this.replyMessage(link, CARD_MSG_TYPE, card)
-      tracked.messageId = mid
+    const results = await Promise.allSettled(destinations.map(async link => {
+      const messageId = await withFeishuDeadline('send_request_card', () => this.replyMessage(link, CARD_MSG_TYPE, card, eventReplyId(link, ev)))
       if (this.requestCards.get(key) !== tracked) return
-      if (tracked.settled) return
-      if (isStale()) {
-        await this.resolveRequestCard({ ...ev, state: 'cancelled' })
-        return
+      tracked.messages.set(link.rootMessageId, { link, messageId })
+      if (!tracked.settled) {
+        this.deps.threadStore.patch(sessionId, { pendingRequestId: requestId }, link.rootMessageId)
       }
-      this.deps.threadStore.patch(link.sessionId, { pendingRequestId: requestId })
-      this.bump(link.sessionId, ev.seq)
-    } catch (error) {
-      if (this.requestCards.get(key) === tracked) this.requestCards.delete(key)
-      this.clearPendingRequest(link.sessionId, requestId)
-      this.reportError('feishu_question_send_failed', '发送提问卡片', error, { sessionId: link.sessionId, requestId })
-      throw error
+    }))
+    if (this.requestCards.get(key) !== tracked) return
+    if (!tracked.settled && isStale()) await this.resolveRequestCard({ ...ev, state: 'cancelled' })
+    if (!tracked.messages.size && !tracked.settled) {
+      this.requestCards.delete(key)
+      this.clearPendingRequest(sessionId, requestId)
+    }
+    const failed = results.find(result => result.status === 'rejected')
+    if (failed) {
+      this.reportError('feishu_question_send_failed', '发送提问卡片', failed.reason, { sessionId, requestId })
+      throw failed.reason
     }
   }
 
@@ -1885,8 +2019,8 @@ export class FeishuBridge {
     const key = `${sessionId}/${requestId}`
     this.pending.delete(key)
     this.pendingApprovals.delete(key)
-    if (this.deps.threadStore.bySession(sessionId)?.pendingRequestId === requestId) {
-      this.deps.threadStore.patch(sessionId, { pendingRequestId: undefined })
+    for (const link of this.deps.threadStore.forSession(sessionId)) {
+      if (link.pendingRequestId === requestId) this.deps.threadStore.patch(sessionId, { pendingRequestId: undefined }, link.rootMessageId)
     }
   }
 
@@ -1915,13 +2049,19 @@ export class FeishuBridge {
 
   private async patchRequestCard(key: string, card: RequestCardState): Promise<void> {
     const client = this.client
-    if (!client || !card.messageId || !card.resolved || this.requestCards.get(key) !== card) return
+    if (!client || !card.resolved || this.requestCards.get(key) !== card) return
     // ponytail: failed patches retry on reconnect; add a timer if same-connection retries are needed.
-    const result = await withFeishuDeadline('update_request_card', () => client.im.v1.message.patch({
-      path: { message_id: card.messageId! }, data: { content: JSON.stringify(card.resolved) }
+    const content = JSON.stringify(card.resolved)
+    const results = await Promise.allSettled([...card.messages].map(async ([root, { messageId }]) => {
+      const result = await withFeishuDeadline('update_request_card', () => client.im.v1.message.patch({
+        path: { message_id: messageId }, data: { content }
+      }))
+      if (result.code) throw new FeishuBusinessError(result.code, result.msg)
+      card.messages.delete(root)
     }))
-    if (result.code) throw new FeishuBusinessError(result.code, result.msg)
-    if (this.requestCards.get(key) === card) this.requestCards.delete(key)
+    if (!card.messages.size && this.requestCards.get(key) === card) this.requestCards.delete(key)
+    const failed = results.find(result => result.status === 'rejected')
+    if (failed) throw failed.reason
   }
 
   // ---- inbound ----
@@ -1940,6 +2080,20 @@ export class FeishuBridge {
   private onInboundMessage(data: any): Promise<void> {
     if (!this.deps.createAssistantSession) return this.handleInboundMessage(data)
     const chatId = String(data?.message?.chat_id || '')
+    const message = data?.message
+    if (message?.chat_type === 'p2p' && data?.sender?.sender_type !== 'app' &&
+      !this.sentMessageIds.has(message.message_id) && !this.isNotificationBindingMessage(data)) {
+      const content = extractMessageContent(message.content, message.message_type)
+      const text = stripMentions(content.text)
+      const link = this.getAssistantPrivateSessions().find(item => item.chatId === chatId && item.botAppId === this.clientAppId)
+      const session = link && this.deps.orchestrator.getSessionById(link.sessionId)
+      if (session && !isToolSession(session) && (!this.deps.acceptsSession || this.deps.acceptsSession(session)) &&
+        text !== '/model' && !parseAssistantCommand(text) &&
+        (text || content.imageKeys.length || content.files.length) &&
+        ![...this.pending.values()].some(request => request.sessionId === session.id)) {
+        this.receiveFeishuInput(session, message.message_id)
+      }
+    }
     const generation = this.connectionGeneration
     return this.enqueueAssistantChat(chatId, () => {
       if (generation !== this.connectionGeneration) throw new Error('connection_changed')
@@ -1975,9 +2129,10 @@ export class FeishuBridge {
     if (this.deps.createAssistantSession && !inGroup) {
       link = this.getAssistantPrivateSessions().find(item => item.chatId === chatId && item.botAppId === this.clientAppId)
     } else {
-      if (threadId) link = this.deps.threadStore.byThread(threadId)
-      if (!link && rootId) link = this.deps.threadStore.byRootMessage(rootId)
-      if (!link && parentId) link = this.deps.threadStore.byRootMessage(parentId)
+      link = (rootId ? this.deps.threadStore.byRootMessage(rootId) : undefined) ||
+        (parentId ? this.deps.threadStore.byRootMessage(parentId) : undefined) ||
+        (threadId ? this.deps.threadStore.byThread(threadId) : undefined)
+      if (link && (link.chatId !== chatId || link.botAppId && link.botAppId !== this.clientAppId)) link = undefined
     }
 
     if (!link && this.deps.router && this.clientAppId && (rootId || parentId || threadId)) {
@@ -1990,9 +2145,12 @@ export class FeishuBridge {
       }
       if (generation !== this.connectionGeneration) throw new Error('connection_changed')
       if (request) {
-        if (request.state === 'bound' && request.targetId) {
-          const original = this.deps.threadStore.bySession(request.targetId)
-          if (original && feishuRouteSourceMatches(request.feishu, original.botAppId, original.chatId)) link = original
+        if (request.state === 'bound' && request.delivery !== 'unknown' && request.targetId) {
+          const target = this.deps.orchestrator.getSessionById(request.targetId)
+          if (target) {
+            await this.prepareRoutedSession(request, target, true)
+            link = this.deps.threadStore.topic(target.id, request.feishu!.rootMessageId)
+          }
         }
         if (!link) {
           const destination = { sessionId: '', chatId, rootMessageId: request.feishu!.rootMessageId, lastPushedSeq: 0 }
@@ -2027,50 +2185,74 @@ export class FeishuBridge {
       const command = bound.config.assistantSnapshot ? parseAssistantCommand(text) : undefined
       if (command && this.deps.assistantCommand) {
         if (hasAttachments) { await this.replyText(link, '会话命令不支持附件，请移除附件后重试'); return }
+        if (command === 'new') {
+          await this.offerAssistantNewCard({
+            mode: 'bound',
+            link: { ...link },
+            chatId,
+            anchorId: link.rootMessageId,
+            threadId: link.threadId,
+            inGroup
+          })
+          return
+        }
         const next = await this.deps.assistantCommand(bound.id, command, messageId)
         link = this.rebindAssistantSession(bound.id, next) || link
         this.deps.onSessionCreated?.(next)
-        await this.replyText(link, command === 'clear' ? '已清空当前对话，长期记忆已保留。' : '已开启新对话。')
+        await this.replyText(link, '已清空当前对话，长期记忆已保留。')
         return
       }
       if (isToolSession(bound)) {
         await this.replyText(link, '这是工具创建的只读会话，请先在 UniAgent 中点击「启用会话」再继续对话。')
         return
       }
-      // Continuing an archived session from Feishu restores it first (out of the
-      // archive drawer) so the turn can run and the user just keeps chatting.
-      if (bound.archived) {
-        if (bound.teamBinding && this.deps.teams) await this.deps.teams.archive(this.deps.teams.binding(bound.id).p.id, false)
-        else await this.deps.orchestrator.setArchived(link.sessionId, false)
-      }
-      this.sessionChat.set(link.sessionId, chatId)
-      const attachments = await this.downloadAttachments(messageId, content)
       const candidates = [...this.pending.values()].filter(request => request.sessionId === link!.sessionId)
-      const referenced = parentId ? candidates.find(request => this.requestCards.get(`${link!.sessionId}/${request.requestId}`)?.messageId === parentId) : undefined
+      const referenced = parentId ? candidates.find(request =>
+        this.requestCards.get(`${link!.sessionId}/${request.requestId}`)?.messages.get(link!.rootMessageId)?.messageId === parentId) : undefined
       const pending = referenced || (candidates.length === 1 ? candidates[0] : undefined)
       if (text && (candidates.length > 1 && !referenced || pending && (pending.fields?.length || 0) > 1)) {
         await this.replyText(link, '当前有多条待答问题，请在对应提问卡片中填写并提交；也可引用某张单题卡片回复。')
         return
       }
-      if (pending && text) {
-        const key = `${link.sessionId}/${pending.requestId}`
-        const card = this.requestCards.get(key)
-        if (card?.submitting) { await this.replyText(link, '回答正在提交，请稍候。'); return }
-        const answer = buildQuestionAnswer(pending, text)
-        if (card) { card.source = 'feishu'; card.submitting = true }
-        try {
-          const result = await this.deps.orchestrator.respondToRequest(link.sessionId, pending.requestId, answer, { source: 'feishu' })
-          if (!result?.handled) throw new Error('提问已处理或失效，请使用最新卡片')
-          this.clearPendingRequest(link.sessionId, pending.requestId)
-          if (attachments.length) await this.sendFeishuMessage(link.sessionId, '', attachments)
-          void this.reactReceived(link.sessionId, messageId)
-        } catch (error) {
-          if (card) card.source = undefined
-          await this.replyText(link, '回答提交失败：' + safeErr(error) + '。请通过对应提问卡片重试。')
-        } finally { if (card) card.submitting = false }
-      } else {
-        await this.sendFeishuMessage(link.sessionId, text, attachments)
-        void this.reactReceived(link.sessionId, messageId)
+      const answering = !!pending && !!text
+      const answerCard = answering ? this.requestCards.get(`${link.sessionId}/${pending!.requestId}`) : undefined
+      if (answerCard?.submitting) { await this.replyText(link, '回答正在提交，请稍候。'); return }
+      const currentProgress = this.progressCards.get(bound.id)
+      const hadProgress = !!currentProgress && !currentProgress.inputPending
+      const progress = answering ? currentProgress : this.receiveFeishuInput(bound, messageId)
+      if (answering) void this.reactReceived(bound.id, messageId)
+      if (answerCard) answerCard.submitting = true
+      try {
+        // Continuing an archived session from Feishu restores it first (out of the
+        // archive drawer) so the turn can run and the user just keeps chatting.
+        if (bound.archived) {
+          if (bound.teamBinding && this.deps.teams) await this.deps.teams.archive(this.deps.teams.binding(bound.id).p.id, false)
+          else await this.deps.orchestrator.setArchived(link.sessionId, false)
+        }
+        this.sessionChat.set(link.sessionId, chatId)
+        const attachments = await this.downloadAttachments(messageId, content)
+        if (pending && answering) {
+          const answer = buildQuestionAnswer(pending, text)
+          if (answerCard) answerCard.source = 'feishu'
+          try {
+            const result = await this.deps.orchestrator.respondToRequest(link.sessionId, pending.requestId, answer, { source: 'feishu' })
+            if (!result?.handled) throw new Error('提问已处理或失效，请使用最新卡片')
+            this.clearPendingRequest(link.sessionId, pending.requestId)
+            if (attachments.length) await this.sendFeishuMessage(link.sessionId, '', attachments)
+          } catch (error) {
+            if (answerCard) answerCard.source = undefined
+            void this.clearAck(bound.id)
+            await this.replyText(link, '回答提交失败：' + safeErr(error) + '。请通过对应提问卡片重试。')
+          }
+        } else {
+          await this.sendFeishuMessage(link.sessionId, text, attachments)
+        }
+      } catch (error) {
+        if (progress) this.failReceivedInput(progress, error, hadProgress)
+        else void this.clearAck(bound.id)
+        throw error
+      } finally {
+        if (answerCard) answerCard.submitting = false
       }
       return
     }
@@ -2084,21 +2266,49 @@ export class FeishuBridge {
       const anchorId = inGroup ? rootId || parentId || messageId : messageId
       const command = parseAssistantCommand(text)
       if (command) {
+        if (hasAttachments) {
+          await this.replyUnboundAssistant(chatId, anchorId, '会话命令不支持附件，请移除附件后重试', inGroup)
+          return
+        }
+        if (command === 'new' && this.deps.createAssistantDraft) {
+          await this.offerAssistantNewCard({
+            mode: 'unbound',
+            chatId,
+            anchorId,
+            threadId: inGroup ? threadId : undefined,
+            inGroup
+          })
+          return
+        }
         await this.replyUnboundAssistant(chatId, anchorId, '当前没有助手对话，请先发送消息开始对话。', inGroup)
         return
       }
-      const attachments = await this.downloadAttachments(messageId, content)
+      const progress = this.receiveFeishuInput(undefined, messageId, {
+        sessionId: '', chatId, rootMessageId: anchorId, replyInThread: inGroup, lastPushedSeq: 0
+      })
       try {
+        const attachments = await this.downloadAttachments(messageId, content)
         await this.deps.createAssistantSession(appendFeishuContext(text), attachments, session => {
           this.sessionChat.set(session.id, chatId)
           this.deps.threadStore.upsert({ sessionId: session.id, chatId, rootMessageId: anchorId,
             threadId: inGroup ? threadId : undefined, replyInThread: inGroup,
             rootAppId: null, botAppId: this.clientAppId, lastPushedSeq: 0, driver: 'feishu' })
-          void this.reactReceived(session.id, messageId)
+          const previousId = progress.sessionId
+          this.progressCards.delete(previousId)
+          progress.sessionId = session.id
+          progress.pendingSession = undefined
+          progress.pendingLink = undefined
+          this.progressCards.set(session.id, progress)
+          const reaction = this.ack.get(previousId)
+          if (reaction) {
+            this.ack.delete(previousId)
+            reaction.sessionId = session.id
+            this.ack.set(session.id, reaction)
+          }
         }, () => { if (generation !== this.connectionGeneration) throw new Error('connection_changed') })
       } catch (error) {
         if (generation !== this.connectionGeneration) throw error
-        await this.replyUnboundAssistant(chatId, anchorId, '无法开始个人助手对话：' + safeErr(error), inGroup)
+        this.failReceivedInput(progress, error)
       }
       return
     }
@@ -2127,13 +2337,350 @@ export class FeishuBridge {
     }, 'text', { text }))
   }
 
+  private assistantNewCards = new Map<string, AssistantNewCardState>()
+  private activeAssistantNewCards = new Map<string, string>()
+
+  private async loadAssistantForNewCard(boundSession?: Session): Promise<PersonalAssistant> {
+    if (this.deps.getAssistant) return this.deps.getAssistant()
+    const defaultAgentId = boundSession?.config.agentId || assistantEligibleAgents(this.deps.getAgents())[0]?.id || ''
+    return {
+      id: 'personal',
+      enabled: true,
+      defaultAgentId,
+      defaultModel: boundSession?.config.model,
+      autoReviewEnabled: false,
+      createdAt: 0,
+      updatedAt: 0
+    }
+  }
+
+  private async offerAssistantNewCard(input: {
+    mode: 'bound' | 'unbound'
+    link?: FeishuThreadLink
+    chatId: string
+    anchorId: string
+    threadId?: string
+    inGroup: boolean
+  }): Promise<void> {
+    const client = this.client
+    const botAppId = this.clientAppId
+    const generation = this.connectionGeneration
+    const replyTarget: FeishuThreadLink = input.link
+      ? { ...input.link }
+      : {
+        sessionId: '',
+        chatId: input.chatId,
+        rootMessageId: input.anchorId,
+        threadId: input.threadId,
+        replyInThread: input.inGroup,
+        lastPushedSeq: 0
+      }
+    if (input.mode === 'bound') {
+      const link = input.link!
+      const bound = this.deps.orchestrator.getSessionById(link.sessionId)
+      if (!bound || !bound.config.assistantSnapshot || bound.assistantEndReason || bound.teamBinding || bound.handoffId ||
+        isToolSession(bound) || bound.readOnly || (this.deps.acceptsSession && !this.deps.acceptsSession(bound))) {
+        await this.replyText(replyTarget, '当前会话不支持通过 /new 切换。')
+        return
+      }
+    }
+    const scopeKey = this.deps.createAssistantSession && !input.inGroup
+      ? `private:${input.chatId}`
+      : `topic:${input.chatId}:${input.anchorId}`
+    const previousActiveId = this.activeAssistantNewCards.get(scopeKey)
+    if (previousActiveId && this.assistantNewCards.get(previousActiveId)?.submitting) {
+      await this.replyText(replyTarget, '正在创建新对话，请稍候。')
+      return
+    }
+    let assistant: PersonalAssistant
+    try {
+      const bound = input.link ? this.deps.orchestrator.getSessionById(input.link.sessionId) : undefined
+      assistant = await this.loadAssistantForNewCard(bound)
+    } catch (error) {
+      await this.replyText(replyTarget, '无法读取个人助手配置：' + safeErr(error))
+      return
+    }
+    if (generation !== this.connectionGeneration || this.client !== client) throw new Error('connection_changed')
+    if (!assistant.enabled) {
+      await this.replyText(replyTarget, '个人助手已停用，请在设置中启用')
+      return
+    }
+    const agents = this.deps.getAgents()
+    if (!assistantEligibleAgents(agents).length) {
+      await this.replyText(replyTarget, '当前没有可承接个人助手的可用 Agent，请先在 UniAgent 中检查配置。')
+      return
+    }
+    const cardId = randomUUID()
+    const state: AssistantNewCardState = {
+      id: cardId,
+      scopeKey,
+      mode: input.mode,
+      chatId: input.chatId,
+      anchorId: input.anchorId,
+      threadId: input.threadId,
+      inGroup: input.inGroup,
+      botAppId,
+      link: input.link ? { ...input.link } : undefined
+    }
+    this.assistantNewCards.set(cardId, state)
+    this.activeAssistantNewCards.set(scopeKey, cardId)
+    try {
+      const card = feishuAssistantNewCard(cardId, assistant, agents, this.deps.getAgentPref, undefined)
+      const sent = await withFeishuDeadline('send_assistant_new_card', () =>
+        this.replyMessageWithMeta(replyTarget, CARD_MSG_TYPE, card, undefined, client!)
+      )
+      state.messageId = sent.messageId
+      if (input.inGroup && sent.threadId && !state.threadId) state.threadId = sent.threadId
+      if (previousActiveId && previousActiveId !== cardId) {
+        const previous = this.assistantNewCards.get(previousActiveId)
+        if (previous && !previous.resolved) this.assistantNewCards.delete(previousActiveId)
+      }
+      while (this.assistantNewCards.size > 200) {
+        const oldest = this.assistantNewCards.keys().next().value
+        if (!oldest || oldest === cardId) break
+        this.assistantNewCards.delete(oldest)
+      }
+    } catch (error) {
+      if (this.assistantNewCards.get(cardId) === state) this.assistantNewCards.delete(cardId)
+      if (this.activeAssistantNewCards.get(scopeKey) === cardId) {
+        if (previousActiveId && this.assistantNewCards.has(previousActiveId)) this.activeAssistantNewCards.set(scopeKey, previousActiveId)
+        else this.activeAssistantNewCards.delete(scopeKey)
+      }
+      throw error
+    }
+  }
+
+  private assistantNewCardCurrent(state: AssistantNewCardState): boolean {
+    if (this.activeAssistantNewCards.get(state.scopeKey) !== state.id || state.botAppId !== this.clientAppId) return false
+    if (state.mode === 'unbound') {
+      if (this.deps.createAssistantSession && !state.inGroup) {
+        return !this.getAssistantPrivateSessions().some(item => item.chatId === state.chatId && item.botAppId === state.botAppId)
+      }
+      return !this.deps.threadStore.byRootMessage(state.anchorId) && !(state.threadId && this.deps.threadStore.byThread(state.threadId))
+    }
+    const expected = state.link
+    if (!expected) return false
+    const link = this.deps.threadStore.bySession(expected.sessionId)
+    const session = this.deps.orchestrator.getSessionById(expected.sessionId)
+    return !!link && !!session && !session.assistantEndReason && !session.teamBinding && !session.handoffId &&
+      !isToolSession(session) && !session.readOnly &&
+      (!this.deps.acceptsSession || this.deps.acceptsSession(session)) &&
+      link.chatId === expected.chatId && link.rootMessageId === expected.rootMessageId &&
+      link.botAppId === expected.botAppId && link.replyInThread === expected.replyInThread &&
+      (!this.deps.createAssistantSession || link.replyInThread === true ||
+        this.getAssistantPrivateSessions().some(item => item.sessionId === link.sessionId))
+  }
+
+  private async onAssistantNewCardAction(value: Record<string, unknown>, evt: any): Promise<object> {
+    const cardId = String(value.assistantNewCardId || '')
+    const act = String(value.act || '')
+    const state = this.assistantNewCards.get(cardId)
+    const client = this.client
+    const generation = this.connectionGeneration
+    const fail = (content: string): object => ({ toast: { type: 'error', content } })
+    if (!client || !this.deps.getSettings()?.enabled || !state || state.botAppId !== this.clientAppId ||
+      !state.messageId || evt?.messageId !== state.messageId || evt?.chatId !== state.chatId) {
+      return fail('该卡片已失效，请重新发送 /new。')
+    }
+    if (state.resolved) return { toast: { type: 'info', content: '该卡片已处理' }, card: { type: 'raw', data: state.resolved } }
+    if (state.submitting) return { toast: { type: 'info', content: '正在创建新对话，请稍候。' } }
+    if (!this.assistantNewCardCurrent(state)) return fail('该卡片已失效，请重新发送 /new。')
+    if (act === 'cancelNew') {
+      state.resolved = resolvedCard('已取消', state.mode === 'bound' ? '已取消开启新对话，继续使用当前对话。' : '已取消开启新对话。', true)
+      return { card: { type: 'raw', data: state.resolved } }
+    }
+    if (!['selectAgent', 'selectModel', 'selectDepth', 'confirmNew'].includes(act)) return fail('无效的操作')
+    const isConfirm = act === 'confirmNew'
+    if (isConfirm) state.submitting = true
+    try {
+      const bound = state.link ? this.deps.orchestrator.getSessionById(state.link.sessionId) : undefined
+      const assistant = await this.loadAssistantForNewCard(bound)
+      if (this.client !== client || generation !== this.connectionGeneration || !this.deps.getSettings()?.enabled) {
+        if (isConfirm) state.submitting = false
+        return fail('飞书连接已变化，请重新发送 /new。')
+      }
+      if (state.resolved) {
+        if (isConfirm) state.submitting = false
+        return { toast: { type: 'info', content: '该卡片已处理' }, card: { type: 'raw', data: state.resolved } }
+      }
+      if (!this.assistantNewCardCurrent(state)) {
+        if (isConfirm) state.submitting = false
+        return fail('该卡片已失效，请重新发送 /new。')
+      }
+      if (!assistant.enabled) {
+        if (isConfirm) state.submitting = false
+        return fail('个人助手已停用，请在设置中启用')
+      }
+      const agents = this.deps.getAgents()
+      const pool = assistantEligibleAgents(agents)
+      if (!pool.length) {
+        if (isConfirm) state.submitting = false
+        return fail('当前没有可承接个人助手的可用 Agent，请先在 UniAgent 中检查配置。')
+      }
+      const option = evt?.action?.option != null ? String(evt.action.option) : undefined
+      if (act === 'selectAgent') {
+        if (!option || !pool.some(item => item.id === option)) return fail('所选 Agent 当前不可用，请重新选择。')
+        state.selection = { agentId: option }
+        return { card: { type: 'raw', data: feishuAssistantNewCard(state.id, assistant, agents, this.deps.getAgentPref, state.selection) } }
+      }
+      if (act === 'selectModel') {
+        const view = resolveAssistantNewCardView(assistant, agents, this.deps.getAgentPref, state.selection)
+        if (!view.agent || !view.agent.capabilities.modelSelect || !option) return fail('所选模型已不可用，请重新选择。')
+        const picked = view.agent.models.find(item => item.id === option)
+        if (!picked) return fail('所选模型已不可用，请重新选择。')
+        const previousDepth = view.native ? state.selection?.thinking : state.selection?.effort
+        const keptDepth = previousDepth && (view.native
+          ? picked.thinkingOptions?.includes(previousDepth)
+          : view.agent.capabilities.reasoningEffort && picked.efforts.includes(previousDepth as ReasoningEffort))
+          ? previousDepth
+          : undefined
+        const nextSelection: AssistantConversationSelection = {
+          agentId: view.agent.id,
+          model: picked.id,
+          ...(keptDepth ? (view.native ? { thinking: keptDepth } : { effort: keptDepth as ReasoningEffort }) : {})
+        }
+        resolveAssistantConversationConfig(assistant, view.agent, this.deps.getAgentPref?.(view.agent.id), nextSelection)
+        state.selection = nextSelection
+        return { card: { type: 'raw', data: feishuAssistantNewCard(state.id, assistant, agents, this.deps.getAgentPref, state.selection) } }
+      }
+      if (act === 'selectDepth') {
+        const view = resolveAssistantNewCardView(assistant, agents, this.deps.getAgentPref, state.selection)
+        if (!view.agent || !option || !view.depths.includes(option)) return fail('所选思考强度已不可用，请重新选择。')
+        const nextSelection: AssistantConversationSelection = {
+          agentId: view.agent.id,
+          ...(view.model ? { model: view.model.id } : {}),
+          ...(view.native ? { thinking: option } : { effort: option as ReasoningEffort })
+        }
+        resolveAssistantConversationConfig(assistant, view.agent, this.deps.getAgentPref?.(view.agent.id), nextSelection)
+        const wasDefault = state.selection === undefined
+        state.selection = nextSelection
+        if (wasDefault) {
+          return {
+            toast: { type: 'info', content: '已选择，点击「创建对话」后生效。' },
+            card: { type: 'raw', data: feishuAssistantNewCard(state.id, assistant, agents, this.deps.getAgentPref, state.selection) }
+          }
+        }
+        return { toast: { type: 'info', content: '已选择，点击「创建对话」后生效。' } }
+      }
+      const view = resolveAssistantNewCardView(assistant, agents, this.deps.getAgentPref, state.selection)
+      const selection = confirmSelectionFromView(view, state.selection !== undefined)
+      if (state.mode === 'bound' && !this.deps.assistantCommand) {
+        state.submitting = false
+        return fail('个人助手会话命令不可用')
+      }
+      if (state.mode === 'unbound' && !this.deps.createAssistantDraft) {
+        state.submitting = false
+        return fail('当前暂不支持在未建立对话时创建新对话')
+      }
+      void this.applyAssistantNewCard(state, selection, client, generation).catch(error => {
+        this.reportError('feishu_assistant_new_failed', '创建个人助手新对话', error, {
+          chatId: state.chatId,
+          sessionId: state.link?.sessionId
+        })
+      })
+      return { toast: { type: 'info', content: '正在创建新对话…' } }
+    } catch (error) {
+      if (isConfirm) state.submitting = false
+      return fail(safeErr(error))
+    }
+  }
+
+  private async replyAssistantNewNotice(state: AssistantNewCardState, text: string, created?: Session): Promise<void> {
+    const link = (created && this.deps.threadStore.bySession(created.id))
+      || state.link
+      || {
+        sessionId: '',
+        chatId: state.chatId,
+        rootMessageId: state.anchorId,
+        threadId: state.threadId,
+        replyInThread: state.inGroup,
+        lastPushedSeq: 0
+      }
+    await this.replyText(link, text)
+  }
+
+  private async applyAssistantNewCard(
+    state: AssistantNewCardState,
+    selection: AssistantConversationSelection | undefined,
+    client: Client,
+    generation: number
+  ): Promise<void> {
+    let created: Session
+    let summaryText: string
+    const run = async (): Promise<{ created: Session; summaryText: string }> => {
+      if (this.client !== client || generation !== this.connectionGeneration || !this.deps.getSettings()?.enabled) {
+        throw new Error('飞书连接已变化，请重新发送 /new')
+      }
+      if (!this.assistantNewCardCurrent(state)) {
+        throw new Error('该卡片已失效，请重新发送 /new')
+      }
+      let next: Session
+      if (state.mode === 'bound') {
+        const previousId = state.link!.sessionId
+        next = await this.deps.assistantCommand!(previousId, 'new', randomUUID(), selection)
+        this.rebindAssistantSession(previousId, next)
+      } else {
+        next = await this.deps.createAssistantDraft!(selection, session => {
+          this.sessionChat.set(session.id, state.chatId)
+          this.deps.threadStore.upsert({
+            sessionId: session.id,
+            chatId: state.chatId,
+            rootMessageId: state.anchorId,
+            threadId: state.inGroup ? state.threadId : undefined,
+            replyInThread: state.inGroup,
+            rootAppId: null,
+            botAppId: this.clientAppId,
+            lastPushedSeq: 0,
+            driver: 'feishu'
+          })
+        }, () => {
+          if (generation !== this.connectionGeneration || this.client !== client || !this.assistantNewCardCurrent(state)) {
+            throw new Error('connection_changed')
+          }
+        })
+      }
+      this.deps.onSessionCreated?.(next)
+      const summary = feishuAssistantNewSummary(next, this.deps.getAgents())
+      state.resolved = resolvedCard('已开启新对话', summary, true)
+      return { created: next, summaryText: summary }
+    }
+
+    try {
+      const outcome = await (this.deps.createAssistantSession ? this.enqueueAssistantChat(state.chatId, run) : run())
+      created = outcome.created
+      summaryText = outcome.summaryText
+    } catch (error) {
+      if (this.client === client && generation === this.connectionGeneration && this.assistantNewCardCurrent(state)) {
+        await this.replyAssistantNewNotice(state, '开启新对话失败：' + safeErr(error))
+      }
+      return
+    } finally {
+      state.submitting = false
+    }
+
+    if (this.client !== client || generation !== this.connectionGeneration) return
+    try {
+      const result = await withFeishuDeadline('update_assistant_new_card', () => client.im.v1.message.patch({
+        path: { message_id: state.messageId! },
+        data: { content: JSON.stringify(state.resolved) }
+      }))
+      if (result.code) throw new FeishuBusinessError(result.code, result.msg)
+    } catch (error) {
+      if (this.client === client && generation === this.connectionGeneration) {
+        const notice = `已开启新对话。\n\n${summaryText}\n\n（原配置卡片更新失败，无需重复点击。）`
+        await this.replyAssistantNewNotice(state, notice, created)
+      }
+      throw error
+    }
+  }
+
   private modelCards = new Map<string, ModelCardState>()
 
   private modelConfigError(session: Session): string | undefined {
     if (isToolSession(session) || session.readOnly) return '这是只读会话，请先在 UniAgent 中启用会话。'
     if (session.archived) return '该会话已归档，请先在 UniAgent 中恢复会话。'
     const leader = session.teamBinding && this.deps.teams?.binding(session.id).leader
-    if ((session.teamBinding || session.config.roleSnapshot) && !leader) return '该会话的模型由角色或专家团配置管理，无法单独修改。'
+    if ((session.teamBinding || session.config.roleSnapshot) && !leader) return '该会话的模型由角色或agent团队配置管理，无法单独修改。'
     return undefined
   }
 
@@ -2152,12 +2699,33 @@ export class FeishuBridge {
       agent = this.modelAgent(session)
       selection = selectFeishuModel(agent, session.config.model, modelDepth(session.config, agent))
     } catch (error) { await this.replyText(link, safeErr(error)); return }
-    const state: ModelCardState = { id: randomUUID(), link: { ...link }, selection }
+    const client = this.client, generation = this.connectionGeneration
+    const previous = this.modelCards.get(session.id)
+    const state: ModelCardState = { id: randomUUID(), link: { ...link }, selection,
+      unknownDepth: unknownAntigravityDepth(agent, selection.model) }
     this.modelCards.set(session.id, state)
     try {
-      state.messageId = await this.replyMessage(link, CARD_MSG_TYPE, feishuModelCard(state.id, session, agent, selection))
+      if (!this.modelCardPublishable(state, client, generation)) throw new Error('模型卡片已失效。')
+      const assertCurrent = (): void => {
+        if (!this.modelCardPublishable(state, client, generation)) throw new Error('模型卡片已失效。')
+      }
+      const sent = await withFeishuDeadline('offer_model_card', () => {
+        assertCurrent()
+        return this.replyMessageWithMeta(state.link, CARD_MSG_TYPE,
+          feishuModelCard(state.id, session, agent, selection), undefined, client, assertCurrent)
+      })
+      state.messageId = sent.messageId
+      if (state.link.replyInThread !== false && state.link.threadId === undefined && sent.threadId) {
+        state.link.threadId = sent.threadId
+      }
+      if (!this.modelCardPublishable(state, client, generation) && this.modelCards.get(session.id) === state) {
+        this.modelCards.delete(session.id)
+      }
     } catch (error) {
-      if (this.modelCards.get(session.id) === state) this.modelCards.delete(session.id)
+      if (this.modelCards.get(session.id) === state) {
+        if (previous?.resolved && this.modelCardPublishable(state, client, generation)) this.modelCards.set(session.id, previous)
+        else this.modelCards.delete(session.id)
+      }
       throw error
     }
   }
@@ -2166,8 +2734,15 @@ export class FeishuBridge {
     const link = this.deps.threadStore.bySession(state.link.sessionId)
     return this.modelCards.get(state.link.sessionId) === state && !!link &&
       link.chatId === state.link.chatId && link.rootMessageId === state.link.rootMessageId &&
-      link.botAppId === state.link.botAppId && link.replyInThread === state.link.replyInThread &&
+      link.botAppId === state.link.botAppId && link.threadId === state.link.threadId && link.replyInThread === state.link.replyInThread &&
       (!this.deps.createAssistantSession || link.replyInThread === true || this.getAssistantPrivateSessions().some(item => item.sessionId === link.sessionId))
+  }
+
+  private modelCardPublishable(state: ModelCardState, client: Client | null, generation: number): boolean {
+    const session = this.deps.orchestrator.getSessionById(state.link.sessionId)
+    return !!client && this.client === client && this.connectionGeneration === generation &&
+      !!this.deps.getSettings()?.enabled && this.modelCardCurrent(state) && !!session &&
+      !this.modelConfigError(session) && (!this.deps.acceptsSession || this.deps.acceptsSession(session))
   }
 
   private onModelCardAction(value: Record<string, unknown>, evt: any): object {
@@ -2180,10 +2755,10 @@ export class FeishuBridge {
       !this.modelCardCurrent(state) || this.deps.acceptsSession && !this.deps.acceptsSession(session)) {
       return fail('该卡片已失效，请在当前对话重新发送 /model。')
     }
-    if (state.resolved) return { toast: { type: 'info', content: '该卡片已处理' }, card: { type: 'raw', data: state.resolved } }
-    if (state.submitting) return { toast: { type: 'info', content: '模型配置正在保存，请稍候。' } }
     const error = this.modelConfigError(session)
     if (error) return fail(error)
+    if (state.resolved) return { toast: { type: 'info', content: '该卡片已处理' }, card: { type: 'raw', data: state.resolved } }
+    if (state.submitting) return { toast: { type: 'info', content: '模型配置正在保存，请稍候。' } }
     if (value.act === 'cancelModel') {
       state.resolved = resolvedCard('已取消', '模型配置未修改。', true)
       return { card: { type: 'raw', data: state.resolved } }
@@ -2194,10 +2769,12 @@ export class FeishuBridge {
       if (value.act === 'selectModel') {
         if (typeof option !== 'string' || !agent.models.some(model => model.id === option)) return fail('所选模型已不可用，请重新发送 /model。')
         state.selection = selectFeishuModel(agent, option, state.selection.depth)
+        state.unknownDepth = unknownAntigravityDepth(agent, option)
         return { card: { type: 'raw', data: feishuModelCard(state.id, session, agent, state.selection) } }
       }
       if (value.act === 'selectDepth') {
-        const selection = { ...state.selection, depth: typeof option === 'string' ? option : undefined }
+        if (typeof option !== 'string' || !option.trim()) return fail('所选思考深度已不可用，请重新选择模型。')
+        const selection = { ...state.selection, depth: option }
         feishuModelPatch(agent, selection)
         state.selection = selection
         return { toast: { type: 'info', content: '已选择，点击应用后生效。' } }
@@ -2216,35 +2793,63 @@ export class FeishuBridge {
 
   private async applyModelCard(state: ModelCardState, agent: AgentDef, patch: Partial<SessionConfig>): Promise<void> {
     const client = this.client!
+    const generation = this.connectionGeneration
     const sessionId = state.link.sessionId
     let savedSummary: string
+    let updated: Session
+    let refresh: boolean
     try {
-      const updated = await this.deps.orchestrator.updateSessionConfig(sessionId, patch)
-      if (!updated) throw new Error('会话已不存在。')
+      const result = await this.deps.orchestrator.updateSessionConfig(sessionId, patch)
+      if (!result) throw new Error('会话已不存在。')
+      updated = result
       this.deps.onSessionUpdated?.(updated)
+      const savedAgent = this.modelAgent(updated)
+      const savedDepth = modelDepth(updated.config, savedAgent)
+      const currentModel = updated.agentContract?.models.find(model => model.id === state.selection.model)
+      const nativeDefault = agent.adapter === 'antigravity' && state.selection.depth === undefined &&
+        updated.agentContract?.currentModelId === state.selection.model && savedDepth !== undefined &&
+        currentModel?.defaultEffort === savedDepth && currentModel.efforts.some(effort => effort === savedDepth)
+      const explicitAdvertised = state.selection.depth === undefined ||
+        feishuModelPatch(savedAgent, state.selection).effort === patch.effort
       // The orchestrator can ignore a busy update or normalize unsupported options.
-      if (updated.config.model !== state.selection.model || modelDepth(updated.config, agent) !== state.selection.depth) {
+      if (updated.config.model !== state.selection.model || !explicitAdvertised ||
+        savedDepth !== state.selection.depth && !nativeDefault) {
         throw new Error('所选配置未生效，请等待当前操作结束后重新发送 /model。')
       }
-      savedSummary = feishuModelSummary(agent, updated.config)
-      state.resolved = resolvedCard('模型配置已更新', `${savedSummary}\n\n从下一轮生效。`, true)
+      savedSummary = feishuModelSummary(savedAgent, updated.config)
+      refresh = !!state.unknownDepth && !!savedAgent.models.find(model => model.id === state.selection.model)?.efforts.length
+      state.resolved = resolvedCard('模型配置已更新', `${savedSummary}\n\n从下一轮生效。` +
+        (refresh ? '\n\n如未出现思考深度选项，请重新发送 /model。' : ''), true)
     } catch (error) {
-      if (this.client === client && this.modelCardCurrent(state)) {
-        await this.replyText(state.link, '模型配置保存失败：' + safeErr(error))
+      state.submitting = false
+      if (this.modelCardPublishable(state, client, generation)) {
+        await withFeishuDeadline('model_save_notice', async () => {
+          if (this.modelCardPublishable(state, client, generation)) return this.replyText(state.link, '模型配置保存失败：' + safeErr(error))
+        })
       }
       return
-    } finally { state.submitting = false }
-    if (this.client !== client || !this.modelCardCurrent(state)) return
+    }
+    if (!this.modelCardPublishable(state, client, generation)) { state.submitting = false; return }
     try {
-      const result = await withFeishuDeadline('update_model_card', () => client.im.v1.message.patch({
-        path: { message_id: state.messageId! }, data: { content: JSON.stringify(state.resolved) }
-      }))
+      const result = await withFeishuDeadline('update_model_card', () => {
+        if (!this.modelCardPublishable(state, client, generation)) throw new Error('模型卡片已失效。')
+        return client.im.v1.message.patch({
+          path: { message_id: state.messageId! }, data: { content: JSON.stringify(state.resolved) }
+        })
+      })
       if (result.code) throw new FeishuBusinessError(result.code, result.msg)
     } catch (error) {
-      if (this.client === client && this.modelCardCurrent(state)) {
-        await this.replyText(state.link, `模型配置已保存：${savedSummary}。卡片更新失败，请重新发送 /model 查看。`)
+      if (this.modelCardPublishable(state, client, generation)) {
+        await withFeishuDeadline('model_saved_notice', async () => {
+          if (this.modelCardPublishable(state, client, generation)) {
+            return this.replyText(state.link, `模型配置已保存：${savedSummary}。卡片更新失败，请重新发送 /model 查看。`)
+          }
+        })
       }
       throw error
+    } finally { state.submitting = false }
+    if (refresh && this.modelCardPublishable(state, client, generation)) {
+      await this.offerModelCard(updated, state.link)
     }
   }
 
@@ -2309,23 +2914,39 @@ export class FeishuBridge {
 
   /** Called before a routed input can produce Session events or approvals. */
   async prepareRoutedSession(request: RouterRequest, session: Session, recovering = false): Promise<void> {
-    if (!request.feishu) return
-    await this.routeSerial(request.requestId, async () => {
+    const source = request.feishu
+    if (!source) return
+    await this.routeSerial(`session:${session.id}`, () => this.routeSerial(request.requestId, async () => {
       const client = this.client
-      if (!this.client || !this.deps.getSettings()?.enabled || !feishuRouteSourceMatches(request.feishu, this.clientAppId, request.feishu!.chatId)) throw new Error('飞书连接已变化，未投递任务')
+      if (!client || !this.deps.getSettings()?.enabled || !feishuRouteSourceMatches(source, this.clientAppId, source.chatId)) throw new Error('飞书连接已变化，未投递任务')
       if (this.deps.acceptsSession && !this.deps.acceptsSession(session)) throw new Error('目标会话不属于当前 Session 机器人')
       const existing = this.deps.threadStore.bySession(session.id)
-      if (existing && !feishuRouteSourceMatches(request.feishu, existing.botAppId, existing.chatId)) throw new Error('目标任务已有其他聊天或机器人的话题，请在 UniAgent 中处理')
-      await this.renderRouteRequest({ ...request, targetId: session.id, targetTitle: session.title }, session)
+      if (existing && !feishuRouteSourceMatches(source, existing.botAppId, existing.chatId)) throw new Error('目标任务已有其他聊天或机器人的话题，请在 UniAgent 中处理')
+      const bound = this.deps.threadStore.byRootMessage(source.rootMessageId)
+      if (bound && bound.sessionId !== session.id) throw new Error('当前话题已绑定其他会话')
+      const knownTopic = this.deps.threadStore.topic(session.id, source.rootMessageId)
+      const restoringLegacyTopic = recovering && !!existing && !knownTopic
+      // Show the assignment before this new destination can receive Session events.
+      if (!recovering || restoringLegacyTopic) this.routeReplayed.add(request.requestId)
+      await this.renderRouteRequest({ ...request, targetId: session.id, targetTitle: session.title }, session, true)
       if (this.client !== client) throw new Error('connection_changed')
-      // Bind only after the route result is visible, before dispatch begins.
-      if (!existing) {
-        this.bindTopic(session.id, { text: '', imageKeys: [], files: [], chatId: request.feishu!.chatId,
-          userMessageId: request.feishu!.rootMessageId, threadId: request.feishu!.threadId, sel: this.defaultSelection() })
-      } else this.deps.threadStore.patch(session.id, { driver: 'feishu' })
-      this.sessionChat.set(session.id, request.feishu!.chatId)
-      if (!recovering) this.routeReplayed.add(request.requestId)
-    })
+      this.deps.threadStore.addTopic({
+        sessionId: session.id, chatId: source.chatId, rootMessageId: source.rootMessageId, rootAppId: null,
+        botAppId: source.botAppId, threadId: source.threadId, driver: 'feishu', lastPushedSeq: 0,
+        boundAt: !recovering || restoringLegacyTopic ? Date.now() : undefined
+      })
+      this.deps.threadStore.patch(session.id, { driver: 'feishu' })
+      this.sessionChat.set(session.id, source.chatId)
+      const progress = this.progressCards.get(session.id)
+      if (!knownTopic && progress) this.queueProgressFlush(progress)
+      if (!knownTopic) {
+        for (const ev of this.requestEvents.values()) {
+          if (ev.sessionId === session.id && ev.state === 'pending') {
+            this.enqueuePush(session.id, () => this.pushEvent(ev, progress))
+          }
+        }
+      }
+    }))
   }
 
   async syncRouterRequests(): Promise<void> {
@@ -2338,7 +2959,8 @@ export class FeishuBridge {
         for (const request of await this.deps.router!.requests()) {
           if (!feishuRouteSourceMatches(request.feishu, this.clientAppId, request.feishu?.chatId || '')) continue
           try {
-            if (request.state === 'bound' && request.targetId && !this.deps.threadStore.bySession(request.targetId)) {
+            if (request.state === 'bound' && request.delivery !== 'unknown' && request.targetId &&
+              !this.deps.threadStore.topic(request.targetId, request.feishu!.rootMessageId)) {
               const target = this.deps.orchestrator.getSessionById(request.targetId)
               if (target) await this.prepareRoutedSession(request, target, true)
             }
@@ -2363,16 +2985,17 @@ export class FeishuBridge {
     return this.routeSync
   }
 
-  private async renderRouteRequest(request: RouterRequest, target?: Session): Promise<void> {
+  private async renderRouteRequest(request: RouterRequest, target?: Session, bindingPrepared = false): Promise<void> {
     const client = this.client, source = request.feishu
     if (!client || !this.deps.getSettings()?.enabled || !feishuRouteSourceMatches(source, this.clientAppId, source?.chatId || '')) return
     const session = target || (request.targetId ? this.deps.orchestrator.getSessionById(request.targetId) : undefined)
-    const link = session && this.deps.threadStore.bySession(session.id)
-    const original = link && link.rootMessageId !== source!.rootMessageId && feishuRouteSourceMatches(source, link.botAppId, link.chatId) ? link : undefined
+    const link = session && this.deps.threadStore.topic(session.id, source!.rootMessageId)
     if (this.routeSupplementForms.has(request.requestId) && this.routeSupplementForms.get(request.requestId) !== request.version) this.routeSupplementForms.delete(request.requestId)
+    const topicBound = bindingPrepared || !!link && feishuRouteSourceMatches(source, link.botAppId, link.chatId)
     const card = feishuRouteCard({ ...request,
       projectName: request.projectName || this.projects().find(item => item.id === session?.config.projectId)?.name,
-      requirementName: request.requirementName || this.deps.getRequirements?.().find(item => item.id === session?.config.requirementId)?.name }, session, original, this.routeSupplementForms.get(request.requestId) === request.version)
+      requirementName: request.requirementName || this.deps.getRequirements?.().find(item => item.id === session?.config.requirementId)?.name
+    }, session, topicBound, this.routeSupplementForms.get(request.requestId) === request.version, this.deps.getAgents())
     const signature = JSON.stringify(card)
     if (this.routeRendered.get(request.requestId) !== signature) {
       try {
@@ -2393,10 +3016,28 @@ export class FeishuBridge {
       this.routeRendered.set(request.requestId, signature)
     }
     if (session && request.state === 'bound' && !this.routeReplayed.has(request.requestId) && link && feishuRouteSourceMatches(source, link.botAppId, link.chatId)) {
+      if (this.allProgressCards().some(progress => progress.sessionId === session.id)) return
       const events = await this.deps.orchestrator.getEvents(session.id)
-      if (this.client !== client) return
+      if (this.client !== client || this.allProgressCards().some(progress => progress.sessionId === session.id)) return
+      const missing = events.filter(event => event.ts >= Math.max(request.createdAt, link.boundAt || 0) && event.seq > link.lastPushedSeq)
+      if (this.deps.threadStore.forSession(session.id).length > 1) {
+        // A second route can recover its own completed reply without creating
+        // another set of progress cards in the topics that already received it.
+        const completed = missing.findLast(event => event.type === 'turn_completed')
+        if (completed) {
+          const lastInput = events.findLastIndex(event => event.seq < completed.seq &&
+            ['user_message', 'goal_message', 'turn_started'].includes(event.type))
+          const answer = events.slice(lastInput + 1).findLast(event =>
+            event.seq < completed.seq && event.type === 'agent_message' && event.payload.channel !== 'side' && !event.payload.postCompletion)
+          if (completed.state === 'success') await this.pushTextToTopics(completed, [link], String(answer?.payload.text || '任务已完成。'))
+        }
+        for (const event of missing) {
+          if (!completed || event.seq > completed.seq) this.handleEvent(event)
+        }
+      } else {
+        for (const event of missing) this.handleEvent(event)
+      }
       this.routeReplayed.add(request.requestId)
-      for (const event of events.filter(event => event.ts >= request.createdAt && event.seq > link.lastPushedSeq)) this.handleEvent(event)
     }
   }
 
@@ -2415,10 +3056,15 @@ export class FeishuBridge {
     }
     if (request.version !== value.version) return { toast: { type: 'error', content: '路由状态已变化，请使用最新卡片' } }
     if (request.delivery === 'unknown' && value.act !== 'verifyRoute') return { toast: { type: 'error', content: '投递结果仍待核对，请使用再次核对或查看原任务' } }
-    if (!['retryRoute', 'cancelRoute', 'manualRoute','supplementRoute','submitRouteSupplement','verifyRoute'].includes(String(value.act))) return { toast: { type: 'error', content: '无效的路由操作' } }
+    if (!['retryRoute', 'cancelRoute', 'manualRoute','supplementRoute','submitRouteSupplement','verifyRoute','redetectRouteAgent','submitRouteExecution'].includes(String(value.act))) return { toast: { type: 'error', content: '无效的路由操作' } }
     let answer: ReturnType<typeof feishuRouteAnswer> | undefined
+    let executionChoice: ReturnType<typeof feishuRouteExecution> | undefined
     if (value.act === 'submitRouteSupplement') {
       try { answer = feishuRouteAnswer(request, raw?.action?.form_value) }
+      catch (error) { return { toast: { type: 'error', content: safeErr(error) } } }
+    }
+    if (value.act === 'submitRouteExecution') {
+      try { executionChoice = feishuRouteExecution(request, raw?.action?.form_value, this.deps.getAgents()) }
       catch (error) { return { toast: { type: 'error', content: safeErr(error) } } }
     }
     const client = this.client
@@ -2446,6 +3092,8 @@ export class FeishuBridge {
       this.routeSupplementForms.delete(request.requestId)
       if (value.act === 'retryRoute') await router.retry(request.requestId, request.version)
       else if (value.act === 'submitRouteSupplement') await router.resolve({ requestId: request.requestId, expectedVersion: request.version, ...answer! })
+      else if (value.act === 'redetectRouteAgent') await router.resolve({ requestId: request.requestId, expectedVersion: request.version, action: 'redetect_and_retry', execution: request.execution })
+      else if (value.act === 'submitRouteExecution') await router.resolve({ requestId: request.requestId, expectedVersion: request.version, ...executionChoice! })
       else {
         await router.cancel(request.requestId, request.version)
         if (value.act === 'manualRoute') {
@@ -2522,13 +3170,14 @@ export class FeishuBridge {
 
   private defaultProjectId(settings: FeishuSettings | undefined): string {
     const all = this.projects()
-    if (settings?.defaultProjectId && all.some((project) => project.id === settings.defaultProjectId)) {
-      return settings.defaultProjectId
-    }
+    const active = (id: string | undefined): boolean => !!id && all.some((project) => project.id === id && !project.archived)
+    if (active(settings?.defaultProjectId)) return settings!.defaultProjectId!
     if (settings?.defaultWorkdir) {
-      return this.deps.resolveProjectConfig?.({ agentId: '', workdir: settings.defaultWorkdir }).projectId || 'default'
+      let resolved: string | undefined
+      try { resolved = this.deps.resolveProjectConfig?.({ agentId: '', workdir: settings.defaultWorkdir }).projectId } catch { /* fall through */ }
+      if (active(resolved)) return resolved!
     }
-    return all.find((project) => project.isDefault)?.id || 'default'
+    return all.find((project) => project.isDefault && !project.archived)?.id || 'default'
   }
 
   private topicCard(topicId: string, offer: TopicOffer): object {
@@ -2539,7 +3188,7 @@ export class FeishuBridge {
       offer.sel.effort = resolved.effort
     }
     const card = topicConfigCard(
-      topicId, offer.sel, this.installedAgents(), this.projects(),
+      topicId, offer.sel, this.installedAgents(), this.projects().filter((project) => !project.archived),
       (this.deps.getRequirements?.() || []).filter((requirement) => requirement.status !== 'archived'),
       (catalog?.teams || []).filter((team) => team.status === 'active' && !catalog?.unavailableReasons?.[team.id]),
       this.deps.router?.status()
@@ -2558,7 +3207,9 @@ export class FeishuBridge {
   /** Add a "received" reaction to the triggering message; cleared on turn end. */
   private async reactReceived(sessionId: string, messageId: string): Promise<void> {
     if (!this.client || !messageId) return
-    this.ack.set(sessionId, { messageId })
+    void this.clearAck(sessionId)
+    const rec = { sessionId, messageId, reactionId: undefined as string | undefined }
+    this.ack.set(sessionId, rec)
     try {
       const r = await this.client.im.v1.messageReaction.create({
         path: { message_id: messageId },
@@ -2566,8 +3217,7 @@ export class FeishuBridge {
       })
       const rid = r.data?.reaction_id
       if (!rid) return
-      const rec = this.ack.get(sessionId)
-      if (rec && rec.messageId === messageId) {
+      if (this.ack.get(rec.sessionId) === rec) {
         rec.reactionId = rid
       } else {
         // The turn already ended (a fast agent → `clearAck` ran before this
@@ -2581,11 +3231,59 @@ export class FeishuBridge {
     } catch { /* reactions are best-effort — the turn still runs */ }
   }
 
+  private createProgress(ev: Pick<UAEvent, 'sessionId' | 'type' | 'seq'>, text: string, previous?: ProgressCardState): ProgressCardState {
+    const progress: ProgressCardState = {
+      sessionId: ev.sessionId, replyUuid: randomUUID(),
+      ...(previous ? { turnId: previous.turnId, previous } : {}),
+      sequence: 0, startedAt: Date.now(), lastEventAt: Date.now(), status: 'running',
+      lastEventType: ev.type, lastEventSeq: ev.seq, segments: new Map([['__start__', text]])
+    }
+    this.progressCards.set(ev.sessionId, progress)
+    return progress
+  }
+
+  private receiveFeishuInput(session: Session | undefined, messageId: string, link?: FeishuThreadLink): ProgressCardState {
+    const sessionId = session?.id || `feishu-input:${messageId}`
+    if (this.ack.get(sessionId)?.messageId !== messageId) void this.reactReceived(sessionId, messageId)
+    const current = this.progressCards.get(sessionId)
+    if (current) return current
+    const progress = this.createProgress({ sessionId, type: 'user_message', seq: 0 }, '已收到消息，正在准备处理。')
+    progress.inputPending = true
+    if (!session) {
+      progress.pendingSession = { id: sessionId, status: 'running', config: {
+        agentId: this.deps.getSettings()?.defaultAgentId || ''
+      } } as Session
+      progress.pendingLink = link
+    }
+    this.scheduleProgressFlush(progress)
+    this.queueProgressFlush(progress)
+    return progress
+  }
+
+  private failReceivedInput(progress: ProgressCardState, error: unknown, hadProgress = false): void {
+    if (!this.ownsProgress(progress) || progress.final) return
+    const message = '消息处理失败：' + safeErr(error)
+    progress.segments.delete('__start__')
+    progress.segments.set('error:inbound', message)
+    if (!hadProgress) {
+      progress.final = {
+        event: { sessionId: progress.sessionId, type: 'turn_completed', state: 'failed',
+          seq: progress.lastEventSeq, ts: Date.now(), payload: {} },
+        success: false, result: message, endedAt: Date.now()
+      }
+      this.progressCards.delete(progress.sessionId)
+      this.finishingCards.add(progress)
+    }
+    void this.clearAck(progress.sessionId)
+    this.queueProgressFlush(progress)
+  }
+
   private async onCardAction(raw: unknown): Promise<unknown> {
     const evt = normalizeCardAction(raw as any)
     const value = (evt?.action?.value || {}) as Record<string, unknown>
     if (value.routeId) return this.onRouteCardAction(value, evt, raw)
     if (value.modelCardId) return this.onModelCardAction(value, evt)
+    if (value.assistantNewCardId) return this.onAssistantNewCardAction(value, evt)
     // 需求 — new-topic config card: agent change re-renders the model/effort
     // options (dynamic linkage); 开始 creates the session with the chosen config.
     const topicId = String(value.topicId || '')
@@ -2599,10 +3297,12 @@ export class FeishuBridge {
     if (value.act === 'interruptSession') {
       const progress = this.progressCards.get(sessionId)
       const link = this.deps.threadStore.bySession(sessionId)
+      const clicked = progress?.replyUuid === value.progressId ? progress :
+        [...(progress?.mirrors?.values() || [])].find(copy => copy.replyUuid === value.progressId)
       if (
         !this.deps.getSettings()?.enabled || !this.client || !session || session.archived || session.readOnly ||
-        !progress || progress.final || value.progressId !== progress.replyUuid ||
-        !progress.messageId || evt?.messageId !== progress.messageId || !link || evt.chatId !== link.chatId
+        !progress || progress.final || !clicked?.messageId || evt?.messageId !== clicked.messageId ||
+        !link || evt.chatId !== (clicked.pendingLink || link).chatId
       ) return { toast: { type: 'error', content: '该运行卡片已失效，无法中断当前回合' } }
       if (progress.interruptRequested || session.status === 'cancelling') {
         return { toast: { type: 'info', content: '正在中断，请稍候…' } }
@@ -2626,7 +3326,7 @@ export class FeishuBridge {
       this.queueProgressFlush(progress)
       return { toast: { type: 'info', content: '已请求中断当前回合，正在停止…' } }
     }
-    if (value.act === 'interruptTeam') return { toast: { type: 'error', content: '旧版专家团运行卡已失效，请使用 Leader 会话或在 App 中停止' } }
+    if (value.act === 'interruptTeam') return { toast: { type: 'error', content: '旧版agent团队运行卡已失效，请使用 Leader 会话或在 App 中停止' } }
     const requestId = String(value.requestId || '')
     if (!sessionId || !requestId) return { toast: { type: 'error', content: '无效的操作' } }
     if (this.deps.teams && value.teamInteractionId && this.deps.orchestrator.getSessionById(sessionId)?.teamBinding) return this.onTeamCardAction(sessionId, requestId, value, raw)
@@ -2635,6 +3335,10 @@ export class FeishuBridge {
     const pending = this.pending.get(key)
     const approval = this.pendingApprovals.get(key)
     if (!card || card.settled || value.requestSeq !== card.requestSeq || (!pending && !approval)) return { toast: { type: 'info', content: '该请求已处理或失效，请勿重复提交' } }
+    const clicked = [...card.messages.values()].find(item => item.messageId === evt?.messageId && item.link.chatId === evt?.chatId)
+    if (!clicked && (evt?.messageId || evt?.chatId || this.deps.threadStore.forSession(sessionId).length > 1)) {
+      return { toast: { type: 'error', content: '请使用当前话题中的问答或审批卡片' } }
+    }
     if (card.submitting) return { toast: { type: 'info', content: '回答正在提交，请稍候' } }
     if (session?.archived || session?.readOnly || session?.status === 'cancelling') return { toast: { type: 'error', content: '当前会话无法回答提问' } }
     const act = String(value.act || '')
@@ -2693,7 +3397,7 @@ export class FeishuBridge {
       } catch (error) {
         card.source = undefined
         this.reportError('feishu_question_submit_failed', '提交提问回答', error, { sessionId, requestId })
-        const link = this.deps.threadStore.bySession(sessionId)
+        const link = clicked?.link || this.deps.threadStore.bySession(sessionId)
         if (link) this.enqueuePush(sessionId, () => this.replyText(link, '回答提交失败：' + safeErr(error) + '。填写内容已保留，请重试；若请求已处理，请使用最新卡片。'))
       } finally { card.submitting = false }
     })
@@ -2762,6 +3466,9 @@ export class FeishuBridge {
       }).catch(error => this.deps.onError?.(safeErr(error)))
       return { toast: { type: 'info', content: '正在自动路由…' } }
     }
+    const selectedProject = this.projects().find((project) => project.id === offer.sel.projectId)
+    if (!selectedProject) return { toast: { type: 'error', content: '所选项目不存在，请重新选择' } }
+    if (selectedProject.archived) return { toast: { type: 'error', content: '所选项目已归档，请先恢复项目或重新选择' } }
     if (offer.sel.requirementId && !this.deps.getRequirements?.().some((item) => item.id === offer.sel.requirementId && item.status !== 'archived')) {
       return { toast: { type: 'error', content: '所选需求不存在或已归档，请重新选择' } }
     }
@@ -2782,7 +3489,7 @@ export class FeishuBridge {
         let leaderSessionId = ''
         if (offer.sel.executor === 'team') {
           const team = this.resolveTeamSelection(offer.sel)
-          if (!this.deps.createTeamProject) throw new Error('专家团创建入口不可用')
+          if (!this.deps.createTeamProject) throw new Error('agent团队创建入口不可用')
           const project = await this.deps.createTeamProject({
             teamId: team.id, spaceId: offer.sel.projectId, requirementId: offer.sel.requirementId,
             prompt, attachments
@@ -2837,8 +3544,8 @@ export class FeishuBridge {
         `**已开始** · ${title || '新会话'}`,
         `• 项目：${project?.name || sel.projectId}`,
         sel.requirementId ? `• 需求：${requirement?.name || sel.requirementId}` : '• 需求：不关联需求',
-        `• 执行方：专家团`,
-        `• 专家团：${team?.name || sel.teamId || '未选择'}`
+        `• 执行方：agent团队`,
+        `• agent团队：${team?.name || sel.teamId || '未选择'}`
       ].join('\n')
     }
     const modelLabel = resolved?.agent.models.find((m) => m.id === resolved.model)?.label || resolved?.model
@@ -2867,7 +3574,7 @@ export class FeishuBridge {
 
   private resolveTeamSelection(sel: TopicSelection): TeamDefinition {
     const team = this.availableTeams().find((item) => item.id === sel.teamId)
-    if (!team) throw new Error('所选专家团不可用，请重新选择')
+    if (!team) throw new Error('所选agent团队不可用，请重新选择')
     return team
   }
 
@@ -2886,7 +3593,7 @@ export class FeishuBridge {
     if (!agent) throw new Error('没有可接收飞书消息的 Agent')
     const pref = withLastAgentChoices(this.deps.getAgentPref?.(agent.id))
     const configuredAgent = !settings?.defaultAgentId || settings.defaultAgentId === agent.id || settings.defaultAgentId === agent.adapter
-    const permissionMode = resolveAgentPermission(agent, configuredAgent ? settings?.defaultPermissionMode : undefined) || 'read-only'
+    const permissionMode = resolveAgentPermission(agent, configuredAgent ? settings?.defaultPermissionMode : undefined) || 'full-access'
     const model = resolveAgentModel(agent, sel.model, configuredAgent ? settings?.defaultModel : undefined, pref?.defaultModel)
     const effort = agent.capabilities.reasoningEffort
       ? resolveModelEffort(model, sel.effort, configuredAgent ? settings?.defaultEffort : undefined, pref?.defaultEffort)
@@ -2995,6 +3702,12 @@ export class FeishuBridge {
 }
 
 // ---- pure helpers (mirrors renderer ApprovalCard shapes) ----
+
+function eventReplyId(link: FeishuThreadLink, ev: UAEvent): string {
+  return feishuRouteId(link.botAppId || '', JSON.stringify([
+    link.rootMessageId, ev.sessionId, ev.seq, ev.type, ev.type === 'approval_request' ? ev.payload.requestId : null
+  ]))
+}
 
 function validateApprovalAction(kind: string, method: string, params: any, options: unknown, value: Record<string, unknown>): void {
   const act = String(value.act || '')
@@ -3209,7 +3922,7 @@ const EFFORT_LABEL: Record<string, string> = {
 
 /**
  * 需求 — the new-topic config card: pick 项目/需求/执行方 and the selected
- * Agent or 专家团 configuration before the session starts.
+ * Agent or agent团队 configuration before the session starts.
  * Each select is a STANDALONE interactive component (deliberately
  * NOT inside a `<form>`): a standalone `select_static` fires its `callback`
  * behavior the instant an option is picked (`action.option` = the chosen value),
@@ -3275,20 +3988,20 @@ export function topicConfigCard(
   elements.push({
     tag: 'select_static', name: 'executor', initial_option: sel.executor || 'agent',
     placeholder: { tag: 'plain_text', content: '选择执行方' },
-    options: [opt('agent', '单 Agent'), opt('team', '专家团')],
+    options: [opt('agent', '单 Agent'), opt('team', 'agent团队')],
     behaviors: [{ type: 'callback', value: { topicId, act: 'setExecutor' } }]
   })
 
   if (sel.executor === 'team') {
-    elements.push({ tag: 'markdown', content: '**专家团**' })
+    elements.push({ tag: 'markdown', content: '**agent团队**' })
     if (teams.length) {
       elements.push({
         tag: 'select_static', name: 'teamId', initial_option: teams.some((team) => team.id === sel.teamId) ? sel.teamId : teams[0]?.id,
-        placeholder: { tag: 'plain_text', content: '选择专家团' },
+        placeholder: { tag: 'plain_text', content: '选择agent团队' },
         options: teams.map((team) => opt(team.id, team.name)),
         behaviors: [{ type: 'callback', value: { topicId, act: 'setTeam' } }]
       })
-    } else elements.push({ tag: 'markdown', content: '暂无可用专家团，请先在 UniAgent 中启用专家团。' })
+    } else elements.push({ tag: 'markdown', content: '暂无可用agent团队，请先在 UniAgent 中启用agent团队。' })
   } else {
     elements.push({ tag: 'markdown', content: '**Agent**' })
     elements.push({
@@ -3405,6 +4118,17 @@ function resolvedCard(label: string, detail?: string, v2 = false): object {
   }
 }
 
+/**
+ * Whether the current team run still owes work the Leader's turn is waiting for.
+ * `review` is historical only: a delivered assignment without it is finished, not
+ * pending, so it must never keep the Feishu progress card in 等待团队推进.
+ */
+function hasPendingTeamWork(team: TeamProject): boolean {
+  return team.assignments.some(a => a.runId === team.runId && !a.endedAt) ||
+    team.interactions.some(i => i.runId === team.runId && i.state === 'pending') ||
+    team.inbox.some(i => i.runId === team.runId && i.kind !== 'progress' && (i.state === 'pending' || i.state === 'delivering'))
+}
+
 function progressCardStatus(session: Session, progress: ProgressCardState): string {
   const final = progress.final
   return final
@@ -3476,7 +4200,7 @@ function progressCard(session: Session, progress: ProgressCardState): object {
         { tag: 'div', text: { tag: 'plain_text', content: details, text_size: 'notation', text_color: 'grey' } },
         {
           tag: 'div', element_id: 'progress_preview',
-          text: { tag: 'lark_md', content: final?.success ? '本轮处理已完成。' : final?.replySkipped ? final.result : content.latest, lines: 16 }
+          text: { tag: 'lark_md', content: final?.success ? '本轮处理已完成。' : (final?.replySkipped || final?.event.state === 'failed') ? clip(sanitizeProgressMarkdown(final.result), 4000) : content.latest, lines: 16 }
         },
         {
           tag: 'collapsible_panel', expanded: false, padding: '8px 0px 0px 0px',

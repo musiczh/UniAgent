@@ -16,7 +16,7 @@ import type { AgentDef, Session } from '../src/shared/types'
 const root = await mkdtemp(join(tmpdir(), 'task-creation-runtime-'))
 const previousData = process.env.UNIAGENT_USER_DATA
 process.env.UNIAGENT_USER_DATA = root
-const agent: AgentDef = { id:'codex', name:'Codex', bin:'/usr/bin/true', adapter:'codex', icon:'', builtin:true, installed:true, models:[], capabilities:{modelSelect:true,reasoningEffort:false,streaming:true,permissionModes:[{id:'read-only',label:'只读'}]} }
+const agent: AgentDef = { id:'codex', name:'Codex', bin:'/usr/bin/true', adapter:'codex', icon:'', builtin:true, installed:true, models:[], capabilities:{modelSelect:true,reasoningEffort:false,streaming:true,steer:true,permissionModes:[{id:'read-only',label:'只读'}]} }
 let teams: TeamService | undefined
 try {
   const spaceRoot = join(root,'workspace'); await mkdir(spaceRoot)
@@ -94,4 +94,4 @@ try {
   assert.equal(sends,2,'only the successful resumed team sends the first input')
   assert.equal(resumed.worktree?.state,'ready')
   console.log('PASS Task creation with real SessionStore / Orchestrator / TeamService: registration, replay, read-only, restart and fixed identities')
-} finally { teams?.close(); if(previousData===undefined)delete process.env.UNIAGENT_USER_DATA;else process.env.UNIAGENT_USER_DATA=previousData; await rm(root,{recursive:true,force:true}) }
+} finally { await teams?.flushMetrics(); teams?.close(); if(previousData===undefined)delete process.env.UNIAGENT_USER_DATA;else process.env.UNIAGENT_USER_DATA=previousData; await rm(root,{recursive:true,force:true}) }

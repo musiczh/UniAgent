@@ -14,7 +14,7 @@ import { Markdown } from './Markdown'
 import { McpCapabilityDetail } from './McpCapabilityDetail'
 import './AgentCapabilitiesPanel.css'
 
-const AGENT_NAMES: Record<CapabilityAgentId, string> = { qoder: 'Qoder', codex: 'Codex', traex: 'TraeX', claude: 'Claude Code', grok: 'Grok', kimi: 'Kimi Code', deepseek: 'DeepSeek Harness', mcode: 'MiniMax Code', nika: 'Nika', zcode: 'ZCode' }
+const AGENT_NAMES: Record<CapabilityAgentId, string> = { antigravity: 'Antigravity', qoder: 'Qoder', codex: 'Codex', traex: 'TraeX', claude: 'Claude Code', grok: 'Grok', kimi: 'Kimi Code', deepseek: 'DeepSeek Harness', mcode: 'MiniMax Code', nika: 'Nika', zcode: 'ZCode' }
 // 需求3: 对比视图 — diff 状态 → 文案（复用同步页 STATUS 语义，前置到对比视图）。
 const COMPARE_STATUS: Record<CapabilityDiffStatus, string> = {
   add: '新增', update: '更新', conflict: '冲突', same: '一致', 'target-only': '仅目标', incompatible: '不兼容', invalid: '无效'
@@ -239,6 +239,7 @@ export function betaCapabilityRemovalRequest(item: CapabilityInventoryItem): Ext
   if (item.removal) return undefined
   if (!item.manageable || item.linked || item.status === 'invalid' || item.status === 'unsupported') return undefined
   if (item.agentId === 'qoder' && item.kind === 'plugin') return { agentId: 'qoder', action: 'plugin-uninstall', id: item.id, expectedFingerprint: item.fingerprint }
+  if (item.agentId === 'antigravity' && item.kind === 'plugin') return { agentId: 'antigravity', action: 'plugin-uninstall', id: item.id, expectedFingerprint: item.fingerprint }
   if (item.agentId === 'mcode' && item.kind === 'plugin') return { agentId: 'mcode', action: 'plugin-uninstall', id: item.id, expectedFingerprint: item.fingerprint }
   if (item.agentId === 'zcode' && item.kind === 'plugin') return { agentId: 'zcode', action: 'plugin-uninstall', id: item.id, expectedFingerprint: item.fingerprint }
   if (item.agentId === 'kimi' && item.kind === 'plugin' && item.scope === 'plugin' && item.owner === 'plugin' && item.pluginId) return { agentId: 'kimi', action: 'plugin-uninstall', id: item.id, expectedFingerprint: item.fingerprint }
@@ -310,6 +311,9 @@ export function betaCapabilityEditorRequest(input: BetaCapabilityEditorInput): C
 }
 
 export function betaCapabilityStateRequest(item: CapabilityInventoryItem, enabled: boolean, expectedRevision?: string): CapabilityInventoryManageRequest | undefined {
+  if (item.agentId === 'antigravity' && item.kind === 'plugin' && item.manageable && item.stateManageable) return {
+    agentId: 'antigravity', action: enabled ? 'plugin-enable' : 'plugin-disable', id: item.id, expectedFingerprint: item.fingerprint
+  }
   if (item.agentId === 'codex' && item.kind === 'plugin' && item.manageable && item.stateManageable) return {
     agentId: 'codex', action: enabled ? 'plugin-enable' : 'plugin-disable', id: item.id, expectedFingerprint: item.fingerprint
   }
@@ -780,10 +784,10 @@ export function AgentCapabilitiesPanel({ onOpenSync, embedded = false, agents = 
   }
 
   async function previewRemoval(ids: string[]): Promise<CapabilitySyncPlan | undefined> {
-    if ((agentId !== 'codex' && agentId !== 'traex' && agentId !== 'qoder') || ids.length === 0 || jobActive) return
+    if (!['codex', 'traex', 'qoder', 'antigravity'].includes(agentId) || ids.length === 0 || jobActive) return
     const inputGeneration = removalInputGeneration.current
     const requestGeneration = ++removalRequestGeneration.current
-    const target = agentId
+    const target = agentId as import('@shared/capabilitySync').CapabilityProviderId
     try {
       setError('')
       const next = await window.uniagent.capabilityMutationPlanRemove(target, ids)
@@ -882,7 +886,7 @@ export function AgentCapabilitiesPanel({ onOpenSync, embedded = false, agents = 
   }
 
   // 需求3: 对比视图 —— 只有 codex↔traex 可 diff+同步；Claude/Grok 只读对比。
-  const writablePair = leftAgent !== rightAgent && ['codex', 'traex', 'qoder'].includes(leftAgent) && ['codex', 'traex', 'qoder'].includes(rightAgent)
+  const writablePair = leftAgent !== rightAgent && ['codex', 'traex', 'qoder', 'antigravity'].includes(leftAgent) && ['codex', 'traex', 'qoder', 'antigravity'].includes(rightAgent)
   const compareExecutionSupported = writablePair && compareScan?.executionSupported === true
 
   // 源侧「可复制」清单项的不透明 id 映射（按 kind+小写名对齐），用于把对比选择路由回既有同步流程。

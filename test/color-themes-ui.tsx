@@ -48,7 +48,7 @@ const result = await renderEventStream([
       const s=getComputedStyle(el);return [el.offsetWidth,el.offsetHeight,s.padding,s.margin,s.fontSize,s.lineHeight,s.borderRadius,s.borderWidth,s.boxShadow];
     });
     const colors=()=>['body','.agent-md strong','[data-streamdown="code-block-body"]','.user-msg .bubble','#geometry-fixture .sidebar'].map(selector=>{const s=getComputedStyle(document.querySelector(selector));return [s.color,s.backgroundColor]});
-    const luminance=rgb=>rgb.match(/[\\d.]+/g).slice(0,3).map(Number).map(c=>{c/=255;return c<=.04045?c/12.92:((c+.055)/1.055)**2.4}).reduce((sum,c,i)=>sum+c*[.2126,.7152,.0722][i],0);
+    const luminance=rgb=>(rgb.startsWith('color(srgb ')?rgb.slice(11).trim().split(/[\\s/)]+/).slice(0,3).map(Number):rgb.match(/[\\d.]+/g).slice(0,3).map(c=>Number(c)/255)).map(c=>c<=.04045?c/12.92:((c+.055)/1.055)**2.4).reduce((sum,c,i)=>sum+c*[.2126,.7152,.0722][i],0);
     const contrast=(a,b)=>{const x=luminance(a),y=luminance(b);return (Math.max(x,y)+.05)/(Math.min(x,y)+.05)};
     check(current()==='经典黑色','legacy selects classic black');
     check(document.querySelectorAll('.color-theme-option').length===9,'nine choices');

@@ -91,17 +91,23 @@ try {
   const handlers = new Map<string, (...args: any[]) => Promise<unknown>>()
   let hydrated = false, reads = 0
   const managed = { ...session('managed'), config: { ...a.config, managedPurpose: 'router' } } as Session
+  const teamLeader = { ...session('team-leader'), teamBinding: { teamProjectId: 'tp', memberId: 'leader', isLeader: true } } as Session
+  const teamMember = { ...session('team-member'), teamBinding: { teamProjectId: 'tp', memberId: 'member' } } as Session
   registerTaskGenerationIpc({ handle: (name: string, handler: any) => { handlers.set(name, handler) } }, { read: async task => { reads++; assert.ok(hydrated); return records.read(task) } }, {
-    trusted: event => { if (!(event as any).trusted) throw Error('untrusted') }, hydrate: async () => { hydrated = true }, session: id => id === a.id ? a : id === managed.id ? managed : undefined
+    trusted: event => { if (!(event as any).trusted) throw Error('untrusted') }, hydrate: async () => { hydrated = true },
+    session: id => id === a.id ? a : id === managed.id ? managed : id === teamLeader.id ? teamLeader : id === teamMember.id ? teamMember : undefined
   })
   const read = handlers.get(TASK_GENERATION_IPC.read)!
   await assert.rejects(read({}, a.id), /untrusted/)
   for (const id of [null, '', 'x'.repeat(201)]) await assert.rejects(read({ trusted: true }, id), /无效/)
   await assert.rejects(read({ trusted: true }, '../../other-task'), /不存在/)
   await assert.rejects(read({ trusted: true }, managed.id), /没有生成会话/)
+  await assert.rejects(read({ trusted: true }, teamMember.id), /没有生成会话/)
   assert.equal(reads, 0)
   assert.equal((await read({ trusted: true }, a.id) as any).taskId, a.id)
   assert.equal(reads, 1)
+  assert.equal((await read({ trusted: true }, teamLeader.id) as any).taskId, teamLeader.id)
+  assert.equal(reads, 2)
 
   const interruptedTask = session('interrupted'), key = 'generation-' + createHash('sha256').update(interruptedTask.id).digest('hex')
   const interruptedStore = new DeepSeekEventStore(join(directory, 'interrupted'))

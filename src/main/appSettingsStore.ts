@@ -1,12 +1,15 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { DEFAULT_ENABLED_AGENT_IDS, PERMISSION_MODE_IDS, type AppSettings, type AppSettingsPatch, type CodexModelSourceRef, type FeishuSettings, type LifecycleMetrics, type ReasoningEffort, type TaskTitleGenerationConfig } from '../shared/types.ts'
-import { definedAppValues } from '../shared/settingsDefinition'
+import { definedAppValues, mergeSettingValue, settingSection, validateDefinedAppPatch, validateSetting } from '../shared/settingsDefinition'
+import { DEFAULT_PLAN_QUOTA_CONFIG, PLAN_QUOTA_SETTINGS_PATH } from '../shared/planQuotaTypes'
 import { resolveUserDataHome } from './userData.ts'
 import { sanitizeSidebarShortcuts } from '../shared/settingsNavigation.ts'
 import { defaultRecoverySettings, parseRecoverySettings } from '../shared/sessionRecovery'
 import { routerConfig } from '../shared/router'
+import { defaultPermissionForAgent } from '../shared/agentChoices'
+import { atomicWrite } from './projectStore'
 
 function readRecoverySettings(value: unknown) {
   if (value === undefined) return defaultRecoverySettings()
@@ -87,26 +90,74 @@ function sanitizeFeishu(raw: any): FeishuSettings | undefined {
   return clean
 }
 
+/** Narrow I/O seam so the hot-path cache can be verified without timing assertions. */
+export interface AppSettingsStoreIo {
+  readFileSync: (file: string, encoding: 'utf8') => string
+  statSync: (file: string) => { ino: number; mtimeMs: number; ctimeMs: number; size: number }
+}
+
 export class AppSettingsStore {
   private readonly settingsFile: string
   private readonly metricsFile: string
   private readonly initializationFile: string
+  /**
+   * Parsed settings JSON, reused while the file identity is unchanged.
+   * `get()` runs several times for every orchestrator event (notification mode,
+   * Feishu/assistant bridges, settings UI), so a synchronous read+parse per call
+   * used to sit directly on the streaming hot path. The file is still re-read as
+   * soon as it changes externally; only the redundant parse is skipped.
+   */
+  private rawCache?: { ino: number; mtimeMs: number; ctimeMs: number; size: number; raw: unknown }
 
-  constructor(directory = resolveUserDataHome()) {
+  constructor(
+    directory = resolveUserDataHome(),
+    private readonly io: AppSettingsStoreIo = {
+      readFileSync: (file, encoding) => readFileSync(file, encoding),
+      statSync: file => statSync(file)
+    }
+  ) {
     this.settingsFile = join(directory, 'app-settings.json')
     this.metricsFile = join(directory, 'lifecycle-metrics.json')
     this.initializationFile = join(directory, 'initialization-jobs.json')
   }
 
+  /** Cached raw JSON; rebuilt settings are still new objects on every `get()`. */
+  private readRawSettings(): unknown {
+    try {
+      const stat = this.io.statSync(this.settingsFile)
+      const cached = this.rawCache
+      // Atomic writers replace the inode, so identity + mtime + size covers both
+      // in-place edits and rename-based saves without trusting second-resolution time.
+      if (cached && cached.ino === stat.ino && cached.mtimeMs === stat.mtimeMs &&
+        cached.ctimeMs === stat.ctimeMs && cached.size === stat.size) return cached.raw
+      const raw: unknown = JSON.parse(this.io.readFileSync(this.settingsFile, 'utf8'))
+      this.rawCache = { ino: stat.ino, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, size: stat.size, raw }
+      return raw
+    } catch {
+      this.rawCache = undefined
+      return undefined
+    }
+  }
+
   get(): AppSettings {
     try {
-      const raw = JSON.parse(readFileSync(this.settingsFile, 'utf8'))
+      const raw = this.readRawSettings() as any
       if (raw?.schemaVersion === 1 && typeof raw.autoUpdateAgentsOnLaunch === 'boolean') {
+        if (!Number.isSafeInteger(raw.permissionDefaultsVersion) || raw.permissionDefaultsVersion < 1) {
+          for (const key of ['feishu', 'assistantFeishu']) {
+            if (raw[key] && typeof raw[key] === 'object') raw[key].defaultPermissionMode = defaultPermissionForAgent(raw[key].defaultAgentId)
+          }
+          raw.permissionDefaultsVersion = 1
+          try { atomicWrite(this.settingsFile, JSON.stringify(raw, null, 2)) }
+          catch (cause) { throw new Error('默认权限迁移保存失败', { cause }) }
+          finally { this.rawCache = undefined }
+        }
         const feishu = sanitizeFeishu(raw.feishu)
         const assistantFeishu = sanitizeFeishu(raw.assistantFeishu)
         const taskTitleGeneration = sanitizeTaskTitleGeneration(raw.taskTitleGeneration)
         return {
           schemaVersion: 1,
+          permissionDefaultsVersion: raw.permissionDefaultsVersion,
           ...definedAppValues(raw),
           sessionRecovery: readRecoverySettings(raw.sessionRecovery),
           enabledAgentIds: sanitizeEnabledAgentIds(raw.enabledAgentIds),
@@ -118,12 +169,20 @@ export class AppSettingsStore {
           ...(assistantFeishu ? { assistantFeishu } : {})
         }
       }
-    } catch { /* default on absent/corrupt/future schema */ }
-    return { ...DEFAULT_SETTINGS, ...definedAppValues({}), requirementCuration: { enabled: false }, router: routerConfig(undefined), sessionRecovery: defaultRecoverySettings(), enabledAgentIds: [...DEFAULT_ENABLED_AGENT_IDS], sidebarShortcuts: sanitizeSidebarShortcuts(undefined) }
+    } catch (error) {
+      if (error instanceof Error && error.message === '默认权限迁移保存失败') throw error
+      /* default on absent/corrupt/future schema */
+    }
+    return { ...DEFAULT_SETTINGS, permissionDefaultsVersion: 1, ...definedAppValues({}), requirementCuration: { enabled: false }, router: routerConfig(undefined), sessionRecovery: defaultRecoverySettings(), enabledAgentIds: [...DEFAULT_ENABLED_AGENT_IDS], sidebarShortcuts: sanitizeSidebarShortcuts(undefined) }
   }
 
   set(patch: AppSettingsPatch): AppSettings {
     const current = this.get()
+    if ('planQuota' in patch) {
+      validateDefinedAppPatch({ planQuota: patch.planQuota })
+      validateSetting({ type: 'object', properties: settingSection(PLAN_QUOTA_SETTINGS_PATH).fields },
+        mergeSettingValue(current.planQuota ?? DEFAULT_PLAN_QUOTA_CONFIG, patch.planQuota), 'planQuota')
+    }
     // 需求4 — a feishu patch is a shallow merge onto the current block, so the
     // renderer can toggle one field (e.g. enabled / a default) without re-sending
     // the App Secret. Passing `feishu: null` (any falsy) clears the block.
@@ -152,6 +211,7 @@ export class AppSettingsStore {
     }
     const next: AppSettings = {
       schemaVersion: 1,
+      permissionDefaultsVersion: current.permissionDefaultsVersion,
       ...definedAppValues(patch as Record<string,unknown>,current as unknown as Record<string,unknown>),
       sessionRecovery: patch.sessionRecovery
         ? parseRecoverySettings({ ...readRecoverySettings(current.sessionRecovery), ...patch.sessionRecovery })
@@ -245,6 +305,9 @@ export class AppSettingsStore {
     try {
       if (!existsSync(dirname(file))) mkdirSync(dirname(file), { recursive: true })
       writeFileSync(file, JSON.stringify(value, null, 2), { encoding: 'utf8', mode: 0o600 })
+      // A same-millisecond rewrite can keep mtime/size identical; never serve the
+      // pre-write snapshot after our own save.
+      if (file === this.settingsFile) this.rawCache = undefined
       return true
     } catch { return false }
   }

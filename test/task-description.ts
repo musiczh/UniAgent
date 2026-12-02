@@ -22,7 +22,7 @@ const session = (id: string): Session => {
   return value
 }
 const requests: Array<{ prompt: string; id?: string; signal: AbortSignal }> = []
-let result = { title: '统一未读状态', description: '统一回答后的未读状态，保留其他真实未读。', needsClarification: false }
+let result = { title: '统一未读状态', description: '统一回答后的未读状态，保留其他真实未读。' }
 let gate: { resolve(value: string): void; promise: Promise<string> } | undefined
 let store = new TaskMetadataStore(join(root, 'metadata'))
 const dependencies = {
@@ -127,9 +127,9 @@ try {
   await counter.validate(exactly300)
   await assert.rejects(counter.validate(over300), /300 token/)
   await counter.validate('中文、English、emoji 😀，保留用户目标。')
-  assert.throws(() => parseTaskTitleResult('{"title":"任务","needsClarification":false}'), /描述/)
-  assert.throws(() => parseTaskTitleResult('{"title":"任务","description":"","needsClarification":false}'), /描述/)
-  assert.throws(() => parseTaskTitleResult('{"title":"任务","description":"password=secret-fixture","needsClarification":false}'), /凭据/)
+  assert.throws(() => parseTaskTitleResult('{"title":"任务"}'), /描述/)
+  assert.throws(() => parseTaskTitleResult('{"title":"任务","description":""}'), /描述/)
+  assert.throws(() => parseTaskTitleResult('{"title":"任务","description":"password=secret-fixture"}'), /凭据/)
 
   const saved = result.description
   result = { ...result, description: over300 }
@@ -177,7 +177,7 @@ try {
     { sessionId: legacy.id, seq: 602, ts: 602, type: 'agent_message', payload: { text: '历史最终回答', phase: 'final_answer' } },
     { sessionId: legacy.id, seq: 604, ts: 604, type: 'user_message', payload: { text: '尚未接受的排队输入' } }
   ]
-  result = { title: '模型标题', description: '恢复完整历史后继续原始目标。', needsClarification: false }
+  result = { title: '模型标题', description: '恢复完整历史后继续原始目标。' }
   let historyLoads = 0
   const bootstrap = new TaskTitleService(store, { ...dependencies, history: async () => { historyLoads++; return oldEvents } }, { debounceMs: 0 })
   try {

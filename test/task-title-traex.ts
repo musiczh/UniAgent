@@ -82,7 +82,7 @@ class Connection extends EventEmitter {
       if (mode === 'interaction') this.emit('request', { id: 1, method: 'session/request_permission' })
       if (this.error) throw this.error
       const text = mode === 'replies' ? '{"replies":[{"label":"继续","text":"按方案继续修复。"}]}'
-        : '{"title":"标题生成","description":"恢复辅助生成能力","needsClarification":false}'
+        : '{"title":"标题生成","description":"恢复辅助生成能力"}'
       this.emit('notification', { method: 'session/update', params: { sessionId: 'title', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } })
       return { stopReason: 'end_turn', _meta: { usage: { inputTokens: 8, outputTokens: 4 } } }
     }
@@ -163,7 +163,7 @@ if (process.env.UNIAGENT_TITLE_TRAEX_NATIVE === '1') {
       return
     }
     captures.push({ model: body.model, effort: body.reasoning?.effort, tools: (body.tools || []).map((tool: any) => tool.name || tool.function?.name || tool.type) })
-    const text = '{"title":"工具隔离验证","description":"验证标题请求不携带工具","needsClarification":false}'
+    const text = '{"title":"工具隔离验证","description":"验证标题请求不携带工具"}'
     const item = { id: 'msg-fixture', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text, annotations: [] }] }
     response.writeHead(200, { 'content-type': 'text/event-stream' })
     for (const [type, data] of [

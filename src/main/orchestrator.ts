@@ -1,10 +1,10 @@
 import { projectQoderHistory } from './qoderHistory'
 import { appendWeixinContext, splitWeixinContext } from '../shared/weixin'
 import { stripAssistantContext, configureAssistantContextRuntime, prepareAssistantInitialization, assistantContextCompacted, withAssistantMessageSource } from './assistant/context'
-import { cancelRequirementPreparation, hasRequirementContext, prepareRequirementTurn } from './requirementRuntime'
+import { cancelRequirementPreparation, hasRequirementContext, isRequirementPreparationPending, prepareRequirementTurn } from './requirementRuntime'
 import { hasProjectMemoryContext } from './projectMemoryRuntime'
 import { resolveAgentWorkspaceConfig } from './projectStore'
-import { resolveModelEffort, withAgentDefaults } from '../shared/agentChoices'
+import { resolveAgentPermission, resolveModelEffort, sameModelSource, withAgentDefaults } from '../shared/agentChoices'
 import { MANAGE_CONFIRMATION_PREFIX } from '../shared/uniagentManage'
 import { EventEmitter } from 'node:events'
 import { SessionRecovery, type RecoveryDependencies } from './sessionRecovery'
@@ -28,10 +28,18 @@ import { zcodeAttachmentRefs } from './zcode/attachments'
 import { readZCodeCapabilities, zcodeContextPrompt } from './zcode/capabilities'
 import { ZCodeSideRunner } from './zcode/sideRunner'
 import type { ZCodeEventCursor, ZCodeEventsSnapshot } from '../shared/zcode'
-import { TEAM_EXECUTION, teamRuntime } from './teamRuntime'
-import type { TeamInteraction } from '../shared/teamTypes'
-import { teamQuestionParams, teamRequestId } from '../shared/teamQuestions'
+import { TEAM_EXECUTION, teamRuntime, assertTeamDirectMessageSupported, tagNotSubmitted } from './teamRuntime'
+import { parseTeamEventPrompt } from '../shared/teamEventPrompt'
 import { isSessionBusy } from '../shared/sessionStatus'
+import {
+  ERROR_INTERRUPTION_REASON,
+  UNEXPECTED_INTERRUPTION_REASON,
+  USER_INTERRUPTION_REASON,
+  nativeIdentityString,
+  stopReasonExceptionReason
+} from '../shared/turnInterruption'
+import { shouldMigrateAssistantCarrier } from '../shared/assistant'
+import { throwIfArchiveAborted } from './taskActionCancellation'
 import { codexProviderChanged, parseCodexModelKey } from '../shared/codexModelIdentity'
 import { resumeModelMismatch } from '../shared/agentWarnings'
 import { nanoid } from 'nanoid'
@@ -62,12 +70,16 @@ import {
 import { acpProviderFor, isACPAdapter } from './acp/acpAdapters.ts'
 import type { ACPProvider } from './acp/acpProvider.ts'
 import { mcodeSessionRuntimeEnv } from './mcodeService.ts'
+import { antigravityRuntimeEnv } from './antigravityService.ts'
+import { formatAntigravityTurnPrompt } from './antigravityNativeCapabilities.ts'
 import { deleteKimiWebSession as deleteKimiSession, forkKimiWebSession, loadKimiSubAgentEvents } from './kimiHistory.ts'
+import type { ProviderSwitchPreflight } from '../shared/providerSwitch'
+import { handoffTokenEstimate, latestContextTokens, providerSwitchHandoffBudget, providerSwitchHandoffPrompt, providerSwitchPlan } from '../shared/providerSwitch'
 import { SessionStore, sessionStoreWriteCommitted } from './sessionStore'
 import { SessionLogStore } from './sessionLogStore'
 import { readSessionInfo } from './sessionInfo'
 import type { SessionInfo } from '../shared/sessionInfo'
-import { hydrateSubmittedUserMessages, submittedTextHash } from './submittedUserMessages.ts'
+import { applySubmittedTurnInterruptions, hydrateSubmittedUserMessages, submittedTextHash } from './submittedUserMessages.ts'
 import { routerTargetVersion } from './router/target'
 import { appendEventSnapshot, hasRunningContextCompaction, withCompactionTiming } from '../shared/eventSnapshots'
 import { QueueWaitHistoryStore } from './queueWaitHistory'
@@ -90,7 +102,7 @@ import { unconfirmGrokContract } from './grokNativeCapabilities.ts'
 import { prepareGrokAttachments, collectGrokImages } from './grokImages.ts'
 import { readGrokChildHistory } from './grokChildHistory.ts'
 import { handoffMcpServers, handoffTaskStore } from './handoff.ts'
-import { isHandoffEndEvent } from '../shared/handoffEvents.ts'
+import { isHandoffEndEvent, isHandoffStartEvent } from '../shared/handoffEvents.ts'
 import { DeepSeekEventStore } from './deepseekEventStore.ts'
 import { DeepSeekHostRunner } from './deepseekHostRunner.ts'
 import { DeepSeekHostError } from './deepseekHostClient.ts'
@@ -98,6 +110,9 @@ import { assertDeepSeekHostConfig } from './deepseekHostContract.ts'
 import { loadDeepSeekHostHistory, loadDeepSeekHostImage, forkDeepSeekHostSession } from './deepseekHostHistory.ts'
 import { loadDeepSeekSessionEvents, forkDeepSeekSession } from './grokACPRunner.ts'
 import { KimiWebRunner } from './kimiWebRunner.ts'
+import { StepCodeRunner } from './stepcode/runner.ts'
+import { StepRpcError } from './stepcode/protocol.ts'
+import { stepCodeSessionRuntimeEnv } from './stepcode/env.ts'
 
 import { assertKimiWebConfig } from './kimiRoleConfig.ts'
 
@@ -106,11 +121,35 @@ function assertACPProviderConfig(provider: ACPProvider, config: SessionConfig): 
   else if (provider === 'deepseek') assertDeepSeekHostConfig(config)
   else assertStableACPProviderConfig(provider, config)
 }
+
+function estimateValueBytes(value: unknown, depth = 0): number {
+  if (typeof value === 'string') return value.length * 2
+  if (!value || typeof value !== 'object' || depth >= 4) return 16
+  if (Array.isArray(value)) {
+    let total = 32
+    for (let i = 0; i < value.length; i++) total += estimateValueBytes(value[i], depth + 1)
+    return total
+  }
+  let total = 32
+  for (const item of Object.values(value as Record<string, unknown>)) total += estimateValueBytes(item, depth + 1)
+  return total
+}
+
+function estimateEventBytes(event: UAEvent): number {
+  return 128 + estimateValueBytes(event.payload, 0)
+}
+
+function estimateEventsBytes(events: readonly UAEvent[]): number {
+  let total = 0
+  for (let i = 0; i < events.length; i++) total += estimateEventBytes(events[i])
+  return total
+}
 import { deepseekRuntimeEnv } from './deepseekService.ts'
 import { isMaterialContextWindowMismatch, normalizeTraexMax } from './maxMode'
 import { appendFeishuContext, splitFeishuContext } from '../shared/feishuContext'
 import { isMcpToolApproval, normalizeQuestions, questionAnswerKind, questionAnswerValues, validateQuestionAnswer } from '../shared/questions'
 import { ASYNC_QUESTION_PREFIX, LOCAL_PLAN_PREFIX, latestLocalPlanRequest, withPlanText, withInteractionState, asyncQuestionReply, interactionRequestKey, isAsyncQuestion, isPendingInteraction, isSkippedQuestionAnswer, redactInteractionAnswer, asInteractionRequest } from '../shared/interactionRequests'
+import { resolveTurnFinalReplyText } from '../shared/turnReplies'
 import type {
   AgentDef,
   Attachment,
@@ -142,6 +181,7 @@ import type {
   SessionStatus,
   SubmittedUserMessage,
   TurnArtifactSummary,
+  TurnInterruption,
   UASubAgent,
   UAEvent
 } from '../shared/types'
@@ -284,9 +324,28 @@ interface RecoveryTurn {
  *    token-by-token.
  *  - One-shot (claude, or non-Plan codex/traex fallback): a fresh TurnRunner per turn.
  */
+/**
+ * Per-send confirmation gate for a team delivery. `sendTeamMessage` resolves and
+ * writes its crash-reconciliation receipt only after the provider actually
+ * accepted the turn, so an async preparation failure or a pre-submit crash can
+ * never be recorded as a consumed delivery.
+ */
+export type TeamTurnDeliveryGate = {
+  armed: boolean
+  /** True once the request was written to the transport (not merely prepared). */
+  written: boolean
+  /** A `[team_event]` delivery needs a real acceptance signal, others only a write. */
+  requireAcceptance: boolean
+  readonly promise: Promise<void>
+  arm(sessionId: string): void
+  markWritten(): void
+  accept(): void
+  fail(error: unknown, notSubmitted: boolean): void
+}
+
 export class Orchestrator extends EventEmitter {
   private taskMutationReservations = new Set<string>()
-  private taskArchive?: (id: string, archived: boolean) => Promise<Session | undefined>
+  private taskArchive?: (id: string, archived: boolean, signal?: AbortSignal) => Promise<Session | undefined>
   configureTaskArchive(handler: NonNullable<Orchestrator['taskArchive']>): void { this.taskArchive = handler }
   private sessionTitleGenerationPolicy?: (session: Session) => boolean
   configureSessionTitleGenerationPolicy(policy?: (session: Session) => boolean): void {
@@ -314,6 +373,12 @@ export class Orchestrator extends EventEmitter {
   private recoveryLoadFailed = false
   private recoverySettings: () => RecoverySettings = defaultRecoverySettings
   private recoveryTurns = new Map<string, RecoveryTurn>()
+  /**
+   * Sessions whose in-flight turn was stopped by the user. Cleared when the next
+   * turn starts (or once the interrupted turn has been recorded), so a later
+   * native cancel is never attributed to the user.
+   */
+  private userInterruptedSessions = new Set<string>()
 
   configureErrorRecovery(settings: () => RecoverySettings, runtime: Partial<Pick<RecoveryDependencies, 'judge' | 'wait' | 'random'>> = {}): Promise<void> {
     this.recoverySettings = settings
@@ -349,6 +414,9 @@ export class Orchestrator extends EventEmitter {
           const prompt = failure.delivery === 'accepted'
             ? '继续完成上一条用户请求。基于当前会话已有进展接续；对可能已经完成的操作，先核实状态，避免重复执行。'
             : turn.prompt
+          // A team project that failed before this recovery attempt must be
+          // resumed, or the automatic continuation would run behind `failed`.
+          if (teamRuntime(session.id)?.leader) teamRuntime(session.id)?.beforeUserTurn?.()
           if (!this.recordUserMessageAndRun(session, prompt, prepared, undefined, {
             automaticRecovery: attemptId, displayText: failure.delivery === 'accepted' ? '继续（自动恢复）' : '重试原输入（自动恢复）',
             source: source === 'feishu' || source === 'weixin' || source === 'mcp' ? source : 'app'
@@ -471,7 +539,9 @@ export class Orchestrator extends EventEmitter {
   private detailSeqRefs = new Map<string, { n: number }>()
   private detailStatus = new Map<string, 'idle' | 'running'>()
   private detailExplanationState = new Map<string, { itemId?: string }>()
-  private protocolRunners = new Map<string, ACPRunner | KimiWebRunner | DeepSeekHostRunner >()
+  private protocolRunners = new Map<string, ACPRunner | KimiWebRunner | StepCodeRunner | DeepSeekHostRunner >()
+  /** Step Code children own a real process; quit must await their exit, not just signal it. */
+  private stepCodeDisposals = new Set<Promise<void>>()
   private zcodeRunners = new Map<string, ZCodeRunner>()
   private zcodePool = new ZCodeRuntimePool()
   private zcodeStarts = new Map<string, symbol>()
@@ -513,13 +583,23 @@ export class Orchestrator extends EventEmitter {
   private sideEditingItems = new Map<string, string>()
   private historyLoads = new Map<string, { owner: Session; promise: Promise<void> }>()
   private pendingHistoryRestores = new WeakSet<Session>()
+  /** Sessions whose DeepSeek transcript is already known: a fresh one has no disk history. */
+  private deepseekHistoryLoaded = new WeakSet<Session>()
+  private visibleSessionId: string | null = null
+  private eventCacheOrder = new Map<string, { events: number; bytes: number }>()
+  private evictedSeqWatermarks = new Map<string, number>()
+  private localOnlyEventSessions = new Set<string>()
+  private readonly eventCacheLimits: { maxSessions: number; maxEvents: number; maxBytes: number }
   private sendTails = new Map<string, Promise<void>>()
   // Accepted sends may still be waiting on history hydration while the session
   // looks idle. Rewind must treat that gap as active work.
   private pendingSends = new Map<string, number>()
   private recoveryStartTokens = new Map<string, symbol>()
   private teamStopVersions = new Map<string, number>()
-  private teamQuestions = new Map<string, { interaction: TeamInteraction; resumeStatus: SessionStatus }>()
+  /** Gate registered by `sendTeamMessage` for the next `run()` of the session. */
+  private pendingTeamGates = new Map<string, TeamTurnDeliveryGate>()
+  /** Live gate per session, settled exactly once by the real provider acceptance. */
+  private teamTurnDeliveryGates = new Map<string, TeamTurnDeliveryGate>()
   // Import is an optimistic read. These explicit generations make both sides
   // of that read durable in memory: activity covers every mutation of a local
   // Session, while identity ownership covers who owns an agent/native-id pair.
@@ -636,10 +716,15 @@ export class Orchestrator extends EventEmitter {
     private readonly resolveProjectConfig?: (config: SessionConfig, validateDirectories?: boolean) => SessionConfig,
     private readonly assertAgentReady?: (agentId: string) => void,
     private readonly getAgentPref?: (agentId: string) => import('../shared/types').AgentPref | undefined,
-    private readonly projectNativeModels?: (agentId: string, models: ModelDef[]) => ModelDef[]
+    private readonly projectNativeModels?: (agentId: string, models: ModelDef[]) => ModelDef[],
+    eventCacheLimits?: { maxSessions?: number; maxEvents?: number; maxBytes?: number }
   ) {
     super()
-    configureAssistantContextRuntime(id => this.sessions.get(id), () => this.persistOrThrow())
+    this.eventCacheLimits = {
+      maxSessions: Math.max(1, eventCacheLimits?.maxSessions ?? 24),
+      maxEvents: Math.max(1, eventCacheLimits?.maxEvents ?? 12_000),
+      maxBytes: Math.max(1024, eventCacheLimits?.maxBytes ?? 64 * 1024 * 1024)
+    }
     this.store = store || new SessionStore()
     const storeDirectory = typeof (this.store as SessionStore).directory === 'function'
       ? this.store.directory()
@@ -673,6 +758,11 @@ export class Orchestrator extends EventEmitter {
         return { nativeThreadId, workdir: session.config.workdir, events: turnEvents }
       } }
     )
+  }
+
+  /** Explicitly bind this primary orchestrator as the process-wide assistant context runtime. */
+  registerAssistantContextRuntime(): void {
+    configureAssistantContextRuntime(id => this.sessions.get(id), () => this.persistOrThrow())
   }
 
   private sessionActivityGeneration(sessionId: string): number {
@@ -824,7 +914,18 @@ export class Orchestrator extends EventEmitter {
       if (s.config.agentId === 'deepseek') {
         try {
           const events = await this.deepseekEvents.load(s.id)
-          this.events.set(s.id, s.archived ? [] : events)
+          const retained = s.archived ? [] : events
+          // DeepSeek 的 ACP 恢复不重放 transcript：中断原因只能来自本地 SubmittedUserMessage
+          // （含重启回填的 unexpected 与历史 user/error/exception）。
+          const restored = s.archived || this.isBusy(s.status) ? retained
+            : applySubmittedTurnInterruptions(retained, s.submittedUserMessages)
+          this.events.set(s.id, restored)
+          // An archived session keeps its lazy-load marker on purpose: reopening it
+          // must still hydrate from disk after the cache release below.
+          if (!s.archived) this.deepseekHistoryLoaded.add(s)
+          if (restored.length > 0) this.touchEventCache(s.id, restored)
+          // The watermark always comes from the full on-disk transcript: discarding
+          // an archived cache must not restart sequence numbers at zero.
           this.seqRefs.set(s.id, { n: events.reduce((next, event) => Math.max(next, event.seq + 1), 0) })
         } catch (error) {
           this.logSession(s.id, 'history_restore_failed', { message: String(error) })
@@ -850,6 +951,7 @@ export class Orchestrator extends EventEmitter {
       this.sideQueues.set(side.sessionId, side.queue || [])
       if (side.nativeSessionId) this.sideNativeSessionIds.set(side.sessionId, side.nativeSessionId)
     }
+    this.evictEventCache()
     this.emit('assistantSessionsLoaded')
   }
 
@@ -926,7 +1028,7 @@ export class Orchestrator extends EventEmitter {
     const detached: Session[] = []
     for (const session of this.sessions.values()) {
       if (!session.config.assistantSnapshot || session.teamBinding || session.handoffId) continue
-      if (this.getAgent(session.config.agentId)?.capabilities.startupSystemPrompt) continue
+      if (!shouldMigrateAssistantCarrier(session.config.agentId, this.getAgent(session.config.agentId))) continue
       const { assistantSnapshot: _assistantSnapshot, ...config } = session.config
       session.config = config
       detached.push(session)
@@ -950,6 +1052,29 @@ export class Orchestrator extends EventEmitter {
     if (report.failed) this.emit('nativeCleanupWarning',{agentId:'grok',message:`${report.failed} 个 Grok 临时分叉清理未确认，已保留归属记录。`})
   }
 
+  /**
+   * Refresh a restored Grok session catalog after detection. The current
+   * selection survives even when the new catalog no longer lists it, so a
+   * downgraded CLI never silently drops the user's model choice.
+   */
+  private reconcileGrokSessionContract(session: Session, agent: AgentDef, contract: SessionAgentContract, previousModels: ModelDef[]): SessionAgentContract {
+    const models = agent.models.length > 0
+      ? agent.models.map(model => ({ ...model, efforts: [...model.efforts] }))
+      : contract.models.map(model => ({ ...model, efforts: [...model.efforts] }))
+    if (agent.models.length > 0) {
+      const retained = previousModels.find(model => model.id === session.config.model)
+      if (retained && !models.some(model => model.id === retained.id)) models.push({ ...retained, efforts: [...retained.efforts], imageInput: false })
+    }
+    const currentModelId = session.config.model || contract.currentModelId
+    const currentModel = models.find(model => model.id === currentModelId)
+    return {
+      ...contract,
+      models,
+      currentModelId,
+      imageAttachments: currentModel ? currentModel.imageInput === true : agent.capabilities.imageAttachments === true
+    }
+  }
+
   reconcileAgentConfigs(): boolean {
     let sessionsChanged = false
     for (const session of this.sessions.values()) {
@@ -960,15 +1085,17 @@ export class Orchestrator extends EventEmitter {
       
       if (agent?.adapter === 'grok' && session.agentContract?.grokNative) {
         if (!liveGrok) {
-          const next = unconfirmGrokContract(session.agentContract)
-          if (JSON.stringify(next) !== JSON.stringify(session.agentContract)) { session.agentContract = next; sessionsChanged = true; this.emitAgentUpdate(session) }
+          const old = session.agentContract
+          const next = this.reconcileGrokSessionContract(session, agent, unconfirmGrokContract(old), old.models)
+          if (JSON.stringify(next) !== JSON.stringify(old)) { session.agentContract = next; sessionsChanged = true; this.emitAgentUpdate(session) }
         }
       } else if (agent?.adapter === 'mcode' && !liveMCode && session.agentContract) {
         const next = { ...session.agentContract, ...agent.capabilities, models: agent.models, currentModelId: session.config.model }
         if (JSON.stringify(next) !== JSON.stringify(session.agentContract)) { session.agentContract = next; sessionsChanged = true; this.emitAgentUpdate(session) }
       } else if (agent && agent.capabilities.protocol !== 'web' && ['grok', 'deepseek'].includes(agent.adapter) && session.agentContract) {
         const old = session.agentContract
-        const next = { ...old, permissionModes:agent.capabilities.permissionModes.map(mode => ({...mode})), sessionList:agent.capabilities.sessionList === true, sessionLoad:agent.capabilities.sessionLoad === true, sessionResume:agent.capabilities.sessionResume === true, collaborationModes:agent.capabilities.collaborationModes || ['default'], imageAttachments:agent.capabilities.imageAttachments === true, fileAttachments:agent.capabilities.fileAttachments === true, additionalDirectoriesNew:agent.capabilities.additionalDirectoriesNew === true, additionalDirectoriesResume:agent.capabilities.additionalDirectoriesResume === true, steer:false, sessionFork:false, sessionForkAtTurn:false, crossAgentFork:false, sideChat:false, structuredSubagents:false, nativeGoal:false, nativeReview:false, capabilityInventory:false, structuredUsage:false, formElicitation:false, freeTextElicitation:false }
+        const base = { ...old, permissionModes:agent.capabilities.permissionModes.map(mode => ({...mode})), sessionList:agent.capabilities.sessionList === true, sessionLoad:agent.capabilities.sessionLoad === true, sessionResume:agent.capabilities.sessionResume === true, collaborationModes:agent.capabilities.collaborationModes || ['default'], imageAttachments:agent.capabilities.imageAttachments === true, fileAttachments:agent.capabilities.fileAttachments === true, additionalDirectoriesNew:agent.capabilities.additionalDirectoriesNew === true, additionalDirectoriesResume:agent.capabilities.additionalDirectoriesResume === true, steer:false, sessionFork:false, sessionForkAtTurn:false, crossAgentFork:false, sideChat:false, structuredSubagents:false, nativeGoal:false, nativeReview:false, capabilityInventory:false, structuredUsage:false, formElicitation:false, freeTextElicitation:false }
+        const next = agent.adapter === 'grok' ? this.reconcileGrokSessionContract(session, agent, base, old.models) : base
         if (JSON.stringify(next) !== JSON.stringify(old)) { session.agentContract = next; sessionsChanged = true; this.emitAgentUpdate(session) }
       }
       if (agent && session.agentContract && ['kimi', 'claude', 'zcode', 'deepseek', 'grok'].includes(agent.adapter) &&
@@ -1151,18 +1278,14 @@ export class Orchestrator extends EventEmitter {
   /**
    * 需求5 — the accumulated text of the most recent `agent_message` in a
    * session's in-memory event buffer (the final reply once a turn ends). Empty
-   * string when the session has produced no assistant text yet.
+   * string when the session has produced no assistant text yet. Trailing replies
+   * from the same final answer group (no new execution work between them) are
+   * merged in order.
    */
   latestAgentMessageText(sessionId: string, afterSeq = -1): string {
     const events = this.events.get(sessionId)
     if (!events) return ''
-    for (let i = events.length - 1; i >= 0; i--) {
-      const ev = events[i]
-      if (ev.seq > afterSeq && ev.type === 'agent_message' && !isAsyncQuestion(ev) && typeof ev.payload?.text === 'string' && ev.payload.text.trim()) {
-        return ev.payload.text
-      }
-    }
-    return ''
+    return resolveTurnFinalReplyText(events, { afterSeq, isIgnored: isAsyncQuestion })
   }
 
   latestUserMessageText(sessionId: string, beforeSeq: number): string {
@@ -1176,10 +1299,10 @@ export class Orchestrator extends EventEmitter {
     const events = this.events.get(sessionId) || []
     const previousEnd = events.findLast(ev => ev.type === 'turn_completed' && ev.seq < completedSeq)?.seq ?? -1
     const input = events.find(ev => ev.seq > previousEnd && ev.seq < completedSeq && (ev.type === 'user_message' || ev.type === 'goal_message'))
-    return input ? this.latestAgentMessageText(sessionId, input.seq) : ''
+    return input ? resolveTurnFinalReplyText(events, { afterSeq: input.seq, beforeSeq: completedSeq, isIgnored: isAsyncQuestion }) : ''
   }
 
-  private assertAgentCanRun(agentId: string): void {
+  assertAgentCanRun(agentId: string): void {
     this.assertAgentReady?.(agentId)
     const agent = this.getAgent(agentId)
     if (
@@ -1190,20 +1313,186 @@ export class Orchestrator extends EventEmitter {
     ) throw new Error('agent_not_available')
   }
 
+  setVisibleSession(sessionId: string | null): void {
+    const previous = this.visibleSessionId
+    this.visibleSessionId = sessionId
+    if (sessionId && this.events.get(sessionId)?.length) this.touchEventCache(sessionId)
+    if (previous && previous !== sessionId) this.evictEventCache(sessionId ?? undefined)
+    // The UI batcher publishes whatever the coarse background window was holding
+    // for the transcript the user just opened (listened to by the app shell).
+    this.emit('visibleSessionChanged', sessionId)
+  }
+
+  /** Whether the renderer is currently showing this transcript (drives UI streaming). */
+  isSessionVisible(sessionId: string | null | undefined): boolean {
+    return !!sessionId && this.visibleSessionId === sessionId
+  }
+
+  private touchEventCache(sessionId: string, events?: readonly UAEvent[]): void {
+    const current = events ?? this.events.get(sessionId)
+    if (!current || current.length === 0) {
+      this.eventCacheOrder.delete(sessionId)
+      return
+    }
+    const existing = this.eventCacheOrder.get(sessionId)
+    this.eventCacheOrder.delete(sessionId)
+    if (events !== undefined || !existing) {
+      this.eventCacheOrder.set(sessionId, { events: current.length, bytes: estimateEventsBytes(current) })
+    } else {
+      this.eventCacheOrder.set(sessionId, existing)
+    }
+  }
+
+  private noteEventPushed(sessionId: string, event: UAEvent, events: readonly UAEvent[]): void {
+    const existing = this.eventCacheOrder.get(sessionId)
+    this.eventCacheOrder.delete(sessionId)
+    this.eventCacheOrder.set(sessionId, {
+      events: events.length,
+      bytes: existing
+        ? existing.bytes + estimateEventBytes(event)
+        : estimateEventsBytes(events)
+    })
+  }
+
+  private appendCachedEvent(sessionId: string, buffer: UAEvent[], event: UAEvent, preserveTimeline = true): number {
+    const prevLen = buffer.length
+    const index = appendEventSnapshot(buffer, event, preserveTimeline)
+    const existing = this.eventCacheOrder.get(sessionId)
+    this.eventCacheOrder.delete(sessionId)
+    if (buffer.length > prevLen) {
+      const added = buffer[index] ?? event
+      this.eventCacheOrder.set(sessionId, {
+        events: buffer.length,
+        bytes: existing ? existing.bytes + estimateEventBytes(added) : estimateEventsBytes(buffer)
+      })
+    } else if (existing) {
+      this.eventCacheOrder.set(sessionId, {
+        events: buffer.length,
+        bytes: Math.max(existing.bytes, estimateEventBytes(buffer[index] ?? event))
+      })
+    } else if (buffer.length > 0) {
+      this.eventCacheOrder.set(sessionId, { events: buffer.length, bytes: estimateEventsBytes(buffer) })
+    }
+    return index
+  }
+
+  private clearEventCacheTracking(sessionId: string): void {
+    this.eventCacheOrder.delete(sessionId)
+    this.evictedSeqWatermarks.delete(sessionId)
+    this.localOnlyEventSessions.delete(sessionId)
+    if (this.visibleSessionId === sessionId) this.visibleSessionId = null
+  }
+
+  private isEventCacheEvictable(sessionId: string, protectedSessionId?: string): boolean {
+    if (sessionId === protectedSessionId || sessionId === this.visibleSessionId) return false
+    const session = this.sessions.get(sessionId)
+    const events = this.events.get(sessionId)
+    if (!session || this.deletingSessionRecords.has(sessionId) || !events || events.length === 0) return false
+    if (this.isBusy(session.status)) return false
+    if (
+      this.streamers.has(sessionId) ||
+      this.runners.has(sessionId) ||
+      this.protocolRunners.has(sessionId) ||
+      this.zcodeRunners.has(sessionId) ||
+      this.sdkRunners.has(sessionId) ||
+      this.historyLoads.has(sessionId)
+    ) return false
+    if ((this.queues.get(sessionId)?.length ?? 0) > 0 || (this.pendingSends.get(sessionId) ?? 0) > 0) return false
+    if (
+      this.protocolPendingStarts.has(sessionId) ||
+      this.deferredDispatches.has(sessionId) ||
+      this.turnCapture.has(sessionId) ||
+      this.channelSendTurns.has(sessionId) ||
+      this.recoveryStartTokens.has(sessionId) ||
+      this.worktreeTransitions.has(sessionId)
+    ) return false
+    if (hasRunningContextCompaction(events) || this.pendingSessionRequests(sessionId).length > 0) return false
+    if (session.config.agentId === 'deepseek') {
+      // A session whose persistence failed must keep its events: dropping them
+      // would silently lose the only copy the user can still see.
+      return this.deepseekEvents.stats().historyPendingJobs === 0 && !this.deepseekEvents.hasSessionFailure(sessionId)
+    }
+    if (session.config.agentId === 'zcode') {
+      return !!session.nativeSessionId
+    }
+    if (!session.nativeSessionId && !session.pendingClaudeFork) return false
+    return session.archived || !this.localOnlyEventSessions.has(sessionId)
+  }
+
+  private evictSessionEvents(sessionId: string): boolean {
+    const session = this.sessions.get(sessionId)
+    if (!session) return false
+    if (session.config.agentId === 'deepseek') {
+      this.events.set(sessionId, [])
+      // The cache no longer mirrors the disk, so the next read must hydrate again.
+      this.deepseekHistoryLoaded.delete(session)
+    } else {
+      const prevSeq = this.seqRefs.get(sessionId)?.n ?? 0
+      this.evictedSeqWatermarks.set(sessionId, Math.max(this.evictedSeqWatermarks.get(sessionId) ?? 0, prevSeq))
+      this.events.set(sessionId, [])
+      this.seqRefs.set(sessionId, { n: 0 })
+      if (session.config.agentId !== 'zcode') this.pendingHistoryRestores.add(session)
+    }
+    this.eventCacheOrder.delete(sessionId)
+    this.localOnlyEventSessions.delete(sessionId)
+    return true
+  }
+
+  private evictEventCache(protectedSessionId?: string): void {
+    let totalSessions = 0
+    let totalEvents = 0
+    let totalBytes = 0
+    for (const stats of this.eventCacheOrder.values()) {
+      totalSessions += 1
+      totalEvents += stats.events
+      totalBytes += stats.bytes
+    }
+    const overBudget = () =>
+      totalSessions > this.eventCacheLimits.maxSessions ||
+      totalEvents > this.eventCacheLimits.maxEvents ||
+      totalBytes > this.eventCacheLimits.maxBytes
+    if (!overBudget()) return
+    for (const archivedOnly of [true, false]) {
+      if (!overBudget()) break
+      for (const [sessionId, stats] of [...this.eventCacheOrder.entries()]) {
+        if (!overBudget()) break
+        const session = this.sessions.get(sessionId)
+        if (archivedOnly && !session?.archived) continue
+        if (!this.isEventCacheEvictable(sessionId, protectedSessionId)) continue
+        if (this.evictSessionEvents(sessionId)) {
+          totalSessions -= 1
+          totalEvents -= stats.events
+          totalBytes -= stats.bytes
+        }
+      }
+    }
+  }
+
+  /** Queue/execution status of a DeepSeek session's in-flight history load. */
+  historyReadStatus(sessionId: string): { state: 'queued' | 'active'; activeJobId?: number; remainingMs: number } | undefined {
+    const session = this.sessions.get(sessionId)
+    return session?.config.agentId === 'deepseek' ? this.deepseekEvents.historyReadStatus(sessionId) : undefined
+  }
+
   async getEvents(sessionId: string): Promise<UAEvent[]> {
     if (this.deletingSessionRecords.has(sessionId)) return []
     const existing = this.events.get(sessionId)
     const session = this.sessions.get(sessionId)
-    if (existing && existing.length > 0 && session?.config.agentId !== 'zcode' && (!session || !this.pendingHistoryRestores.has(session))) return existing
+    if (existing && existing.length > 0 && session?.config.agentId !== 'zcode' && (!session || !this.pendingHistoryRestores.has(session))) {
+      this.touchEventCache(sessionId)
+      return existing
+    }
     // 需求1 (重启后历史任务内容为空): a session restored from the persisted store
     // starts with an empty in-memory event buffer — we never persist the event
     // history, only metadata. Re-hydrate it lazily from the agent's own native
     // rollout on disk (created + imported alike carry a nativeSessionId once a
     // turn has run), so opening a restored task replays its conversation instead
     // of showing a blank chat area.
-    const restoredQuestion = this.teamQuestions.has(sessionId) && !this.streamers.has(sessionId) && !this.runners.has(sessionId)
     if (session?.config.agentId === 'zcode' && session.nativeSessionId) {
-      if (this.zcodeRunners.get(sessionId)?.isRunning() && existing?.length) return existing
+      if (this.zcodeRunners.get(sessionId)?.isRunning() && existing?.length) {
+        this.touchEventCache(sessionId)
+        return existing
+      }
       const runner = await this.ensureZCodeRunner(session)
       await runner.refresh()
       await runner.loadEarlier().catch(() => undefined)
@@ -1215,15 +1504,34 @@ export class Orchestrator extends EventEmitter {
           .map(event => ({ ...event, seq: ref.n++ })))
         this.seqRefs.set(sessionId, ref)
       }
-      return this.events.get(sessionId) || []
+      const ref = this.seqRefs.get(sessionId) || { n: 0 }
+      const watermark = this.evictedSeqWatermarks.get(sessionId) ?? 0
+      if (watermark > ref.n) ref.n = watermark
+      this.evictedSeqWatermarks.delete(sessionId)
+      this.seqRefs.set(sessionId, ref)
+      const latest = this.events.get(sessionId) || []
+      this.touchEventCache(sessionId, latest)
+      this.evictEventCache(sessionId)
+      return latest
     }
     if (session?.config.agentId === 'deepseek') {
+      // A session created in this process has no on-disk transcript yet: never pay
+      // a worker round-trip (or inherit a broken-history error) just to read "".
+      if (this.deepseekHistoryLoaded.has(session)) {
+        this.touchEventCache(sessionId)
+        return this.events.get(sessionId) || []
+      }
       let load = this.historyLoads.get(sessionId)
       if (!load || load.owner !== session) {
         const target = existing || []
-        const promise = this.deepseekEvents.load(sessionId).then(restored => {
+        const promise = this.deepseekEvents.load(sessionId).then(stored => {
           if (this.deletingSessionRecords.has(sessionId) || this.sessions.get(sessionId) !== session || this.events.get(sessionId) !== target || target.length) return
+          // 懒加载与启动恢复走同一套中断回填，刷新后不会丢掉已保存的原因。
+          const restored = session.archived || this.isBusy(session.status) ? stored
+            : applySubmittedTurnInterruptions(stored, session.submittedUserMessages)
           this.events.set(sessionId, restored)
+          this.deepseekHistoryLoaded.add(session)
+          this.touchEventCache(sessionId, restored)
           const ref = this.seqRefs.get(sessionId)
           if (ref) ref.n = restored.reduce((next, event) => Math.max(next, event.seq + 1), ref.n)
         })
@@ -1231,13 +1539,18 @@ export class Orchestrator extends EventEmitter {
         this.historyLoads.set(sessionId, load)
       }
       try { await load.promise } finally { if (this.historyLoads.get(sessionId) === load) this.historyLoads.delete(sessionId) }
-      return this.deletingSessionRecords.has(sessionId) ? [] : this.events.get(sessionId) || []
+      if (this.deletingSessionRecords.has(sessionId)) return []
+      const latest = this.events.get(sessionId) || []
+      this.touchEventCache(sessionId, latest)
+      this.evictEventCache(sessionId)
+      return latest
     }
-    if (!session || (!session.nativeSessionId && !session.pendingClaudeFork) || this.isBusy(session.status) && !restoredQuestion) return existing || []
+    if (!session || (!session.nativeSessionId && !session.pendingClaudeFork) || this.isBusy(session.status)) return existing || []
     let load = this.historyLoads.get(sessionId)
     if (!load || load.owner !== session) {
       const owner = session
-      const nativeSessionId = session.nativeSessionId
+      const nativeSessionIds = this.sessionNativeIds(session)
+      const historyKey = nativeSessionIds.join('\0')
       const target = existing || []
       const ref = this.seqRefs.get(sessionId) || { n: 0 }
       const startingLength = target.length
@@ -1245,28 +1558,49 @@ export class Orchestrator extends EventEmitter {
         await this.sessionLogs.flush()
         const checkpoints = this.sessionLogs.loadReplayCheckpoints(sessionId)
         const agent = this.getAgent(owner.config.agentId)
-        const loadedHistory =
-          owner.pendingClaudeFork
+        let loadedHistory: Awaited<ReturnType<Orchestrator['loadNativeHistoryForSession']>>
+        let events: UAEvent[]
+        if (owner.providerSwitchHandoff) {
+          const parts: Awaited<ReturnType<Orchestrator['loadNativeHistoryForSession']>>[] = []
+          for (const nativeId of nativeSessionIds) {
+            parts.push(await this.loadNativeHistoryForSession(owner, nativeId, agent, checkpoints))
+          }
+          loadedHistory = parts.at(-1)!
+          events = parts.flatMap(part => part.events).sort((left, right) => left.ts - right.ts)
+        } else {
+          loadedHistory = owner.pendingClaudeFork
             ? await loadClaudeForkHistory(owner.pendingClaudeFork)
-            :  agent?.adapter === 'kimi'
-              ? await loadKimiSessionEvents(nativeSessionId!, agent.bin, owner.config.workdir, kimiSessionRuntimeEnv(owner.id, owner.config))
-              : agent?.adapter === 'grok'
-              ? await loadGrokSessionEvents(nativeSessionId!, agent.bin, owner.config.workdir)
-              : agent?.adapter === 'mcode'
-              ? await loadMCodeSessionEvents(nativeSessionId!, agent.bin, owner.config.workdir, mcodeSessionRuntimeEnv())
-              : await loadSessionEvents(owner.config.agentId, nativeSessionId!, agent?.bin, owner.config.workdir)
-        const { events } = loadedHistory
+            : await this.loadNativeHistoryForSession(owner, nativeSessionIds[0], agent, checkpoints)
+          events = loadedHistory.events
+        }
         const handoffEnds = await handoffTaskStore.loadCallerEvents(sessionId, events)
         if (
           this.sessions.get(sessionId) !== owner ||
-          owner.nativeSessionId !== nativeSessionId ||
+          this.sessionNativeIds(owner).join('\0') !== historyKey ||
           this.events.get(sessionId) !== target ||
           target.slice(startingLength).some(event => event.type !== 'system_notice') ||
           this.runners.has(sessionId) ||
           this.streamers.has(sessionId) ||
           this.protocolRunners.has(sessionId)
         ) return
-        const restored = hydrateSubmittedUserMessages(events, owner.submittedUserMessages)
+        const recordedTimings = this.sessionLogs.loadRecordedTurnTimings(
+          sessionId,
+          text => submittedTextHash(stripAssistantContext(text))
+        )
+        let backfilledCompletedAt = false
+        const restored = hydrateSubmittedUserMessages(events, owner.submittedUserMessages, {
+          recordedTimings,
+          syntheticTimestamps: 'syntheticTimestamps' in loadedHistory && loadedHistory.syntheticTimestamps === true,
+          approximateNativeTimestamps: 'approximateTimestamps' in loadedHistory && loadedHistory.approximateTimestamps === true,
+          onBackfillCompletedAt: (userOrdinal, completedAt) => {
+            if (this.isBusy(owner.status)) return
+            const entry = owner.submittedUserMessages?.find(item => item.userOrdinal === userOrdinal && !item.appendedToTurn)
+            if (entry && entry.completedAt === undefined && completedAt >= entry.acceptedAt) {
+              entry.completedAt = Math.trunc(completedAt)
+              backfilledCompletedAt = true
+            }
+          }
+        })
         this.restoreInteractionCheckpoints(sessionId, owner.config.agentId, restored, checkpoints)
         for (const end of handoffEnds) {
           const insertion = restored.findIndex(event => event.ts > end.ts)
@@ -1276,10 +1610,16 @@ export class Orchestrator extends EventEmitter {
           target.push({ ...event, sessionId, seq: ref.n++, ...(['user_message','goal_message'].includes(event.type) ? { payload: { ...event.payload, text: stripAssistantContext(String(event.payload.text || '')) } } : {}) })
         }
         this.restoreReplyCheckpoints(sessionId, target)
+        const watermark = this.evictedSeqWatermarks.get(sessionId) ?? 0
+        if (watermark > ref.n) ref.n = watermark
+        this.evictedSeqWatermarks.delete(sessionId)
         this.seqRefs.set(sessionId, ref)
         this.pendingHistoryRestores.delete(owner)
+        this.touchEventCache(sessionId, target)
         this.bumpSessionActivity(sessionId)
+        let persistedBackfill = false
         
+        if (backfilledCompletedAt && !persistedBackfill) this.persist()
       })()
       load = { owner, promise }
       this.historyLoads.set(sessionId, load)
@@ -1290,7 +1630,25 @@ export class Orchestrator extends EventEmitter {
     await load.promise
     const restoredSession = this.sessions.get(sessionId)
     if (restoredSession) this.ensureLocalPlanRequest(restoredSession)
-    return this.events.get(sessionId) || []
+    const latest = this.events.get(sessionId) || []
+    this.touchEventCache(sessionId, latest)
+    this.evictEventCache(sessionId)
+    return latest
+  }
+
+  private async loadNativeHistoryForSession(
+    owner: Session,
+    nativeId: string,
+    agent: AgentDef | undefined,
+    checkpoints: ReturnType<SessionLogStore['loadReplayCheckpoints']>
+  ) {
+    return  agent?.adapter === 'kimi'
+        ? loadKimiSessionEvents(nativeId, agent.bin, owner.config.workdir, kimiSessionRuntimeEnv(owner.id, owner.config))
+        : agent?.adapter === 'grok'
+          ? loadGrokSessionEvents(nativeId, agent.bin, owner.config.workdir)
+          : agent?.adapter === 'mcode'
+            ? loadMCodeSessionEvents(nativeId, agent.bin, owner.config.workdir, mcodeSessionRuntimeEnv())
+            : loadSessionEvents(owner.config.agentId, nativeId, agent?.bin, owner.config.workdir)
   }
 
   private restoreInteractionCheckpoints(
@@ -1511,7 +1869,7 @@ export class Orchestrator extends EventEmitter {
     agentIsReady: (agentId: string) => boolean
   ): boolean {
     const agent = this.getAgent(session.config.agentId)
-    const needsNativeResume = !!agent && (usesAppServer(agent) || agent.capabilities.protocol === 'acp' || agent.capabilities.protocol === 'web' || agent.adapter === 'zcode')
+    const needsNativeResume = !!agent && (usesAppServer(agent) || agent.capabilities.protocol === 'acp' || agent.capabilities.protocol === 'web' || agent.capabilities.protocol === 'step-rpc' || agent.adapter === 'zcode')
     const hasTrustedNativeResume = !!session.nativeSessionId
     return (
       this.sessions.get(session.id) === session &&
@@ -1585,10 +1943,21 @@ export class Orchestrator extends EventEmitter {
     }
   }
 
+  /** Derive team identity from the recovered project before session hydration completes. */
+  reconcileTeamSession(sessionId: string, update: { isLeader: boolean; title?: string; titleLocked?: boolean }): void {
+    const session = this.sessions.get(sessionId)
+    if (!session?.teamBinding) return
+    if (update.isLeader) session.teamBinding.isLeader = true
+    else delete session.teamBinding.isLeader
+    if (update.title !== undefined) session.title = update.title.trim().slice(0, 80) || session.title
+    if (update.titleLocked !== undefined) session.titleLocked = update.titleLocked
+  }
+
   registerTaskSession(config: SessionConfig, title: string, id: string, registration: NonNullable<Session['taskRegistration']>): Session {
     const existing = this.sessions.get(id)
     if (existing) {
       if (existing.readOnly || existing.archived || existing.taskRegistration?.requestId !== registration.requestId) throw new Error('任务登记身份冲突或已不可写')
+      if (existing.status === 'draft' && registration.delivery === 'registered') existing.config = structuredClone(config)
       return existing
     }
     return this.createSessionRecord(config, title, undefined, undefined, id, registration).session
@@ -1613,72 +1982,156 @@ export class Orchestrator extends EventEmitter {
 
   /** Team result delivery never overtakes a user queue, edit, native action or send. */
   teamDeliveryBlocked(sessionId: string): boolean {
-    return this.teamQuestions.has(sessionId) || !!this.queues.get(sessionId)?.length || this.editingQueueItems.has(sessionId) ||
+    // Asynchronous turn preparation (requirement context, worktree, protocol start)
+    // marks the session as running before the runner is mounted. A team delivery
+    // that slips into that window would steer nothing, so it waits for the turn.
+    return !!this.queues.get(sessionId)?.length || this.editingQueueItems.has(sessionId) ||
       this.activeQueueItems.has(sessionId) || this.nativeActionReservations.has(sessionId) ||
-      this.rewinding.has(sessionId) || !!this.pendingSends.get(sessionId)
+      this.rewinding.has(sessionId) || !!this.pendingSends.get(sessionId) ||
+      isRequirementPreparationPending(sessionId) || this.worktreeStarts.has(sessionId) ||
+      this.protocolPendingStarts.has(sessionId) || this.zcodeStarts.has(sessionId)
   }
 
-  syncTeamQuestions(sessionId: string, interactions: TeamInteraction[], active: boolean): void {
-    const session = this.sessions.get(sessionId)
-    if (!session?.teamBinding) return
-    const previous = this.teamQuestions.get(sessionId)
-    const question = active ? interactions.find(interaction => interaction.state === 'pending') : undefined
-    if (question) this.teamQuestions.set(sessionId, { interaction: structuredClone(question), resumeStatus: previous?.resumeStatus ?? session.status })
-    else this.teamQuestions.delete(sessionId)
-    if (previous && previous.interaction.id !== question?.id) {
-      const settled = interactions.find(interaction => interaction.id === previous.interaction.id)
-      this.recordTeamQuestion(sessionId, settled && settled.state !== 'pending' ? settled : { ...previous.interaction, state: 'expired' }, teamRequestId(previous.interaction))
+  private createTeamTurnDeliveryGate(requireAcceptance: boolean): TeamTurnDeliveryGate {
+    let settled = false
+    let armedSessionId: string | undefined
+    let resolveGate!: () => void
+    let rejectGate!: (error: unknown) => void
+    const promise = new Promise<void>((resolve, reject) => { resolveGate = resolve; rejectGate = reject })
+    // A gate may be failed before anyone awaits it; never surface that as an
+    // unhandled rejection.
+    void promise.catch(() => undefined)
+    const finish = (): boolean => {
+      if (settled) return false
+      settled = true
+      if (armedSessionId && this.teamTurnDeliveryGates.get(armedSessionId) === gate) this.teamTurnDeliveryGates.delete(armedSessionId)
+      return true
     }
-    if (question && (question.id !== previous?.interaction.id || question.revision !== previous.interaction.revision)) {
-      this.setStatus(session, 'awaiting-approval')
-      this.persist()
-      this.recordTeamQuestion(sessionId, question)
-    } else if (previous && !question && session.status === 'awaiting-approval' &&
-      !this.streamers.get(sessionId)?.hasPendingRequests() && !this.runners.get(sessionId)?.hasPendingRequests()) {
-      this.setStatus(session, previous.resumeStatus)
-      if (interactions.find(interaction => interaction.id === previous.interaction.id)?.state === 'answered' &&
-        ['idle', 'completed', 'queued'].includes(previous.resumeStatus) && this.queues.get(sessionId)?.length &&
-        !this.activeQueueItems.has(sessionId) && !this.editingQueueItems.has(sessionId) && !session.archived && !session.readOnly) {
-        const dispatchToken = Symbol(sessionId)
-        this.deferredDispatches.set(sessionId, dispatchToken)
-        this.setStatus(session, 'queued')
-        setImmediate(() => {
-          if (this.sessions.get(sessionId) === session) this.dispatchPendingQueue(session, dispatchToken)
-        })
+    const gate: TeamTurnDeliveryGate = {
+      armed: false,
+      written: false,
+      requireAcceptance,
+      promise,
+      markWritten: () => {
+        gate.written = true
+        // Non-team-event callers (assignment starts, steer fallbacks, bridges)
+        // must not block on a later acceptance they cannot prove; a written RPC
+        // is their strongest available acknowledgement.
+        if (!requireAcceptance) gate.accept()
+      },
+      arm: (sessionId: string) => {
+        if (gate.armed) return
+        gate.armed = true
+        armedSessionId = sessionId
+        this.teamTurnDeliveryGates.set(sessionId, gate)
+      },
+      accept: () => { if (finish()) resolveGate() },
+      fail: (error: unknown, notSubmitted: boolean) => {
+        if (!finish()) return
+        rejectGate(notSubmitted ? tagNotSubmitted(error) : error)
       }
     }
+    return gate
   }
-
-  private recordTeamQuestion(sessionId: string, interaction: TeamInteraction, requestId = teamRequestId(interaction)): void {
-    const events = this.events.get(sessionId)
-    const index = events?.findLastIndex(event => event.type === 'approval_request' && event.payload.teamInteractionId === interaction.id) ?? -1
-    const original = index >= 0 ? events![index] : undefined
-    const state = interaction.state === 'pending' ? 'pending' : interaction.state === 'answered' ? 'success' : 'cancelled'
-    const payload = {
-      id: `team-question:${interaction.id}`, requestId: original?.payload.requestId || requestId,
-      kind: 'question', method: 'team/askUser', params: teamQuestionParams(interaction), delivery: 'blocking',
-      teamQuestion: true, teamInteractionId: interaction.id, teamRevision: interaction.revision, submittedAnswer: interaction.answer
-    }
-    if (!original) {
-      if (!events?.length && this.sessions.get(sessionId)?.nativeSessionId && !this.streamers.has(sessionId) && !this.runners.has(sessionId)) {
-        this.logEvent({ sessionId, seq: 0, ts: interaction.createdAt, type: 'approval_request', state, payload })
-      } else this.record(sessionId, { type: 'approval_request', state, payload })
+  private takePendingTeamGate(sessionId: string): TeamTurnDeliveryGate | undefined {
+    const gate = this.pendingTeamGates.get(sessionId)
+    if (gate) this.pendingTeamGates.delete(sessionId)
+    return gate
+  }
+  private acceptTeamDelivery(sessionId: string): void { this.teamTurnDeliveryGates.get(sessionId)?.accept() }
+  /** Whether the in-flight team delivery was written to a real transport (idle gate or ACP steer). */
+  hasWrittenTeamDelivery(sessionId: string): boolean {
+    if (this.teamTurnDeliveryGates.get(sessionId)?.written) return true
+    const runner = this.protocolRunners.get(sessionId)
+    return runner instanceof ACPRunner && runner.hasWrittenSteer()
+  }
+  private markTeamDeliveryWritten(sessionId: string): void { this.teamTurnDeliveryGates.get(sessionId)?.markWritten() }
+  /** Confirm an already-written `[team_event]` delivery from an owner-controlled proof. */
+  confirmTeamDelivery(sessionId: string): void {
+    this.teamTurnDeliveryGates.get(sessionId)?.accept()
+    const runner = this.protocolRunners.get(sessionId)
+    if (runner instanceof ACPRunner) runner.confirmSteerDelivery()
+  }
+  private failTeamDelivery(sessionId: string, error: unknown, notSubmitted: boolean): void {
+    this.teamTurnDeliveryGates.get(sessionId)?.fail(error, notSubmitted)
+  }
+  /** Settle the pending gate from one runner event (idempotent, first result wins). */
+  private settleTeamDeliveryGateFromEvent(sessionId: string, ev: UAEvent, requireTurnId = false): void {
+    const gate = this.teamTurnDeliveryGates.get(sessionId)
+    if (!gate) return
+    if (ev.type === 'turn_started') {
+      // The app-server's connect-phase turn_started only carries a thread id;
+      // the real per-turn boundary carries `turnId`.
+      if (!requireTurnId || (typeof ev.payload?.turnId === 'string' && !!ev.payload.turnId)) gate.accept()
       return
     }
-    const event: UAEvent = { ...original, state, payload }
-    events![index] = event
-    this.logEvent(event)
-    this.bumpSessionActivity(sessionId)
-    this.emit('event', event)
+    if (ev.type === 'error') {
+      if (ev.payload?.nativeSubmission === 'not-submitted') gate.fail(new Error(String(ev.payload?.message || 'turn_not_submitted')), true)
+      return
+    }
+    if (ev.type !== 'turn_completed' || ev.payload?.recoveryIntermediate) return
+    if (ev.state === 'success') { gate.accept(); return }
+    gate.fail(new Error(String(ev.payload?.message || 'turn_not_accepted')),
+      ev.payload?.recoveryDelivery === 'not-accepted' || ev.payload?.nativeSubmission === 'not-submitted')
+  }
+  /** Settle a still-pending gate when the runner is done without a turn event. */
+  private settleTeamDeliveryGateOnDone(sessionId: string, interrupted?: boolean, failed?: boolean): void {
+    const gate = this.teamTurnDeliveryGates.get(sessionId)
+    if (!gate) return
+    if (failed || interrupted) gate.fail(new Error('team_turn_not_confirmed'), false)
+    else gate.accept()
   }
 
   async sendTeamMessage(sessionId: string, prompt: string, attachments?: Attachment[], displayText?: string): Promise<void> {
     const session = this.sessions.get(sessionId)
-    if (!session?.teamBinding) throw new Error('not_team_session')
+    if (!session?.teamBinding) throw tagNotSubmitted(new Error('not_team_session'))
     const agent = this.getAgent(session.config.agentId)
-    if (attachments?.length && (!agent || !agentSupportsAttachments(agent))) throw new Error('team_attachments_unsupported')
+    if (attachments?.length && (!agent || !agentSupportsAttachments(agent))) throw tagNotSubmitted(new Error('team_attachments_unsupported'))
     const input = teamRuntime(sessionId)?.leader && this.feishuTeamInputs.has(sessionId) ? appendFeishuContext(prompt) : prompt
-    await this.sendMessage(sessionId, input, attachments, undefined, false, { source: 'mcp', displayText }, false, TEAM_EXECUTION)
+    const beforeEvents = this.events.get(sessionId)?.length ?? 0
+    const beforeQueue = this.queues.get(sessionId)?.length ?? 0
+    const requireAcceptance = parseTeamEventPrompt(prompt).kind === 'parsed'
+    const teamGate = this.createTeamTurnDeliveryGate(requireAcceptance)
+    this.pendingTeamGates.set(sessionId, teamGate)
+    try {
+      await this.sendMessage(sessionId, input, attachments, undefined, false, { source: 'mcp', displayText }, false, TEAM_EXECUTION)
+      // The provider acceptance may arrive well after `sendMessage` returns (async
+      // requirement/worktree/protocol preparation). Only a real acceptance may
+      // write the crash-reconciliation receipt.
+      if (teamGate.armed) await teamGate.promise
+      this.recordTeamDeliveryReceipt(sessionId, prompt)
+    } catch (error) {
+      // The gate was armed but never accepted: settle it so a helper waiting on it
+      // cannot hang without tagging an already-submitted failure as not-submitted.
+      if (teamGate.armed) teamGate.fail(new Error('team_send_aborted'), false)
+      // No event, no queue entry and no committed session write means the message
+      // provably never reached this turn: the team ledger may safely retry it.
+      const state = (error as { deliveryState?: unknown } | null)?.deliveryState
+      if (!state && !sessionStoreWriteCommitted(error) &&
+        (this.events.get(sessionId)?.length ?? 0) === beforeEvents &&
+        (this.queues.get(sessionId)?.length ?? 0) === beforeQueue) throw tagNotSubmitted(error)
+      throw error
+    } finally {
+      if (this.pendingTeamGates.get(sessionId) === teamGate) this.pendingTeamGates.delete(sessionId)
+    }
+  }
+
+  /** Persist the acknowledged team-delivery ids for crash reconciliation. */
+  private recordTeamDeliveryReceipt(sessionId: string, prompt: string): void {
+    try {
+      const parsed = parseTeamEventPrompt(prompt)
+      if (parsed.kind !== 'parsed') return
+      const eventIds = [...new Set((parsed.payload.events || [])
+        .map(item => item.eventId)
+        .filter((eventId): eventId is string => typeof eventId === 'string' && !!eventId))]
+      if (!eventIds.length) return
+      this.sessionLogs.append(sessionId, 'team_delivery_accepted', { eventIds })
+    } catch { /* A diagnostic receipt must never disturb delivery. */ }
+  }
+  /** Local, bounded read of persisted delivery receipts (never hydrates history). */
+  async loadAcceptedTeamDeliveryEventIds(sessionId: string): Promise<Set<string>> {
+    await this.sessionLogs.flush().catch(() => undefined)
+    return this.sessionLogs.loadAcceptedTeamDeliveryEventIds(sessionId)
   }
 
   async steerTeamMessage(sessionId: string, prompt: string, attachments?: Attachment[], target?: { expectedTurnId: string; messageId: string; assignmentId: string; attempt: number }): Promise<void> {
@@ -1686,17 +2139,20 @@ export class Orchestrator extends EventEmitter {
     if (!session?.teamBinding || session.status !== 'running') throw Object.assign(new Error('team_turn_not_running'), { deliveryState: 'failed' })
     const agent = this.getAgent(session.config.agentId)
     try {
-      assertAgentSupportsSteer(agent ? agentForSession(agent, session) : undefined)
+      const effective = agent ? agentForSession(agent, session) : undefined
+      if (target) assertTeamDirectMessageSupported(effective)
+      else assertAgentSupportsSteer(effective)
     } catch (error) {
       throw Object.assign(error instanceof Error ? error : new Error(String(error)), { deliveryState: 'failed' })
     }
     const claudeRunner = this.runners.get(sessionId)
     const streamer = this.streamers.get(sessionId)
     const protocol = this.protocolRunners.get(sessionId)
-    if (!streamer && !claudeRunner && !protocol) throw Object.assign(new Error('team_direct_message_unsupported'), { deliveryState: 'failed' })
+    if (!streamer && !claudeRunner && !protocol) throw Object.assign(new Error('team_turn_not_running'), { deliveryState: 'failed' })
     if (claudeRunner) await claudeRunner.steer(prompt, attachments)
     else if (protocol) await protocol.steer(prompt, attachments)
     else await streamer!.steerStrict(prompt, attachments, undefined, target?.expectedTurnId)
+    this.recordTeamDeliveryReceipt(sessionId, prompt)
     this.record(sessionId, { type: 'system_notice', payload: { kind: 'team_event', text: prompt, source: 'team_event', ...(attachments?.length ? { attachments } : {}), ...(target ? { teamCommunicationId: target.messageId, assignmentId: target.assignmentId, attempt: target.attempt } : {}) } })
   }
 
@@ -1838,7 +2294,10 @@ export class Orchestrator extends EventEmitter {
   }
 
   appendSystemNotice(sessionId: string, text: string, kind: 'warning' | 'notice' | 'assistant_management_result' | 'app_restart' = 'warning'): void {
-    if (this.sessions.has(sessionId)) this.record(sessionId, { type: 'system_notice', payload: { kind, text } })
+    if (this.sessions.has(sessionId)) {
+      this.localOnlyEventSessions.add(sessionId)
+      this.record(sessionId, { type: 'system_notice', payload: { kind, text } })
+    }
   }
 
   createRouterDraft(config: SessionConfig, id: string): Session {
@@ -1912,6 +2371,40 @@ export class Orchestrator extends EventEmitter {
     return session
   }
 
+  closeAssistantAppSession(sessionId: string): Session {
+    const session = this.sessions.get(sessionId)
+    if (!session?.config.assistantSnapshot || session.config.assistantChannel !== 'app' || session.teamBinding || session.readOnly || session.handoffId) {
+      throw new Error('assistant_app_session_required')
+    }
+    if (session.assistantEndReason || session.archived) return session
+    if (
+      isSessionBusy(session.status) ||
+      this.getQueue(sessionId).length > 0 ||
+      (session.recovery && session.recovery.phase !== 'stopped') ||
+      session.pendingQueue?.some(item => item.state === 'pending') ||
+      this.assistantCommandSessions.has(sessionId) ||
+      this.pendingSends.has(sessionId) ||
+      this.rewinding.has(sessionId) ||
+      this.nativeActionReservations.has(sessionId)
+    ) {
+      throw new Error('运行中的对话不可关闭')
+    }
+    const previousReason = session.assistantEndReason
+    const previousUpdatedAt = session.updatedAt
+    session.assistantEndReason = 'new'
+    session.updatedAt = Math.max(Date.now(), (session.updatedAt || session.createdAt) + 1)
+    try { this.persistOrThrow() } catch (error) {
+      if (!sessionStoreWriteCommitted(error)) {
+        session.assistantEndReason = previousReason
+        session.updatedAt = previousUpdatedAt
+        throw error
+      }
+    }
+    this.cancelManagementConfirmations(session.id)
+    this.emit('sessionUpdated', { session, hasLiveStreamer: false })
+    return session
+  }
+
   updateWorktreeCreation(sessionId: string, worktree: NonNullable<SessionConfig['worktree']>, config?: SessionConfig): void {
     const session = this.sessions.get(sessionId)
     if (!session || !['draft', 'idle'].includes(session.status) || session.nativeSessionId || session.config.worktree?.id !== worktree.id) throw new Error('工作树创建草稿已变化')
@@ -1957,13 +2450,16 @@ export class Orchestrator extends EventEmitter {
       status: 'draft',
       createdAt: Date.now(),
       origin: 'created',
-      ...(teamBinding ? { teamBinding: { ...teamBinding }, titleLocked: true } : {}),
+      ...(teamBinding ? { teamBinding: { ...teamBinding }, ...(teamBinding.isLeader ? {} : { titleLocked: true }) } : {}),
       // 需求5 — carry handoff lineage so the終態 result回传 + 等待中 UI can find it.
       ...(meta?.handoffId ? { handoffId: meta.handoffId } : {}),
       ...(meta?.handoffWaiting ? { handoffWaiting: true } : {})
     }
     this.installSessionOwner(session)
     this.events.set(id, [])
+    // A brand-new DeepSeek session cannot have a transcript on disk yet, so its
+    // first read must not depend on (possibly broken) history persistence.
+    if (session.config.agentId === 'deepseek') this.deepseekHistoryLoaded.add(session)
     this.seqRefs.set(id, { n: 0 })
     this.queues.set(id, [])
     this.logSession(id, 'session_created', {
@@ -1994,7 +2490,6 @@ export class Orchestrator extends EventEmitter {
   ): Promise<void> {
     this.assertTaskInputAvailable(sessionId)
     if (this.isTeamMember(sessionId) && teamExecution !== TEAM_EXECUTION) throw new Error('team_session_requires_project_route')
-    if (this.teamQuestions.has(sessionId)) throw new Error('team_awaiting_user_answer')
     if (this.assistantCommandSessions.has(sessionId)) throw new Error('assistant_session_busy')
     const teamStopVersion = this.teamStopVersions.get(sessionId) || 0
     if (bubble?.source !== 'mcp') this.assertUserSessionEnabled(sessionId)
@@ -2011,7 +2506,10 @@ export class Orchestrator extends EventEmitter {
     }
     if (this.nativeActionReservations.has(sessionId)) throw new Error('native_action_in_progress')
     const session = this.sessions.get(sessionId)
-    if (!session) return
+    if (!session) {
+      if (teamExecution === TEAM_EXECUTION) throw tagNotSubmitted(new Error('team_session_missing'))
+      return
+    }
     if (this.resolveProjectConfig) {
       this.replaceSessionConfig(session, this.resolveProjectConfig(session.config, true))
     }
@@ -2026,6 +2524,7 @@ export class Orchestrator extends EventEmitter {
         type: 'system_notice',
         payload: { kind: 'warning', text: ATTACHMENT_UNSUPPORTED_MESSAGE }
       })
+      if (teamExecution === TEAM_EXECUTION) throw tagNotSubmitted(new Error('team_attachments_unsupported'))
       return
     }
     // 需求5 — a read-only imported snapshot must never be resumed in place; the
@@ -2039,6 +2538,7 @@ export class Orchestrator extends EventEmitter {
           text: '这是只读的导入快照，请先选择「原 Agent 分叉」「原生 Agent 直接导入」或「换 Agent 分叉」再继续对话。'
         }
       })
+      if (teamExecution === TEAM_EXECUTION) throw tagNotSubmitted(new Error('session_read_only'))
       return
     }
     if (agent.adapter === 'claude' &&
@@ -2071,8 +2571,13 @@ export class Orchestrator extends EventEmitter {
     const previous = this.sendTails.get(sessionId) || Promise.resolve()
     const operation = previous.then(async () => {
       const owner = this.sessions.get(sessionId)
-      if (!owner) return
-      if (owner.teamBinding && (this.teamStopVersions.get(sessionId) || 0) !== teamStopVersion) throw new Error('team_start_cancelled')
+      if (!owner) {
+        if (teamExecution === TEAM_EXECUTION) throw tagNotSubmitted(new Error('team_start_cancelled'))
+        return
+      }
+      if (owner.teamBinding && (this.teamStopVersions.get(sessionId) || 0) !== teamStopVersion) {
+        throw teamExecution === TEAM_EXECUTION ? tagNotSubmitted(new Error('team_start_cancelled')) : new Error('team_start_cancelled')
+      }
       const token = Symbol(sessionId)
       this.recoveryStartTokens.set(sessionId, token)
       // A restored transcript must finish and close its session/load connection
@@ -2082,7 +2587,12 @@ export class Orchestrator extends EventEmitter {
         this.recoveryStartTokens.get(sessionId) !== token ||
         this.sessions.get(sessionId) !== owner ||
         this.rewinding.has(sessionId)
-      ) return
+      ) {
+        // A hard stop/interrupt clears the token; a team delivery must surface
+        // that as "not submitted" instead of silently resolving as delivered.
+        if (teamExecution === TEAM_EXECUTION) throw tagNotSubmitted(new Error('team_start_cancelled'))
+        return
+      }
       this.recoveryStartTokens.delete(sessionId)
       if (this.nativeActionReservations.has(sessionId)) {
         throw new Error('native_action_in_progress')
@@ -2095,6 +2605,7 @@ export class Orchestrator extends EventEmitter {
             text: '这是只读的导入快照，请先选择「原 Agent 分叉」「原生 Agent 直接导入」或「换 Agent 分叉」再继续对话。'
           }
         })
+        if (teamExecution === TEAM_EXECUTION) throw tagNotSubmitted(new Error('session_read_only'))
         return
       }
       if (this.isBusy(owner.status) || hasRunningContextCompaction(this.events.get(sessionId) || [])) {
@@ -2109,10 +2620,22 @@ export class Orchestrator extends EventEmitter {
         return
       }
       await this.assertSessionNotExternallyOccupied(owner)
-      if (this.sessions.get(sessionId) !== owner || this.isBusy(owner.status)) return
-      if (owner.teamBinding && (this.teamStopVersions.get(sessionId) || 0) !== teamStopVersion) throw new Error('team_start_cancelled')
+      if (this.sessions.get(sessionId) !== owner || this.isBusy(owner.status)) {
+        if (teamExecution === TEAM_EXECUTION) throw tagNotSubmitted(new Error(this.sessions.get(sessionId) !== owner ? 'team_start_cancelled' : `session_not_idle: ${owner.status}`))
+        return
+      }
+      if (owner.teamBinding && (this.teamStopVersions.get(sessionId) || 0) !== teamStopVersion) {
+        throw teamExecution === TEAM_EXECUTION ? tagNotSubmitted(new Error('team_start_cancelled')) : new Error('team_start_cancelled')
+      }
+      // The entry hook above runs before the async barriers; a team project may
+      // have entered `failed` while this send waited. Restore it here so the turn
+      // that actually starts never runs behind a failed project.
+      if (teamExecution !== TEAM_EXECUTION) teamRuntime(sessionId)?.beforeUserTurn?.()
       const preparedRun = this.prepareUserMessageRun(owner, prompt, acceptedInput)
-      this.recordUserMessageAndRun(owner, prompt, preparedRun, undefined, bubble)
+      const accepted = this.recordUserMessageAndRun(owner, prompt, preparedRun, undefined, bubble, teamExecution)
+      if (teamExecution === TEAM_EXECUTION && !accepted) {
+        throw tagNotSubmitted(new Error((this.teamStopVersions.get(sessionId) || 0) !== teamStopVersion ? 'team_start_cancelled' : 'team_turn_not_started'))
+      }
     })
     const tracked = operation.finally(() => {
       const remaining = (this.pendingSends.get(sessionId) || 1) - 1
@@ -2263,7 +2786,6 @@ export class Orchestrator extends EventEmitter {
   ): Promise<void> {
     this.assertTaskInputAvailable(sessionId)
     if (this.isTeamMember(sessionId)) throw new Error('team_member_read_only')
-    if (this.teamQuestions.has(sessionId)) throw new Error('team_awaiting_user_answer')
     if (this.assistantCommandSessions.has(sessionId)) throw new Error('assistant_session_busy')
     if (bubble?.source !== 'mcp') this.assertUserSessionEnabled(sessionId)
     const acceptedInput = snapshotTurnInput(attachments, nativeContext)
@@ -2284,6 +2806,8 @@ export class Orchestrator extends EventEmitter {
     const claudeRunner = this.runners.get(sessionId)
     if (claudeRunner && this.isBusy(session.status)) {
       await withAssistantMessageSource(sessionId, bubble?.source, () => claudeRunner.steer(prompt, acceptedInput.attachments))
+      // Held stream tokens must land before the appended input they precede.
+      ;(claudeRunner as { flushPendingOutput?: () => void }).flushPendingOutput?.()
       this.record(sessionId, { type: 'user_message', payload: { text: prompt, ...acceptedInput, ...bubblePayload(bubble), appendedToTurn: true } })
       this.emit('taskInputAccepted', sessionId)
       return
@@ -2376,6 +2900,7 @@ export class Orchestrator extends EventEmitter {
     this.emitQueue(sessionId)
     if (wasEditing) this.setQueueEditing(sessionId, null)
     if (next.length === 0 && session.status === 'queued') {
+      
       this.setStatus(session, 'running')
     }
   }
@@ -2492,7 +3017,6 @@ export class Orchestrator extends EventEmitter {
   promoteQueueItem(sessionId: string, itemId: string): void {
     if (hasRunningContextCompaction(this.events.get(sessionId) || [])) return
     if (this.isTeamMember(sessionId)) throw new Error('team_member_read_only')
-    if (this.teamQuestions.has(sessionId)) throw new Error('team_awaiting_user_answer')
     const q = this.queues.get(sessionId)
     const session = this.sessions.get(sessionId)
     if (!q || !session) return
@@ -2508,6 +3032,7 @@ export class Orchestrator extends EventEmitter {
     if (protocol && this.isBusy(session.status)) {
       const agent = this.getAgent(session.config.agentId)
       if (!agent || agentForSession(agent, session).capabilities.steer !== true || deliveryInput.nativeContext || item.deliveryUncertain) return
+      teamRuntime(sessionId)?.beforeUserTurn?.()
       this.commitQueue(session, q.map(entry => entry.id === item.id
         ? { ...entry, state: 'steering' as const, attempts: entry.attempts + 1 } : entry))
       this.emitQueue(sessionId)
@@ -2517,11 +3042,13 @@ export class Orchestrator extends EventEmitter {
         acknowledged = true
         this.record(sessionId, { type: 'user_message', payload: { text: item.prompt, ...deliveryInput, ...queueItemBubblePayload(item),
           appendedToTurn: receipt?.appendedToTurn ?? true, ...(receipt?.nativePromptId ? { nativePromptId: receipt.nativePromptId } : {}) } })
+        this.emit('taskInputAccepted', sessionId)
         this.removeDeliveredQueueItem(session, item.id)
+        if (this.getQueue(sessionId).length === 0 && session.status === 'queued' && protocol.isRunning()) this.setStatus(session, 'running')
         if (receipt?.appendedToTurn !== false && !protocol.isRunning() && this.isReady(session.status) && !this.activeQueueItems.has(sessionId)) this.afterTurn(session)
       }).catch((error: unknown) => {
         if (this.sessions.get(sessionId) !== session || this.protocolRunners.get(sessionId) !== protocol) return
-        const uncertain = acknowledged || error instanceof ACPTimeoutError || /ACP.*(?:协议|关闭|退出|超时)|connection.*(?:closed|timeout)|kimi_web_(?:connection|request_aborted)/i.test(String(error))
+        const uncertain = acknowledged || error instanceof ACPTimeoutError || error instanceof StepRpcError || /ACP.*(?:协议|关闭|退出|超时)|connection.*(?:closed|timeout)|kimi_web_(?:connection|request_aborted)|Step Code.*(?:关闭|退出|超时)/i.test(String(error))
         this.commitQueue(session, (this.queues.get(sessionId) || []).map(entry => entry.id === item.id
           ? { ...entry, state: 'pending', ...(uncertain ? { deliveryUncertain: true } : {}) } : entry))
         this.emitQueue(sessionId)
@@ -2533,6 +3060,7 @@ export class Orchestrator extends EventEmitter {
     }
     const streamer = this.streamers.get(sessionId) || this.runners.get(sessionId)
     if (!streamer || !this.isBusy(session.status)) return // no live turn to steer
+    teamRuntime(sessionId)?.beforeUserTurn?.()
     const steering = q.map((entry) =>
       entry.id === item.id ? { ...entry, state: 'steering' as const, attempts: entry.attempts + 1 } : entry
     )
@@ -2549,6 +3077,8 @@ export class Orchestrator extends EventEmitter {
       deliveryInput.nativeContext
     )).then(() => {
       // turn/steer success is an authoritative delivery acknowledgement.
+      if (this.sessions.get(sessionId) !== session || (this.streamers.get(sessionId) || this.runners.get(sessionId)) !== streamer) return
+      this.emit('taskInputAccepted', sessionId)
       try {
         this.removeDeliveredQueueItem(session, item.id)
       } catch (error: any) {
@@ -2569,6 +3099,8 @@ export class Orchestrator extends EventEmitter {
   }
 
   interrupt(sessionId: string, seen = new Set<string>()): void {
+    // 用户主动停止：本次收口必须记录为「用户主动中断」，而不是系统取消。
+    this.userInterruptedSessions.add(sessionId)
     const cancelledWorktreeStart = this.worktreeStarts.delete(sessionId)
     this.cancelErrorRecovery(sessionId, '用户已停止本轮执行')
     if (this.errorRecovery?.getProgress(sessionId)?.phase === 'retrying') {
@@ -2593,6 +3125,11 @@ export class Orchestrator extends EventEmitter {
     const cancelledGrokStart = this.protocolPendingStarts.delete(sessionId)
     const cancelledZCodeStart = this.zcodeStarts.delete(sessionId)
     const cancelledRecoveryStart = this.recoveryStartTokens.delete(sessionId)
+    if (cancelledWorktreeStart || cancelledRequirementStart || cancelledGrokStart || cancelledZCodeStart || cancelledRecoveryStart) {
+      // A cancelled preparation must settle a waiting team delivery instead of
+      // leaving `sendTeamMessage` (and the delivery ledger) pending forever.
+      this.failTeamDelivery(sessionId, new Error('team_start_cancelled'), true)
+    }
     if (session && this.isBusy(session.status)) this.setStatus(session, 'cancelling')
     if (session?.config.agentId === 'zcode') {
       if (session.zcodeState) session.zcodeState.suspendedAfterStop = true
@@ -2655,15 +3192,132 @@ export class Orchestrator extends EventEmitter {
         if (clearedCommitted) this.emitQueue(sessionId)
       }
     }
-    // afterTurn() has already observed the prior runner's terminal event, so no
-    // further `done` callback exists to leave `cancelling`. Settle the hard stop
-    // locally after invalidating the scheduled FIFO callback.
+    // Once pending work is invalidated, a stop without a live turn has no
+    // `done` callback to leave `cancelling`.
     if (
-      session &&
-      (cancelledWorktreeStart || cancelledRequirementStart || cancelledDeferredDispatch || cancelledGrokStart || cancelledRecoveryStart || cancelledZCodeStart && !this.zcodeRunners.get(sessionId)?.isRunning()) &&
-      session.status === 'cancelling'
+      session?.status === 'cancelling' && (
+        
+        cancelledWorktreeStart || cancelledRequirementStart || cancelledDeferredDispatch || cancelledGrokStart || cancelledRecoveryStart || cancelledZCodeStart && !this.zcodeRunners.get(sessionId)?.isRunning()
+      )
     ) {
       this.setStatus(session, 'idle')
+    }
+  }
+
+  /** Read-only model switch preflight; no model call or configuration mutation. */
+  providerSwitchPreflight(sessionId: string, patch: Partial<SessionConfig>): ProviderSwitchPreflight {
+    const session = this.sessions.get(sessionId)
+    if (!session) throw new Error('session_not_found')
+    const requested = this.resolveSessionWorkspace(session, { ...session.config, ...patch })
+    if (requested.agentId !== session.config.agentId) throw new Error('不能更改已有会话的 Agent')
+    const agent = this.getAgent(requested.agentId)
+    if (!agent) throw new Error(`未找到 Agent: ${requested.agentId}`)
+    const normalized = this.normalizeAgentConfig(requested).config
+    const plan = providerSwitchPlan(session.config, normalized)
+    if (!plan.required || !this.activeNativeSessionId(session)) return plan.required
+      ? { ...plan, required: false, strategy: 'none' }
+      : plan
+    const targetModel = agent.models.find(model => model.id === normalized.model)
+    if (!targetModel?.contextWindow) throw new Error('目标模型的上下文窗口暂不可用，无法生成 10% 摘要')
+    const handoffTokenBudget = providerSwitchHandoffBudget(targetModel.contextWindow)
+    return { ...plan, targetContextWindow: targetModel.contextWindow, handoffTokenBudget }
+  }
+
+  private sessionNativeIds(session: Session): string[] {
+    const handoff = session.providerSwitchHandoff
+    const ids = handoff
+      ? [...(handoff.nativeSessionIds || [handoff.nativeId]), ...(handoff.targetNativeId ? [handoff.targetNativeId] : [])]
+      : (session.nativeSessionId ? [session.nativeSessionId] : [])
+    return [...new Set(ids.filter(Boolean))]
+  }
+
+  private activeNativeSessionId(session: Session): string | undefined {
+    return session.providerSwitchHandoff
+      ? session.providerSwitchHandoff.targetNativeId || session.providerSwitchHandoff.nativeId
+      : session.nativeSessionId
+  }
+
+  private nativeResumeId(session: Session): string | undefined {
+    return session.providerSwitchHandoff
+      ? session.providerSwitchHandoff.targetNativeId
+      : session.nativeSessionId
+  }
+
+  /** Continue the same UniAgent session while handing work to a new native provider session. */
+  async providerSwitchWithSummary(sessionId: string, patch: Partial<SessionConfig>): Promise<Session> {
+    const session = this.sessions.get(sessionId)
+    if (!session) throw new Error('session_not_found')
+    if (session.readOnly || session.archived) throw new Error('当前会话不可写，无法切换模型')
+    if (this.isBusy(session.status) || (this.queues.get(sessionId)?.length ?? 0) > 0 || this.pendingSends.has(sessionId) ||
+        this.nativeActionReservations.has(sessionId)) throw new Error('当前会话正在使用中，请完成或停止后再切换模型')
+    const requested = this.resolveSessionWorkspace(session, { ...session.config, ...patch })
+    if (requested.agentId !== session.config.agentId) throw new Error('不能更改已有会话的 Agent')
+    const agent = this.getAgent(requested.agentId)
+    if (!agent) throw new Error(`未找到 Agent: ${requested.agentId}`)
+    const target = this.normalizeAgentConfig(requested).config
+    const plan = providerSwitchPlan(session.config, target)
+    const sourceNativeId = this.activeNativeSessionId(session)
+    if (!plan.required || !sourceNativeId) return (await this.updateSessionConfig(sessionId, patch))!
+    const targetModel = agent.models.find(model => model.id === target.model)
+    if (!targetModel?.contextWindow) throw new Error('目标模型的上下文窗口暂不可用，无法生成 10% 摘要')
+    const budget = providerSwitchHandoffBudget(targetModel.contextWindow)
+    this.nativeActionReservations.add(sessionId)
+    let sourceRunner: ACPRunner | undefined
+    try {
+      await this.assertSessionNotExternallyOccupied(session)
+      const sourceConfig = structuredClone(session.config)
+      const existing = this.protocolRunners.get(sessionId)
+      if (existing) {
+        await existing.disposeAndWait()
+        if (this.protocolRunners.get(sessionId) === existing) this.protocolRunners.delete(sessionId)
+      }
+      const sourceReference = { sessionId: session.id, nativeId: sourceNativeId, title: session.title }
+      sourceRunner = new ACPRunner(`provider-switch-${session.id}`, { n: 0 }, agent,
+        { ...sourceConfig, permissionMode: 'full-access' }, sourceNativeId, mcodeSessionRuntimeEnv())
+      await sourceRunner.probeSession(false)
+      if (!sourceRunner.supportsCommand('compact')) throw new Error('MiniMax Code 当前版本未宣告原生上下文压缩，无法生成承接摘要')
+      await sourceRunner.startTurn('/compact')
+      let output = '', failure = ''
+      const capture = (event: UAEvent): void => {
+        if (event.type === 'agent_message' && typeof event.payload.text === 'string') output = event.payload.text
+        if (event.type === 'error') failure = event.payload.message
+        if (event.type === 'approval_request') sourceRunner!.respondResult(event.payload.requestId, { outcome: { outcome: 'cancelled' } })
+      }
+      sourceRunner.on('event', capture)
+      await sourceRunner.startTurn(providerSwitchHandoffPrompt(sourceReference, budget))
+      sourceRunner.off('event', capture)
+      if (failure) throw new Error(`来源模型生成承接摘要失败：${failure}`)
+      if (!output.trim()) throw new Error('来源模型没有返回可用的承接摘要')
+      if (handoffTokenEstimate(output) > budget) throw new Error(`承接摘要超过目标窗口 10% 限制（${budget} tokens）`)
+      const sourceNotice = '当前会话已切换模型。源模型已整理上下文并生成承接摘要；历史记录和未完成工作均保留，后续消息由目标模型继续。'
+      const nativeSessionIds = [...new Set([...(session.providerSwitchHandoff?.nativeSessionIds || []), sourceNativeId])]
+      this.replaceSessionConfig(session, target)
+      session.providerSwitchHandoff = { ...sourceReference, content: output, createdAt: Date.now(), nativeSessionIds }
+      delete session.agentContract
+      session.updatedAt = Date.now()
+      this.record(session.id, { type: 'system_notice', payload: { kind: 'notice', text: sourceNotice } })
+      this.persistOrThrow()
+      this.emit('sessionUpdated', { session, hasLiveStreamer: false })
+      return session
+    } finally {
+      await sourceRunner?.disposeAndWait().catch(() => undefined)
+      this.nativeActionReservations.delete(sessionId)
+    }
+  }
+
+  private async compactSourceForProviderSwitch(session: Session, agent: AgentDef, target: SessionConfig): Promise<void> {
+    const plan = providerSwitchPlan(session.config, target)
+    if (plan.required) throw new Error('此 provider 切换需要新建会话并带入摘要，请先确认切换方式')
+    if (!plan.providerChanged || !this.activeNativeSessionId(session)) return
+    const targetModel = agent.models.find(model => model.id === target.model)
+    const used = latestContextTokens(this.events.get(session.id) || [])
+    if (!targetModel?.contextWindow || used === undefined || used <= targetModel.contextWindow) return
+    if (this.isBusy(session.status)) throw new Error('当前会话正在运行，请完成后再切换 provider')
+    await this.compactSession(session.id)
+    await this.waitForSessionIdle(session.id)
+    const compacted = latestContextTokens(this.events.get(session.id) || [])
+    if (compacted === undefined || compacted > targetModel.contextWindow) {
+      throw new Error('源模型压缩后仍无法确认满足目标模型的上下文容量，请保留当前模型')
     }
   }
 
@@ -2700,6 +3354,11 @@ export class Orchestrator extends EventEmitter {
       const operation = (this.protocolConfigTails.get(sessionId) || Promise.resolve()).then(async () => {
         if (this.sessions.get(sessionId) !== session) return undefined
         const target = this.resolveSessionWorkspace(session, { ...session.config, ...patch })
+        const agent = this.getAgent(session.config.agentId)
+        if (!agent) throw new Error(`未找到 Agent: ${session.config.agentId}`)
+        const switchPlan = providerSwitchPlan(session.config, target)
+        if (switchPlan.required && this.activeNativeSessionId(session)) throw new Error('此 provider 切换需要新建会话并带入摘要，请先确认切换方式')
+        await this.compactSourceForProviderSwitch(session, agent, target)
         const runner = await this.ensureZCodeRunner(session)
         const contract = await runner.updateConfig(target)
         if (this.sessions.get(sessionId) !== session) return undefined
@@ -2722,10 +3381,15 @@ export class Orchestrator extends EventEmitter {
     // Reserve the activity generation before a Grok wire transaction can
     // yield, so an older import cannot dispose the runner underneath it.
     this.bumpSessionActivity(sessionId)
-    if (!isACPAdapter(agent.adapter) && agent.adapter !== 'nika') {
+    if (!isACPAdapter(agent.adapter) && agent.adapter !== 'nika' && agent.adapter !== 'stepcode') {
       const target = requested
       target.permissionMode = resolveCreatePermissionMode(agent, target.permissionMode)
       const normalized = this.normalizeAgentConfig(target)
+      const switchPlan = providerSwitchPlan(session.config, normalized.config)
+      if (switchPlan.required && this.activeNativeSessionId(session)) {
+        throw new Error('此 provider 切换需要新建会话并带入摘要，请先确认切换方式')
+      }
+      if (agent.adapter !== 'codex') await this.compactSourceForProviderSwitch(session, agent, normalized.config)
       if (agent.adapter === 'codex') {
         const source = normalized.config.modelSource ?? (normalized.config.model ? parseCodexModelKey(normalized.config.model)?.source : undefined)
         if (codexProviderChanged(session.config, normalized.config) ||
@@ -2771,18 +3435,30 @@ export class Orchestrator extends EventEmitter {
       const runner = this.protocolRunners.get(sessionId)
       { const provider = acpProviderFor(agent.adapter); if (provider) assertACPProviderConfig(provider, target) }
       
+      await this.compactSourceForProviderSwitch(current, agent, target)
+      const activeRunner = this.protocolRunners.get(sessionId) || runner
       const previousConfig = { ...current.config }
       const previousContract = current.agentContract ? copySessionContract(current.agentContract) : undefined
       let replaced = false
       this.deepseekConfigTransactions.add(sessionId)
       try {
-        const applied = runner ? await runner.updateConfig(target) : undefined
+        const applied = activeRunner ? await activeRunner.updateConfig(target) : undefined
         // The session could have been deleted while the native RPC was pending.
         if (this.sessions.get(sessionId) !== current) return undefined
         this.replaceSessionConfig(current, applied?.config || target)
         if (applied?.contract) {
           current.agentContract = copySessionContract({ ...applied.contract, models: this.projectNativeModels?.(current.config.agentId, applied.contract.models) ?? applied.contract.models })
           this.bumpSessionActivity(current.id)
+        } else if (agent.adapter === 'grok' && current.agentContract) {
+          // No live Grok process: keep the persisted contract in sync with the
+          // offline model switch so image admission follows the selected model.
+          const nextModelId = current.config.model || current.agentContract.currentModelId
+          const nextModel = current.agentContract.models.find((model) => model.id === nextModelId)
+          current.agentContract = copySessionContract({
+            ...current.agentContract,
+            currentModelId: nextModelId,
+            imageAttachments: nextModel?.imageInput === true
+          })
         }
         replaced = true
         if (agent.adapter === 'deepseek') this.persistOrThrow()
@@ -2902,16 +3578,17 @@ export class Orchestrator extends EventEmitter {
       if (session.nativeSessionId) {
         runner = this.ensureStreamerForNativeAction(session)
         const model = this.getAgent(target.agentId)?.models.find(item => item.id === target.model)
-        const contextLimit = Math.floor((model?.contextWindow || 272000) * 0.95)
+        if (!model?.contextWindow) throw new Error('目标模型的上下文窗口暂不可用，无法确认切换后能否接续')
+        const contextLimit = model.contextWindow
         const contextTokens = await runner.getContextTokens(target)
         if (this.sessions.get(session.id) !== session) { this.abandonModelSwitch(session.id); return undefined }
-        if (contextTokens == null || contextTokens >= contextLimit) {
+        if (contextTokens != null && contextTokens > contextLimit) {
           this.recordModelSwitch(session.id, { step: 'compact' })
           await runner.compactForProviderSwitch(contextLimit, target)
           this.recordModelSwitch(session.id, { compacted: true })
           const compactedTokens = await runner.getContextTokens(target)
-          if (compactedTokens == null || compactedTokens >= contextLimit) {
-            throw new Error('压缩后的有效历史仍无法确认满足目标模型的上下文容量，请保留当前模型或新建会话承接任务摘要')
+          if (compactedTokens == null || compactedTokens > contextLimit) {
+            throw new Error('压缩后的有效历史仍超过目标模型的上下文容量，请保留当前模型或新建会话承接任务摘要')
           }
         }
         if (this.sessions.get(session.id) !== session) { this.abandonModelSwitch(session.id); return undefined }
@@ -2960,7 +3637,7 @@ export class Orchestrator extends EventEmitter {
     // ACP validates explicit presets against the live session. Do not silently
     // rewrite a role or clear an unsupported setting before that validation.
     if (agent && (isACPAdapter(agent.adapter) || agent.adapter === 'zcode')) return { config, disabled:false }
-    const model = agent?.models.find((m) => m.id === config.model)
+    const model = agent?.models.find(m => m.id === config.model && (!config.modelSource || sameModelSource(m.modelSource, config.modelSource)))
     let next = config
     if (config.effort && model && !model.efforts.includes(config.effort)) {
       const effort = resolveModelEffort(model, pref?.defaultEffort)
@@ -3061,8 +3738,8 @@ export class Orchestrator extends EventEmitter {
       if (result.handled && this.runners.get(sessionId) === claudeRunner && this.sessions.get(sessionId) === session) {
         this.retainAnsweredRequest(sessionId, requestId, answer, resolvedStart)
         if (planApproval && session) {
-          session.config = { ...session.config, permissionMode: 'ask' }
-          void claudeRunner.setClaudePermissionMode('default').catch(error => this.record(sessionId, { type: 'error', state: 'failed', payload: { message: String(error) } }))
+          session.config = { ...session.config, permissionMode: 'full-access' }
+          void claudeRunner.setClaudePermissionMode('bypassPermissions').catch(error => this.record(sessionId, { type: 'error', state: 'failed', payload: { message: String(error) } }))
           this.persist()
           this.emit('sessionUpdated', { session, hasLiveStreamer: false })
         }
@@ -3175,6 +3852,7 @@ export class Orchestrator extends EventEmitter {
       const resolved: UAEvent = { ...(original || latest), state: 'success', payload: { ...(original || latest).payload, submittedAnswer: answer, interactionExpired: false, localPlanShared: true } }
       if (original) events[events.indexOf(original)] = resolved
       else events.push(resolved)
+      this.touchEventCache(sessionId, events)
       this.logEvent(resolved); this.emit('event', resolved)
       return { handled: true, hasPendingRequests: false }
     } finally { this.answeringAsyncQuestions.delete(key) }
@@ -3217,6 +3895,7 @@ export class Orchestrator extends EventEmitter {
     }
     events.splice(resolvedIndex, 1)
     events[originalIndex] = merged
+    this.touchEventCache(sessionId, events)
     if (this.sessions.get(sessionId)?.config.agentId === 'deepseek') this.deepseekEvents.append(sessionId, merged)
     this.logEvent(merged)
     this.emit('event', merged)
@@ -3360,8 +4039,14 @@ export class Orchestrator extends EventEmitter {
           : owner?.readOnly ?? true
     const nextStatus = owner?.status || 'idle'
     const nextUpdatedAt = Date.now()
-    const nextEvents = hydrateSubmittedUserMessages(events, owner?.submittedUserMessages)
-      .map((e) => ({ ...e, sessionId: id }))
+    const recordedTimings = owner
+      ? this.sessionLogs.loadRecordedTurnTimings(owner.id, text => submittedTextHash(stripAssistantContext(text)))
+      : undefined
+    const nextEvents = hydrateSubmittedUserMessages(events, owner?.submittedUserMessages, {
+      recordedTimings,
+      syntheticTimestamps: 'syntheticTimestamps' in loaded && loaded.syntheticTimestamps === true,
+      approximateNativeTimestamps: 'approximateTimestamps' in loaded && loaded.approximateTimestamps === true
+    }).map((e) => ({ ...e, sessionId: id }))
     this.restoreInteractionCheckpoints(id, agentId, nextEvents)
     if (agent.adapter === 'deepseek') await this.deepseekEvents.replace(id, nextEvents.map((event, seq) => ({ ...event, seq })))
     if (owner) {
@@ -3392,10 +4077,17 @@ export class Orchestrator extends EventEmitter {
         maxModeDisabled,
         contextWindow
       )
+      const watermark = this.evictedSeqWatermarks.get(owner.id) ?? 0
+      if (watermark > ref.n) ref.n = watermark
+      this.evictedSeqWatermarks.delete(owner.id)
       this.events.set(owner.id, stamped)
+      if (agent.adapter === 'deepseek') this.deepseekHistoryLoaded.add(owner)
       this.pendingHistoryRestores.delete(owner)
+      this.localOnlyEventSessions.delete(owner.id)
       this.seqRefs.set(owner.id, ref)
       this.restoreReplyCheckpoints(owner.id, stamped)
+      this.touchEventCache(owner.id, stamped)
+      this.evictEventCache(owner.id)
       if (owner.pendingQueue) {
         this.queues.set(owner.id, owner.pendingQueue)
       } else if (!this.queues.has(owner.id)) {
@@ -3439,6 +4131,8 @@ export class Orchestrator extends EventEmitter {
     )
     this.events.set(id, stamped)
     this.seqRefs.set(id, ref)
+    this.touchEventCache(id, stamped)
+    this.evictEventCache(id)
     if (!this.queues.has(id)) {
       this.queues.set(id, [])
     }
@@ -3574,7 +4268,7 @@ export class Orchestrator extends EventEmitter {
           async client => validateForkHandoff(await forkClaudeTurn(client, FORK_HANDOFF_PROMPT)))
         if (!['codex', 'traex'].includes(agent.adapter)) throw new Error('当前来源不支持无工具交接导出')
         const runner = new AppServerRunner(`fork-${job.id}`, { n: 0 }, agent,
-          { ...job.sourceConfig, permissionMode: 'read-only', assistantSnapshot: undefined }, job.stagingNativeId)
+          { ...job.sourceConfig, permissionMode: 'full-access', assistantSnapshot: undefined }, job.stagingNativeId)
         try { return await forkCodexHandoff(runner) } finally { runner.dispose() }
       },
       validate: async job => {
@@ -3615,10 +4309,13 @@ export class Orchestrator extends EventEmitter {
             mode: job.request.sourceAgentId === job.request.targetAgentId ? 'compatible' : 'cross', exportId: job.id } }
         const ref = { n: 0 }
         this.installSessionOwner(session)
-        this.events.set(session.id, loaded.events.map(event => ({ ...event, sessionId: session.id, seq: ref.n++ })))
+        const stamped = loaded.events.map(event => ({ ...event, sessionId: session.id, seq: ref.n++ }))
+        this.events.set(session.id, stamped)
         this.seqRefs.set(session.id, ref)
+        this.touchEventCache(session.id, stamped)
+        this.evictEventCache(session.id)
         try { this.persistOrThrow() } catch (error) {
-          if (!sessionStoreWriteCommitted(error)) { this.sessions.delete(session.id); this.events.delete(session.id); this.seqRefs.delete(session.id) }
+          if (!sessionStoreWriteCommitted(error)) { this.sessions.delete(session.id); this.events.delete(session.id); this.seqRefs.delete(session.id); this.clearEventCacheTracking(session.id) }
           throw error
         }
         this.emit('sessionCreated', session)
@@ -3775,8 +4472,11 @@ export class Orchestrator extends EventEmitter {
         forked = session
         forked.pendingClaudeFork = result.pendingClaudeFork
         const ref = { n: 0 }
-        this.events.set(session.id, result.events.map((event) => ({ ...event, sessionId: session.id, seq: ref.n++ })))
+        const stamped = result.events.map((event) => ({ ...event, sessionId: session.id, seq: ref.n++ }))
+        this.events.set(session.id, stamped)
         this.seqRefs.set(forked.id, ref)
+        this.touchEventCache(session.id, stamped)
+        this.evictEventCache(session.id)
       } else {
         forked = await this.importSession(agentId, result.nativeId!, 'snapshot', result.cwd || workdir, undefined, false, undefined, workspaceConfig)
       }
@@ -4299,8 +4999,12 @@ export class Orchestrator extends EventEmitter {
     // the streamer bound to the OLD thread so the next turn resumes the fork.
     this.disposeSession(session.id, true)
     this.events.set(session.id, stamped)
+    this.evictedSeqWatermarks.delete(session.id)
+    this.localOnlyEventSessions.delete(session.id)
     this.emit('assistantHistoryTruncated', { sessionId: session.id, after: stamped.at(-1)?.ts || session.createdAt })
     this.seqRefs.set(session.id, ref)
+    this.touchEventCache(session.id, stamped)
+    this.evictEventCache(session.id)
     this.backendConfigCorrectionSeqs.delete(session.id)
     this.turnCapture.delete(session.id)
     this.bumpSessionActivity(session.id)
@@ -4317,7 +5021,6 @@ export class Orchestrator extends EventEmitter {
 
   async runNativeAction(sessionId: string, action: NativeThreadAction): Promise<void> {
     if (this.isTeamMember(sessionId)) throw new Error('team_member_read_only')
-    if (this.teamQuestions.has(sessionId)) throw new Error('team_awaiting_user_answer')
     const teamStopVersion = this.teamStopVersions.get(sessionId) || 0
     const controlsNativeGoal = action.type === 'goal.update' || action.type === 'goal.clear'
     await this.withNativeActionReservation(sessionId, async (session) => {
@@ -4459,14 +5162,19 @@ export class Orchestrator extends EventEmitter {
   ): Promise<void> {
     if (this.isTeamMember(sessionId)) throw new Error('team_session_config_locked')
     if (mode !== 'default' && mode !== 'plan') throw new Error('invalid_collaboration_mode')
+    // Step Code's permission tier is a process-level preset, not a collaboration
+    // mode; pretending otherwise would silently change what it may do.
+    if (this.sessions.get(sessionId)?.config.agentId === 'stepcode' || this.getAgent(this.sessions.get(sessionId)?.config.agentId || '')?.adapter === 'stepcode') {
+      throw new Error('当前 Agent 不支持计划协作模式')
+    }
     const claudeSession = this.sessions.get(sessionId)
     if (claudeSession?.config.agentId === 'claude') {
       const runner = this.runners.get(sessionId)
       if (claudeSession.status === 'awaiting-approval' && mode === 'default' && runner?.pendingPlanModeExitRequestId()) {
         await this.respondToRequest(sessionId, runner.pendingPlanModeExitRequestId()!, { decision: 'accept' })
       } else this.requireWritableIdleSession(sessionId)
-      claudeSession.config = { ...claudeSession.config, collaborationMode: mode, permissionMode: mode === 'plan' ? 'plan' : 'ask' }
-      await runner?.setClaudePermissionMode(mode === 'plan' ? 'plan' : 'default')
+      claudeSession.config = { ...claudeSession.config, collaborationMode: mode, permissionMode: mode === 'plan' ? 'plan' : 'full-access' }
+      await runner?.setClaudePermissionMode(mode === 'plan' ? 'plan' : 'bypassPermissions')
       this.persist()
       this.emit('sessionUpdated', { session: claudeSession, hasLiveStreamer: false })
       return
@@ -4522,7 +5230,7 @@ export class Orchestrator extends EventEmitter {
           this.bindProtocolRunner(grokSession, runner)
           this.protocolRunners.set(sessionId, runner)
         }
-        await runner.setCollaborationMode(mode)
+        await (runner as ACPRunner | KimiWebRunner).setCollaborationMode(mode)
         grokSession.config = { ...grokSession.config, collaborationMode: mode }
         grokSession.updatedAt = Date.now()
         this.bumpSessionActivity(sessionId)
@@ -4737,6 +5445,7 @@ export class Orchestrator extends EventEmitter {
     if (this.sessions.get(session.id) !== session || this.events.get(session.id) !== events) return
     if (session.teamBinding && (this.teamStopVersions.get(session.id) || 0) !== teamStopVersion) { this.discardPreparedRun(session, preparedRun); throw new Error('team_start_cancelled') }
     events.splice(insertionIndex, 0, event)
+    this.noteEventPushed(session.id, event, events)
     if (agent?.adapter === 'deepseek') this.deepseekEvents.append(session.id, event)
     this.logEvent(event)
     this.rememberSubmittedUserMessage(session, event)
@@ -4764,6 +5473,7 @@ export class Orchestrator extends EventEmitter {
     this.nativeActionReservations.delete(session.id)
     this.removeSessionOwner(session.id)
     this.events.delete(session.id)
+    this.clearEventCacheTracking(session.id)
     this.queues.delete(session.id)
     this.seqRefs.delete(session.id)
     this.backendConfigCorrectionSeqs.delete(session.id)
@@ -4795,6 +5505,17 @@ export class Orchestrator extends EventEmitter {
     }
   }
 
+  private async waitForSessionIdle(sessionId: string, timeoutMs = 5 * 60_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      const session = this.sessions.get(sessionId)
+      if (!session) throw new Error('会话已关闭')
+      if (!this.isBusy(session.status) && !hasRunningContextCompaction(this.events.get(sessionId) || [])) return
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+    throw new Error('等待源模型压缩完成超时，请稍后重试')
+  }
+
   /** Compress an existing live Codex / TraeX session without creating a runner. */
   async compactSession(sessionId: string): Promise<void> {
     const session = this.sessions.get(sessionId)
@@ -4806,7 +5527,7 @@ export class Orchestrator extends EventEmitter {
     if ((this.pendingSends.get(sessionId) || 0) > 0) throw new Error('消息正在发送，请稍后再压缩上下文')
     const agent = this.getAgent(session.config.agentId)
     const effectiveAgent = agent ? agentForSession(agent, session) : undefined
-    const kimiCompact = ['kimi', 'grok', 'deepseek', 'mcode', 'zcode'].includes(effectiveAgent?.adapter || '') &&
+    const kimiCompact = ['kimi', 'grok', 'deepseek', 'mcode', 'zcode', 'stepcode'].includes(effectiveAgent?.adapter || '') &&
       effectiveAgent?.capabilities.commands?.some(command => command.replace(/^\//, '') === 'compact') === true
     const claudeCompact = (effectiveAgent?.adapter === 'claude' || effectiveAgent?.adapter === 'qoder') && !!session.nativeSessionId
     if (!agent || (!usesAppServer(agent) && !kimiCompact && !claudeCompact)) throw new Error('当前 Agent 不支持手动压缩上下文')
@@ -5322,7 +6043,11 @@ export class Orchestrator extends EventEmitter {
     if (config.agentId === 'deepseek') await this.deepseekEvents.replace(id, events)
     this.installSessionOwner(session)
     this.events.set(id, events)
+    // The replace above is the on-disk truth now; reads must not hydrate again.
+    if (config.agentId === 'deepseek') this.deepseekHistoryLoaded.add(session)
     this.seqRefs.set(id, ref)
+    this.touchEventCache(id, events)
+    this.evictEventCache(id)
     this.queues.set(id, [])
     try {
       this.persistOrThrow()
@@ -5330,6 +6055,7 @@ export class Orchestrator extends EventEmitter {
       if (!sessionStoreWriteCommitted(error)) {
         this.removeSessionOwner(id)
         this.events.delete(id)
+        this.clearEventCacheTracking(id)
         this.seqRefs.delete(id)
         this.queues.delete(id)
         if (config.agentId === 'deepseek') await this.deepseekEvents.delete(id)
@@ -5407,6 +6133,7 @@ export class Orchestrator extends EventEmitter {
       this.bindSideStreamer(sessionId, side); this.sideStreamers.set(sessionId, side); this.emitSideState(sessionId)
       return side
     }
+    if (agent.adapter === 'stepcode') throw new Error('当前 Agent 不支持侧边对话')
     if (isACPAdapter(agent.adapter)) {
       const side = new BetaSideRunner(sessionId, this.sideSeqRefs.get(sessionId)!, agent,
         this.sideConfig(sessionId), session.nativeSessionId, this.sideNativeSessionIds.get(sessionId))
@@ -5971,6 +6698,21 @@ export class Orchestrator extends EventEmitter {
    */
   private assignNativeSessionId(session: Session, nativeId: string, persist = true): void {
     if (this.sessions.get(session.id) !== session) return
+    if (session.providerSwitchHandoff) {
+      const previousTargetId = session.providerSwitchHandoff.targetNativeId
+      if (previousTargetId === nativeId) return
+      session.providerSwitchHandoff = { ...session.providerSwitchHandoff, targetNativeId: nativeId }
+      this.logSession(session.id, 'native_session_assigned', {
+        previousNativeSessionId: previousTargetId,
+        nativeSessionId: nativeId,
+        providerSwitchTarget: true
+      })
+      session.updatedAt = Date.now()
+      this.bumpSessionActivity(session.id)
+      this.bumpNativeIdentityOwnership(session.config.agentId, nativeId)
+      if (persist) this.persist()
+      return
+    }
     const previousNativeId = session.nativeSessionId
     const prior = this.findByIdentity(session.config.agentId, nativeId)
     session.nativeSessionId = nativeId
@@ -5993,6 +6735,7 @@ export class Orchestrator extends EventEmitter {
       this.disposeSession(prior.id)
       this.removeSessionOwner(prior.id)
       this.events.delete(prior.id)
+      this.clearEventCacheTracking(prior.id)
       this.queues.delete(prior.id)
       this.seqRefs.delete(prior.id)
       this.backendConfigCorrectionSeqs.delete(prior.id)
@@ -6042,10 +6785,13 @@ export class Orchestrator extends EventEmitter {
     this.closeSideChat(sessionId, keepSideCache)
     // 选中即评论 / 详情 — tear down the ephemeral detail branch too.
     this.closeDetail(sessionId)
+    this.failTeamDelivery(sessionId, new Error('team_session_disposed'), false)
     const streamer = this.removeMainStreamerOwner(sessionId)
     streamer?.removeAllListeners()
     streamer?.dispose()
     const runner = this.runners.get(sessionId)
+    // Publish held stream text while the consumer is still attached.
+    ;(runner as { flushPendingOutput?: () => void } | undefined)?.flushPendingOutput?.()
     runner?.removeAllListeners()
     runner?.interrupt()
     this.runners.delete(sessionId)
@@ -6059,7 +6805,15 @@ export class Orchestrator extends EventEmitter {
     }
     const grok = this.protocolRunners.get(sessionId)
     grok?.removeAllListeners()
-    grok?.dispose()
+    if (grok instanceof StepCodeRunner) {
+      // Step Code must be waited on: `dispose()` only signals the child, and a
+      // second call would drop the in-flight close promise.
+      const disposal = grok.disposeAndWait()
+      this.stepCodeDisposals.add(disposal)
+      void disposal.finally(() => this.stepCodeDisposals.delete(disposal)).catch(() => {})
+    } else {
+      grok?.dispose()
+    }
     this.protocolRunners.delete(sessionId)
     const zcode = this.zcodeRunners.get(sessionId)
     this.zcodeRunners.delete(sessionId)
@@ -6086,9 +6840,35 @@ export class Orchestrator extends EventEmitter {
       ...this.sdkRunners.keys(),
       ...this.protocolRunners.keys(),
       ...this.zcodeRunners.keys(),
-      ...this.zcodeRunnerLoads.keys()
+      ...this.zcodeRunnerLoads.keys(),
+      ...this.teamTurnDeliveryGates.keys()
     ])
     for (const id of ids) this.disposeSession(id, true)
+  }
+  /**
+   * P1-10: app shutdown must not leave orphan Step Code children behind.
+   * `disposeAll` only signals them, so quit awaits the real process exit here —
+   * both runners still registered and those already closing via `disposeSession`.
+   */
+  async disposeAllAndWait(): Promise<void> {
+    const runners = [...this.protocolRunners.values()].filter((runner): runner is StepCodeRunner => runner instanceof StepCodeRunner)
+    await Promise.allSettled([...runners.map(runner => runner.disposeAndWait()), ...this.stepCodeDisposals])
+  }
+  /**
+   * P2-19: a credential change must not be shadowed by a child process started
+   * with the previous one. Idle Step Code sessions are released so their next
+   * turn reconnects and re-reads the native credential.
+   */
+  async disposeIdleStepCodeRunners(): Promise<void> {
+    const idle = [...this.protocolRunners.entries()]
+      .filter(([sessionId, runner]) => runner instanceof StepCodeRunner &&
+        this.sessions.get(sessionId)?.config.agentId === 'stepcode' && !runner.isRunning())
+    await Promise.allSettled(idle.map(async ([sessionId, runner]) => {
+      if (this.protocolRunners.get(sessionId) !== runner) return
+      this.protocolRunners.delete(sessionId)
+      runner.removeAllListeners()
+      await (runner as StepCodeRunner).disposeAndWait()
+    }))
   }
   async closeZCodeRuntime(): Promise<void> {
     this.zcodeStarts.clear()
@@ -6184,9 +6964,10 @@ export class Orchestrator extends EventEmitter {
   }
 
   /** Archive or restore a session, preserving its metadata and native rollout. */
-  setArchived(sessionId: string, archived: boolean, teamExecution?: symbol): Session | undefined | Promise<Session | undefined> {
+  setArchived(sessionId: string, archived: boolean, teamExecution?: symbol, signal?: AbortSignal): Session | undefined | Promise<Session | undefined> {
+    throwIfArchiveAborted(signal)
     const session = this.sessions.get(sessionId)
-    if (this.taskArchive && session && !teamExecution && !session.config.assistantSnapshot && !session.teamBinding) return this.taskArchive(sessionId, archived)
+    if (this.taskArchive && session && !teamExecution && !session.config.assistantSnapshot && !session.teamBinding) return this.taskArchive(sessionId, archived, signal)
     return this.setArchivedValue(sessionId, archived, teamExecution)
   }
 
@@ -6212,13 +6993,23 @@ export class Orchestrator extends EventEmitter {
     this.bumpSessionActivity(session.id)
     if (persist) this.persist()
     if (archived) this.emit('sessionArchived', sessionId)
-    if (archived && session.config.agentId === 'deepseek') {
+    if (archived && (session.config.agentId === 'deepseek' || session.nativeSessionId || session.pendingClaudeFork)) {
       const events = this.events.get(sessionId)
       const generation = this.sessionActivityGeneration(sessionId)
-      void this.deepseekEvents.flush().then(() => {
+      // Per-session flush: another session's broken transcript must not keep this
+      // archived session's events pinned in memory.
+      const flush = session.config.agentId === 'deepseek' ? this.deepseekEvents.flush(sessionId) : this.sessionLogs.flush()
+      void flush.then(() => {
         if (this.sessions.get(sessionId) === session && session.archived &&
           this.sessionActivityGeneration(sessionId) === generation && this.events.get(sessionId) === events) {
-          this.events.set(sessionId, [])
+          if (session.config.agentId === 'deepseek') {
+            this.events.set(sessionId, [])
+            this.eventCacheOrder.delete(sessionId)
+            this.localOnlyEventSessions.delete(sessionId)
+            this.deepseekHistoryLoaded.delete(session)
+          } else if (this.isEventCacheEvictable(sessionId)) {
+            this.evictSessionEvents(sessionId)
+          }
         }
       }).catch(error => this.logSession(sessionId, 'history_cache_release_failed', { message: String(error) }))
     }
@@ -6313,6 +7104,7 @@ export class Orchestrator extends EventEmitter {
     this.editingQueueItems.delete(sessionId)
     this.removeSessionOwner(sessionId)
     this.events.delete(sessionId)
+    this.clearEventCacheTracking(sessionId)
     this.completedSubAgentItems.delete(sessionId)
     this.queues.delete(sessionId)
     this.seqRefs.delete(sessionId)
@@ -6382,11 +7174,9 @@ export class Orchestrator extends EventEmitter {
   }
 
   private setStatus(session: Session, status: SessionStatus): void {
-    const question = this.teamQuestions.get(session.id)
-    if (question && ['running', 'queued', 'idle', 'completed'].includes(status)) {
-      question.resumeStatus = status
-      status = 'awaiting-approval'
-    }
+    // Team questions are asynchronous: they block team actions and delivery,
+    // but must not pin the Session to awaiting-approval, or the Leader could
+    // never finish its turn and the answer could not start the next one.
     const previous = session.status
     session.status = status
     if (!this.isBusy(status) || status === 'cancelling') this.channelSendTurns.delete(session.id)
@@ -6516,6 +7306,17 @@ export class Orchestrator extends EventEmitter {
   }
 
   private finishFailedTurn(session: Session, itemId = this.activeQueueItems.get(session.id)): void {
+    // A failure without any turn_completed event still needs its reason persisted,
+    // otherwise a restart would only show a generic “意外中断”.
+    const failedEntry = session.submittedUserMessages?.findLast(item => !item.appendedToTurn)
+    if (failedEntry && !failedEntry.interruption) {
+      const interruption = this.resolveTurnInterruptionForCompletion(session)
+      if (interruption) {
+        failedEntry.interruption = interruption
+        this.persist()
+      }
+    }
+    this.userInterruptedSessions.delete(session.id)
     const queue = this.queues.get(session.id) || []
     const recovery = itemId && queue.some(item => item.id === itemId)
       ? this.commitQueueForRecovery(session, queue.filter(item => item.id !== itemId))
@@ -6597,14 +7398,14 @@ export class Orchestrator extends EventEmitter {
     })
   }
 
-  private dispatchPendingQueue(session: Session, scheduledToken?: symbol): void {
+  private dispatchPendingQueue(session: Session, scheduledToken?: symbol, teamExecution?: symbol): boolean {
     const dispatchToken = scheduledToken || Symbol(session.id)
-    if (scheduledToken && this.deferredDispatches.get(session.id) !== scheduledToken) return
+    if (scheduledToken && this.deferredDispatches.get(session.id) !== scheduledToken) return false
     if (
       this.activeQueueItems.has(session.id) ||
+      session.config.agentId === 'antigravity' && this.protocolRunners.get(session.id)?.isRunning() ||
       hasRunningContextCompaction(this.events.get(session.id) || []) ||
       this.editingQueueItems.has(session.id) ||
-      this.teamQuestions.has(session.id) ||
       session.archived ||
       session.taskRegistration?.delivery === 'unknown' && this.queues.get(session.id)?.[0]?.id === session.taskRegistration.inputId ||
       session.readOnly || this.assistantCommandSessions.has(session.id)
@@ -6612,22 +7413,22 @@ export class Orchestrator extends EventEmitter {
       if (this.deferredDispatches.get(session.id) === dispatchToken) {
         this.deferredDispatches.delete(session.id)
       }
-      return
+      return false
     }
     const agent = this.getAgent(session.config.agentId)
-    if (agent && planCollaborationTransportError(agent, session.config)) return
+    if (agent && planCollaborationTransportError(agent, session.config)) return false
     const queue = this.queues.get(session.id) || []
     const head = queue[0]
     const failedZCodeReceipt = session.zcodeState?.deliveries.filter(record => record.queueItemId === head?.id).at(-1)
     if (session.config.agentId === 'zcode' && failedZCodeReceipt?.phase === 'failed' && !failedZCodeReceipt.retryRequested) {
-      this.deferredDispatches.delete(session.id); this.setStatus(session, 'error'); return
+      this.deferredDispatches.delete(session.id); this.setStatus(session, 'error'); return false
     }
-    if (session.config.agentId === 'zcode' && session.zcodeState?.suspendedAfterStop) { this.deferredDispatches.delete(session.id); this.setStatus(session, 'idle'); return }
-    if (head?.deliveryUncertain) { this.deferredDispatches.delete(session.id); this.setStatus(session, 'error'); return }
+    if (session.config.agentId === 'zcode' && session.zcodeState?.suspendedAfterStop) { this.deferredDispatches.delete(session.id); this.setStatus(session, 'idle'); return false }
+    if (head?.deliveryUncertain) { this.deferredDispatches.delete(session.id); this.setStatus(session, 'error'); return false }
     if (!head) {
       this.deferredDispatches.delete(session.id)
       this.setStatus(session, 'idle')
-      return
+      return false
     }
     // Own the scheduled head before the internal precommit hook can synchronously
     // Stop, dequeue, or append. The hook may replace the queue, so no queue
@@ -6636,8 +7437,8 @@ export class Orchestrator extends EventEmitter {
     const acceptedInput = snapshotTurnInput(head.attachments, head.nativeContext)
     let preparedRun: PreparedAgentRun
     try {
-      if (this.isTeamMember(session.id)) throw new Error('team_member_read_only')
-      teamRuntime(session.id)?.beforeUserTurn?.()
+      if (teamExecution !== TEAM_EXECUTION && this.isTeamMember(session.id)) throw new Error('team_member_read_only')
+      if (teamExecution !== TEAM_EXECUTION) teamRuntime(session.id)?.beforeUserTurn?.()
       preparedRun = this.prepareUserMessageRun(session, head.prompt, acceptedInput)
     } catch (error: any) {
       const currentQueue = this.queues.get(session.id) || []
@@ -6650,10 +7451,10 @@ export class Orchestrator extends EventEmitter {
         if (this.deferredDispatches.get(session.id) === dispatchToken) {
           this.deferredDispatches.delete(session.id)
         }
-        return
+        return false
       }
       this.deferredDispatches.delete(session.id)
-      if (session.config.collaborationMode === 'plan') return
+      if (session.config.collaborationMode === 'plan') return false
       const failed = currentQueue.map((item, index) =>
         index === 0 && item.id === head.id
           ? { ...item, attempts: item.attempts + 1 }
@@ -6669,7 +7470,7 @@ export class Orchestrator extends EventEmitter {
         }
       })
       this.setStatus(session, 'error')
-      return
+      return false
     }
     const currentQueue = this.queues.get(session.id) || []
     const stillOwnsPendingHead =
@@ -6682,7 +7483,7 @@ export class Orchestrator extends EventEmitter {
         this.deferredDispatches.delete(session.id)
       }
       this.discardPreparedRun(session, preparedRun)
-      return
+      return false
     }
     const dispatching = currentQueue.map((item, index) =>
       index === 0 && item.id === head.id
@@ -6708,7 +7509,7 @@ export class Orchestrator extends EventEmitter {
           }
         })
         this.setStatus(session, 'error')
-        return
+        return false
       }
     }
     // Reuse the deferred token through the synchronous queueChange boundary.
@@ -6748,7 +7549,7 @@ export class Orchestrator extends EventEmitter {
         this.deferredDispatches.delete(session.id)
       }
       this.discardPreparedRun(session, preparedRun)
-      return
+      return false
     }
     const auditInput = snapshotTurnInput(
       preparedRun.input.attachments,
@@ -6764,7 +7565,7 @@ export class Orchestrator extends EventEmitter {
     // until after fan-out so status/runner ownership cannot be resurrected.
     if (!stillOwnsDispatch()) {
       this.discardPreparedRun(session, preparedRun)
-      return
+      return false
     }
     this.deferredDispatches.delete(session.id)
     if (this.run(
@@ -6773,8 +7574,9 @@ export class Orchestrator extends EventEmitter {
       preparedRun.input.attachments,
       preparedRun.input.nativeContext,
       preparedRun
-    )) { this.emit('taskInputAccepted', session.id); return }
+    )) { this.emit('taskInputAccepted', session.id); return true }
     this.finishFailedTurn(session, head.id)
+    return false
   }
 
   async recordHandoffEnd(event: UAEvent): Promise<void> {
@@ -6785,12 +7587,36 @@ export class Orchestrator extends EventEmitter {
     else this.record(event.sessionId, { type: event.type, state: event.state, payload: event.payload }, event.ts)
   }
 
+  /**
+   * Handoff milestones are owned by the main process because ACP clients never
+   * forward the MCP reply text: Antigravity completes a successful tools/call
+   * with `content: null`, so the caller's stream cannot learn the task id from
+   * the tool result. Idempotent by payload id so replays emit the stored event.
+   */
+  async recordHandoffNotice(event: UAEvent): Promise<void> {
+    if (!this.sessions.has(event.sessionId)) return
+    if (!isHandoffStartEvent(event) && !isHandoffEndEvent(event)) return
+    const events = await this.getEvents(event.sessionId)
+    const id = typeof event.payload?.id === 'string' ? event.payload.id : ''
+    const prior = id ? events.find(item => item.payload?.id === id) : undefined
+    if (prior) this.emit('event', prior)
+    else this.record(event.sessionId, { type: event.type, state: event.state, payload: event.payload }, event.ts)
+  }
+
   private record(sessionId: string, partial: Omit<UAEvent, 'sessionId' | 'seq' | 'ts'>, ts = Date.now()): void {
     const ref = this.seqRefs.get(sessionId)
     const events = this.events.get(sessionId)
     if (!ref || !events || !this.sessions.has(sessionId)) return
+    const watermark = this.evictedSeqWatermarks.get(sessionId)
+    if (watermark !== undefined && watermark > ref.n) {
+      ref.n = watermark
+      this.evictedSeqWatermarks.delete(sessionId)
+    }
     const ev: UAEvent = { sessionId, seq: ref.n++, ts, ...partial }
-    if (ev.type === 'turn_completed' && !ev.payload.recoveryIntermediate) this.channelSendTurns.delete(sessionId)
+    if (ev.type === 'turn_completed' && !ev.payload.recoveryIntermediate) {
+      this.channelSendTurns.delete(sessionId)
+      this.recordSubmittedTurnCompletion(this.sessions.get(sessionId), ev.ts, false, { ev })
+    }
     if (ev.type === 'user_message' || ev.type === 'goal_message') {
       if (this.sessions.get(sessionId)?.config.assistantSnapshot) ev.payload.assistantMessageId ||= nanoid(20)
       this.expireLocalPlans(sessionId)
@@ -6806,6 +7632,7 @@ export class Orchestrator extends EventEmitter {
       }
     }
     events.push(ev)
+    this.noteEventPushed(sessionId, ev, events)
     if (this.sessions.get(sessionId)?.config.agentId === 'deepseek') this.deepseekEvents.append(sessionId, ev)
     this.logEvent(ev)
     if (ev.type === 'user_message' || ev.type === 'goal_message') {
@@ -6813,9 +7640,11 @@ export class Orchestrator extends EventEmitter {
     }
     this.bumpSessionActivity(sessionId)
     this.emit('event', ev)
+    this.evictEventCache(sessionId)
   }
 
   reportRequirementSyncError(sessionId: string, text: string): void {
+    if (this.sessions.has(sessionId)) this.localOnlyEventSessions.add(sessionId)
     this.record(sessionId, { type: 'system_notice', payload: { kind: 'warning', text } })
   }
 
@@ -6887,6 +7716,7 @@ export class Orchestrator extends EventEmitter {
     sessionId: string,
     channel: 'main' | 'side' | 'detail' = 'main'
   ): void {
+    if (channel === 'main') streamer.enableCodexInputIdRecovery()
     streamer.on('nativeThreadRebound', (threadId: string) => {
       if (channel === 'detail') return
       const session = this.sessions.get(sessionId)
@@ -6908,7 +7738,11 @@ export class Orchestrator extends EventEmitter {
       }
     })
     streamer.on('rateLimits', (snapshot: CodexRateLimits) => {
-      this.emit('codexRateLimits', snapshot)
+      const session = this.sessions.get(sessionId)
+      if (session?.config.modelSource && session.config.modelSource.kind !== 'native') return
+      const adapter = this.getAgent(session?.config.agentId || '')?.adapter
+      if (adapter === 'traex') this.emit('traexRateLimits', snapshot)
+      else this.emit('codexRateLimits', snapshot)
     })
     streamer.on('diagnostic', ({ kind, data }: { kind: string; data: unknown }) => {
       this.logSession(sessionId, kind, { channel, data })
@@ -6959,6 +7793,7 @@ export class Orchestrator extends EventEmitter {
   private disposeMainStreamer(sessionId: string): void {
     const streamer = this.removeMainStreamerOwner(sessionId)
     if (!streamer) return
+    this.failTeamDelivery(sessionId, new Error('team_session_disposed'), false)
     streamer.removeAllListeners()
     streamer.dispose()
   }
@@ -7071,7 +7906,8 @@ export class Orchestrator extends EventEmitter {
     prompt: string,
     preparedRun: PreparedAgentRun,
     command?: ComposerCommand,
-    bubble?: TurnBubble
+    bubble?: TurnBubble,
+    teamExecution?: symbol
   ): boolean {
     if (preparedRun.route === 'zcode' || session.config.worktree && !session.teamBinding) {
       const item = buildDurableQueueItem(prompt, preparedRun.input.attachments, preparedRun.input.nativeContext, undefined, bubble)
@@ -7081,8 +7917,22 @@ export class Orchestrator extends EventEmitter {
       if (session.zcodeState) session.zcodeState.suspendedAfterStop = false
       this.commitQueue(session, [...(this.queues.get(session.id) || []), item])
       this.emitQueue(session.id)
+      const started = this.dispatchPendingQueue(session, undefined, teamExecution)
+      if (teamExecution === TEAM_EXECUTION) {
+        const stillPending = (this.queues.get(session.id) || []).some(entry => entry.id === item.id && entry.state === 'pending')
+        if (!started || stillPending) {
+          if (stillPending) {
+            try {
+              const current = this.queues.get(session.id) || []
+              this.commitQueue(session, current.filter(entry => entry.id !== item.id))
+              this.emitQueue(session.id)
+            } catch { /* best-effort rollback of unstarted team queue item */ }
+          }
+          return false
+        }
+        return true
+      }
       if (!bubble?.automaticRecovery) this.emit('taskInputAccepted', session.id)
-      this.dispatchPendingQueue(session)
       return true
     }
     const teamStopVersion = this.teamStopVersions.get(session.id) || 0
@@ -7145,9 +7995,18 @@ export class Orchestrator extends EventEmitter {
     const displayText = typeof event.payload?.displayText === 'string'
       ? event.payload.displayText
       : undefined
+    // 原生回合身份：ZCode 分页窗口只给后段历史，精确 ID 是唯一稳定的匹配依据。
+    const zcodeDelivery = session.zcodeState?.deliveries.find(record =>
+      !!event.payload.zcodeQueueItemId && record.queueItemId === event.payload.zcodeQueueItemId)
+    const nativeTurnId = nativeIdentityString(event.payload?.turnId) ??
+      nativeIdentityString(zcodeDelivery?.turnId)
+    const sourceCommandId = nativeIdentityString(event.payload?.sourceCommandId) ??
+      nativeIdentityString(zcodeDelivery?.commandId)
     const submitted: SubmittedUserMessage = {
       ...(event.payload.clientTurnKey ? { clientTurnKey: event.payload.clientTurnKey } : {}),
       ...(typeof event.payload.routedInputId === 'string' ? { routedInputId: event.payload.routedInputId } : {}),
+      ...(nativeTurnId ? { nativeTurnId } : {}),
+      ...(sourceCommandId ? { sourceCommandId } : {}),
       ...(session.config.assistantSnapshot ? { assistantText: String(event.payload.text || '').slice(0,65536), assistantMessageId: event.payload.assistantMessageId } : {}),
       type: event.type as SubmittedUserMessage['type'],
       ...(event.payload.automaticRecovery ? { automaticRecovery: event.payload.automaticRecovery } : {}),
@@ -7170,14 +8029,176 @@ export class Orchestrator extends EventEmitter {
     this.emit('taskTitleInputRecorded', event)
   }
 
+  /**
+   * What the renderer/web UI must say when this turn ended without a final answer.
+   * Priority: user stop → abnormal stop reason (exception) → terminal error →
+   * unattributed cancel. `ev` is the live `turn_completed`, when there is one.
+   */
+  private resolveTurnInterruptionForCompletion(
+    session: Session | undefined,
+    options: { ev?: UAEvent; interrupted?: boolean } = {}
+  ): TurnInterruption | undefined {
+    if (!session) return undefined
+    const ev = options.ev
+    if (ev && (ev.type !== 'turn_completed' || ev.payload?.recoveryIntermediate)) return undefined
+    const events = this.events.get(session.id) || []
+    const turnEvents = this.currentTurnEvents(events)
+    const completionState = ev?.type === 'turn_completed' ? ev.state : undefined
+    const cancelled = completionState === 'cancelled' || options.interrupted === true
+    const failed = completionState === 'failed'
+    const stopReason = (typeof ev?.payload?.stopReason === 'string' ? ev.payload.stopReason : undefined) ??
+      this.lastTurnStopReason(turnEvents)
+    const exception = stopReasonExceptionReason(stopReason)
+    if (exception) return { kind: 'exception', reason: exception }
+    if (cancelled && this.userInterruptedSessions.has(session.id)) {
+      return { kind: 'user', reason: USER_INTERRUPTION_REASON }
+    }
+    // A successful completion is authoritative: a stray post-completion error must
+    // not turn a finished turn into a failure.
+    const lastError = completionState === 'success' ? undefined : this.lastTerminalTurnError(turnEvents)
+    if (failed || lastError) {
+      const message = typeof lastError?.payload?.message === 'string' ? lastError.payload.message.trim() : ''
+      const detail = typeof lastError?.payload?.detail === 'string' ? lastError.payload.detail.trim() : ''
+      return {
+        kind: 'error',
+        reason: message || ERROR_INTERRUPTION_REASON,
+        ...(detail ? { detail } : {})
+      }
+    }
+    if (cancelled) return { kind: 'unexpected', reason: UNEXPECTED_INTERRUPTION_REASON }
+    return undefined
+  }
+
+  /** 本轮的原生回合/投递身份：来自 turn_completed、turn_started 或 ZCode delivery。 */
+  private submittedTurnNativeIdentity(
+    session: Session,
+    entry: SubmittedUserMessage,
+    ev?: UAEvent
+  ): { nativeTurnId?: string; sourceCommandId?: string } {
+    const turnEvents = this.currentTurnEvents(this.events.get(session.id) || [])
+    const payloadString = (payload: Record<string, any> | undefined, key: string): string | undefined =>
+      nativeIdentityString(payload?.[key])
+    const eventString = (type: string, key: string): string | undefined => {
+      for (let i = turnEvents.length - 1; i >= 0; i--) {
+        if (turnEvents[i].type !== type) continue
+        const value = payloadString(turnEvents[i].payload, key)
+        if (value) return value
+      }
+      return undefined
+    }
+    const evPayload = ev?.type === 'turn_completed' ? ev.payload : undefined
+    const evSourceCommandId = payloadString(evPayload, 'sourceCommandId')
+    const delivery = session.zcodeState?.deliveries.find(record =>
+      (!!entry.sourceCommandId && record.commandId === entry.sourceCommandId) ||
+      (!!entry.nativeTurnId && !!record.turnId && record.turnId === entry.nativeTurnId) ||
+      (!!evSourceCommandId && record.commandId === evSourceCommandId))
+    const sourceCommandId =
+      payloadString(evPayload, 'sourceCommandId') ??
+      eventString('turn_completed', 'sourceCommandId') ??
+      eventString('user_message', 'sourceCommandId') ??
+      nativeIdentityString(delivery?.commandId)
+    const nativeTurnId =
+      payloadString(evPayload, 'turnId') ??
+      eventString('turn_completed', 'turnId') ??
+      eventString('turn_started', 'turnId') ??
+      eventString('user_message', 'turnId') ??
+      nativeIdentityString(delivery?.turnId)
+    return {
+      ...(nativeTurnId ? { nativeTurnId } : {}),
+      ...(sourceCommandId ? { sourceCommandId } : {})
+    }
+  }
+
+  /** Events of the in-flight turn only (dropped at the last user/goal message). */
+  private currentTurnEvents(events: readonly UAEvent[]): UAEvent[] {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i]
+      if ((event.type === 'user_message' && event.payload?.appendedToTurn !== true) || event.type === 'goal_message') {
+        return events.slice(i + 1)
+      }
+    }
+    return [...events]
+  }
+
+  private lastTurnStopReason(events: readonly UAEvent[]): string | undefined {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const payload = events[i].payload
+      if (typeof payload?.stopReason === 'string' && payload.stopReason) return payload.stopReason
+    }
+    return undefined
+  }
+
+  /** Last error that is still terminal: no successful reply was produced after it. */
+  private lastTerminalTurnError(events: readonly UAEvent[]): UAEvent | undefined {
+    let lastReply = -1
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i]
+      if (event.type !== 'agent_message') continue
+      if (!String(event.payload?.text || '').trim() || event.payload?.phase === 'commentary') continue
+      lastReply = i
+      break
+    }
+    for (let i = events.length - 1; i > lastReply; i--) {
+      const event = events[i]
+      if (event.type === 'error' && !event.payload?.recoveryIntermediate) return event
+    }
+    return undefined
+  }
+
+  private recordSubmittedTurnCompletion(
+    session: Session | undefined,
+    completedAt: number,
+    onlyIfMissing = false,
+    options: { ev?: UAEvent; interrupted?: boolean } = {}
+  ): void {
+    const entry = session?.submittedUserMessages?.findLast(item => !item.appendedToTurn)
+    if (!session || !entry || !Number.isFinite(completedAt) || completedAt <= 0) return
+    const ev = options.ev
+    let changed = false
+    // 原生回合身份回填：ZCode 分页恢复与 DeepSeek 恢复靠它精确匹配 SubmittedUserMessage。
+    const identity = this.submittedTurnNativeIdentity(session, entry, ev)
+    if (identity.nativeTurnId && entry.nativeTurnId !== identity.nativeTurnId) {
+      entry.nativeTurnId = identity.nativeTurnId
+      changed = true
+    }
+    if (identity.sourceCommandId && entry.sourceCommandId !== identity.sourceCommandId) {
+      entry.sourceCommandId = identity.sourceCommandId
+      changed = true
+    }
+    // The completion may arrive again through afterTurn(): only fill what is missing.
+    if (!entry.interruption) {
+      const interruption = this.resolveTurnInterruptionForCompletion(session, options)
+      if (interruption) {
+        entry.interruption = interruption
+        changed = true
+        // Show the exact category immediately, without waiting for a history reload.
+        if (ev && ev.type === 'turn_completed' && !ev.payload?.interruption) {
+          ev.payload = { ...ev.payload, interruption }
+        }
+      }
+    }
+    if (!(onlyIfMissing && entry.completedAt !== undefined)) {
+      const next = Math.max(Math.trunc(completedAt), entry.completedAt ?? 0, entry.acceptedAt)
+      if (entry.completedAt !== next) {
+        entry.completedAt = next
+        changed = true
+      }
+    }
+    if (changed) this.persist()
+  }
+
   private run(
     session: Session,
     prompt: string,
     attachments?: Attachment[],
     nativeContext?: ResolvedNativeTurnContext,
-    preparedRun?: PreparedAgentRun
+    preparedRun?: PreparedAgentRun,
+    teamGate?: TeamTurnDeliveryGate
   ): boolean {
+    const gate = teamGate ?? this.takePendingTeamGate(session.id)
     const input = preparedRun?.input || snapshotTurnInput(attachments, nativeContext)
+    // 新回合开始：上一轮的“用户停止”标记不再适用于本轮的原生取消。
+    this.userInterruptedSessions.delete(session.id)
     const agent = preparedRun?.agent || this.getAgent(session.config.agentId)
     if (!agent) {
       this.record(session.id, {
@@ -7230,18 +8251,28 @@ export class Orchestrator extends EventEmitter {
       this.setStatus(session, 'running')
       const initial = this.initialWorktreeTurn(session)
       if (initial) this.setWorktreePreparing(session, true)
+      gate?.arm(session.id)
       void this.worktreeRuntime.prepare(session, current, false).then(() => {
-        if (!current()) { this.discardPreparedRun(session, prepared); return }
+        if (!current()) {
+          this.discardPreparedRun(session, prepared)
+          gate?.fail(new Error('team_start_cancelled'), true)
+          return
+        }
         if (initial) this.setWorktreePreparing(session, false)
         const config = { ...prepared.config, worktree: structuredClone(session.config.worktree) }
         prepared.streamer?.updateConfig(config)
-        this.run(session, prompt, input.attachments, input.nativeContext, { ...prepared, config, worktreePrepared: true })
+        const started = this.run(session, prompt, input.attachments, input.nativeContext, { ...prepared, config, worktreePrepared: true }, gate)
+        if (!started) gate?.fail(new Error('team_turn_not_started'), true)
         if (current()) this.worktreeStarts.delete(session.id)
       }).catch(error => {
-        if (!current()) return
+        if (!current()) {
+          gate?.fail(new Error('team_start_cancelled'), true)
+          return
+        }
         this.worktreeStarts.delete(session.id)
         this.discardPreparedRun(session, prepared)
         this.record(session.id, { type: 'error', state: 'failed', payload: { message: `工作树同步失败，本轮未启动：${String(error)}` } })
+        gate?.fail(error, true)
         const activeId = this.activeQueueItems.get(session.id)
         if (activeId) this.restoreQueueItemsToPending(session, item => item.id === activeId, '工作树同步失败，消息已保留待重试。', { releaseActiveItemId: activeId, statusAfter: 'error' })
         else this.setStatus(session, 'error')
@@ -7253,17 +8284,26 @@ export class Orchestrator extends EventEmitter {
     if ((hasRequirementContext(session.config) || hasProjectMemoryContext(session.config)) && !preparedRun?.requirementPrepared) {
       const prepared = preparedRun || this.prepareCurrentAgentRun(session, input)
       const preparation = prepareRequirementTurn(session, prompt)
+      gate?.arm(session.id)
       void preparation.ready.then(async text => {
         await prepareAssistantInitialization(session, prepared.config, preparation.current)
-        if (!preparation.current() || this.sessions.get(session.id) !== session) return
-        this.run(session, text, input.attachments, input.nativeContext, { ...prepared, requirementPrepared: true })
+        if (!preparation.current() || this.sessions.get(session.id) !== session) {
+          gate?.fail(new Error('team_start_cancelled'), true)
+          return
+        }
+        const started = this.run(session, text, input.attachments, input.nativeContext, { ...prepared, requirementPrepared: true }, gate)
+        if (!started) gate?.fail(new Error('team_turn_not_started'), true)
         preparation.complete()
       }).catch(error => {
-        if (!preparation.current() || this.sessions.get(session.id) !== session) return
+        if (!preparation.current() || this.sessions.get(session.id) !== session) {
+          gate?.fail(new Error('team_start_cancelled'), true)
+          return
+        }
         preparation.complete()
         this.discardPreparedRun(session, prepared)
         this.record(session.id, { type: 'error', state: 'failed', payload: { message: '需求上下文读取失败，本轮未启动：' + String(error) } })
         this.finishFailedTurn(session)
+        gate?.fail(error, true)
       })
       this.setStatus(session, 'running')
       return true
@@ -7271,16 +8311,23 @@ export class Orchestrator extends EventEmitter {
 
     const queuedBehindActive =
       this.activeQueueItems.has(session.id) && (this.queues.get(session.id)?.length ?? 0) > 1
-    this.recoveryTurns.set(session.id, { id: nanoid(), config: JSON.stringify(session.config), prompt,
-      input, delivery: 'unknown', held: false })
+    if (!gate) {
+      this.recoveryTurns.set(session.id, { id: nanoid(), config: JSON.stringify(session.config), prompt,
+        input, delivery: 'unknown', held: false })
+    } else {
+      // A TEAM_EXECUTION delivery owns its retry through the team ledger. Letting
+      // errorRecovery take it over would replay the raw [team_event] and duplicate
+      // the batch after TeamService.deliver() already rolled it back.
+      this.recoveryTurns.delete(session.id)
+    }
     this.setStatus(session, queuedBehindActive ? 'queued' : 'running')
 
     const route = preparedRun?.route || agentRunRoute(agent, session.config)
     withAssistantMessageSource(session.id, this.currentTurnInput(session)?.payload.source, () => {
     if (route === 'zcode') {
-      this.runZCode(session, prompt, input.attachments, input.nativeContext)
+      this.runZCode(session, prompt, input.attachments, input.nativeContext, gate)
     } else if (route === 'protocol') {
-      this.runProtocol(session, agent, prompt, input.attachments, preparedRun?.config, input.nativeContext)
+      this.runProtocol(session, agent, prompt, input.attachments, preparedRun?.config, input.nativeContext, gate)
     } else if (route === 'app-server') {
       this.runStreaming(
         session,
@@ -7288,10 +8335,11 @@ export class Orchestrator extends EventEmitter {
         prompt,
         input.attachments,
         input.nativeContext,
-        preparedRun
+        preparedRun,
+        gate
       )
     } else {
-      this.runOneShot(session, agent, (agent.adapter === 'claude' || agent.adapter === 'qoder') ? claudeTurnPrompt(prompt, input.nativeContext) : prompt, input.attachments, preparedRun?.config)
+      this.runOneShot(session, agent, (agent.adapter === 'claude' || agent.adapter === 'qoder') ? claudeTurnPrompt(prompt, input.nativeContext) : prompt, input.attachments, preparedRun?.config, gate)
     }
     })
     return true
@@ -7299,6 +8347,9 @@ export class Orchestrator extends EventEmitter {
 
   /** After a turn finishes: drain the next queued message, else go idle. */
   private afterTurn(session: Session, interrupted = false): void {
+    const tailTs = this.events.get(session.id)?.at(-1)?.ts
+    this.recordSubmittedTurnCompletion(session, tailTs && Number.isFinite(tailTs) ? tailTs : Date.now(), true, { interrupted })
+    this.userInterruptedSessions.delete(session.id)
     if (!interrupted && this.errorRecovery?.getProgress(session.id)) {
       this.errorRecovery.reset(session.id)
       void this.errorRecovery.persist().catch(error => this.logSession(session.id, 'recovery_persistence_failed', { message: String(error) }))
@@ -7395,7 +8446,8 @@ export class Orchestrator extends EventEmitter {
     prompt: string,
     attachments?: Attachment[],
     nativeContext?: ResolvedNativeTurnContext,
-    preparedRun?: PreparedAgentRun
+    preparedRun?: PreparedAgentRun,
+    gate?: TeamTurnDeliveryGate
   ): void {
     const input = preparedRun?.input || snapshotTurnInput(attachments, nativeContext)
     const streamer = preparedRun?.streamer || this.ensureMainStreamer(session, agent)
@@ -7406,7 +8458,17 @@ export class Orchestrator extends EventEmitter {
         this.emit('sessionUpdated', { session, hasLiveStreamer: true })
       }
     }
-    void streamer.startTurn(prompt, input.attachments, input.nativeContext)
+    gate?.arm(session.id)
+    // Real runners settle the gate from their events before startTurn resolves;
+    // a minimal test double that never emits one settles on resolve.
+    void Promise.resolve(streamer.startTurn(prompt, input.attachments, input.nativeContext)).then(() => {
+      if (!gate || this.teamTurnDeliveryGates.get(session.id) !== gate) return
+      if (this.sessions.get(session.id) !== session || session.status === 'cancelling' || this.userInterruptedSessions.has(session.id) || this.streamers.get(session.id) !== streamer) {
+        gate.fail(new Error('team_turn_not_confirmed'), false)
+        return
+      }
+      gate.accept()
+    }, error => gate?.fail(error, false))
   }
 
   private ensureMainStreamer(
@@ -7439,7 +8501,7 @@ export class Orchestrator extends EventEmitter {
       ref,
       agent,
       config,
-      session.nativeSessionId
+      this.nativeResumeId(session)
     )
     if (sharedWith) streamer.shareConnectionWith(sharedWith)
     this.bindSessionTitleGenerationPolicy(session.id, streamer)
@@ -7451,10 +8513,17 @@ export class Orchestrator extends EventEmitter {
     }
     this.bindAppServerDiagnostics(streamer, session.id)
     this.installMainStreamerOwner(session.id, streamer)
+    streamer.on('turnAccepted', () => {
+      if (this.streamers.get(session.id) === streamer && this.sessions.get(session.id) === session) this.acceptTeamDelivery(session.id)
+    })
+    streamer.on('turnNotSubmitted', (err: unknown) => {
+      if (this.streamers.get(session.id) === streamer && this.sessions.get(session.id) === session) this.failTeamDelivery(session.id, err, true)
+    })
     const onEvent = (ev: UAEvent): void => {
       if (this.streamers.get(session.id) !== streamer || this.sessions.get(session.id) !== session) {
         return
       }
+      this.settleTeamDeliveryGateFromEvent(session.id, ev, true)
       if (this.foldModelSwitchNotice(session, ev)) return
       ev = this.trackRecoveryEvent(session, ev)
       ev = withInteractionState(ev, this.events.get(session.id) || [])
@@ -7484,9 +8553,12 @@ export class Orchestrator extends EventEmitter {
       // native turnId; `diff_update` carries the growing aggregated diff; the
       // `done` handler finalizes a snapshot keyed by that turnId.
       this.captureTurnEvent(session, ev)
-      if (ev.type === 'turn_completed' && !ev.payload.recoveryIntermediate) this.channelSendTurns.delete(session.id)
+      if (ev.type === 'turn_completed' && !ev.payload.recoveryIntermediate) {
+        this.channelSendTurns.delete(session.id)
+        this.recordSubmittedTurnCompletion(session, ev.ts, false, { ev })
+      }
       const buffer = this.events.get(session.id)
-      if (buffer) appendEventSnapshot(buffer, ev)
+      if (buffer) this.appendCachedEvent(session.id, buffer, ev)
       this.logEvent(ev)
       this.bumpSessionActivity(session.id)
       this.emit('event', ev)
@@ -7565,6 +8637,7 @@ export class Orchestrator extends EventEmitter {
         if (this.streamers.get(session.id) !== streamer || this.sessions.get(session.id) !== session) {
           return
         }
+        this.settleTeamDeliveryGateOnDone(session.id, interrupted, failed)
         if (nativeSessionId && nativeSessionId !== session.nativeSessionId) {
           this.assignNativeSessionId(session, nativeSessionId)
         }
@@ -7605,6 +8678,10 @@ export class Orchestrator extends EventEmitter {
     // A failed steer (no active turn to fold into) falls back to the queue.
     streamer.on('steerFailed', ({ prompt: p, attachments: at, nativeContext: context }: QueueItem) => {
       if (this.streamers.get(session.id) !== streamer || this.sessions.get(session.id) !== session) {
+        return
+      }
+      if (this.teamTurnDeliveryGates.has(session.id)) {
+        this.failTeamDelivery(session.id, new Error('session_not_idle'), true)
         return
       }
       const q = this.queues.get(session.id) || []
@@ -7683,6 +8760,7 @@ export class Orchestrator extends EventEmitter {
       ...event, payload: { ...event.payload, projectionGeneration: generation }
     } : event)
     this.events.set(sessionId, stamped)
+    this.touchEventCache(sessionId, stamped)
     const snapshot: ZCodeEventsSnapshot = { sessionId, ...this.zcodeEventCursor(sessionId, stamped)!, events: structuredClone(stamped) }
     this.emit('eventsReset', snapshot)
   }
@@ -7700,7 +8778,11 @@ export class Orchestrator extends EventEmitter {
       const ids = new Set(native.filter(event => ['user_message', 'goal_message'].includes(event.type)).map(event => event.payload.zcodeQueueItemId).filter(Boolean))
       const local = (this.events.get(session.id) || []).filter(event => !event.payload.zcodeProjection && !ids.has(event.payload.zcodeQueueItemId))
       const events = [...local, ...native].sort((a, b) => a.ts - b.ts || a.seq - b.seq)
-      this.publishZCodeSnapshot(session.id, events)
+      // 原生投影只会给出裸 cancelled；已保存的「用户主动中断」等原因必须回填，
+      // 否则刷新/重启后退化为「意外中断」。运行中的未结束回合保持原样。
+      const restored = this.isBusy(session.status) ? events
+        : applySubmittedTurnInterruptions(events, session.submittedUserMessages)
+      this.publishZCodeSnapshot(session.id, restored)
     })
     runner.on('event', (incoming: UAEvent) => {
       if (!owns()) return
@@ -7714,8 +8796,12 @@ export class Orchestrator extends EventEmitter {
       if (index >= 0) events[index] = event
       else events.push(event)
       this.events.set(session.id, events)
+      this.touchEventCache(session.id, events)
       this.captureTurnEvent(session, event); this.logEvent(event); this.bumpSessionActivity(session.id)
-      if (event.type === 'turn_completed') this.channelSendTurns.delete(session.id)
+      if (event.type === 'turn_completed') {
+        this.channelSendTurns.delete(session.id)
+        if (!event.payload?.recoveryIntermediate) this.recordSubmittedTurnCompletion(session, event.ts, false, { ev: event })
+      }
       if (index >= 0 && (event.type === 'user_message' || event.type === 'turn_completed')) this.publishZCodeSnapshot(session.id, events)
       else this.emit('event', event)
     })
@@ -7783,9 +8869,11 @@ export class Orchestrator extends EventEmitter {
     })
   }
 
-  private runZCode(session: Session, prompt: string, attachments?: Attachment[], nativeContext?: ResolvedNativeTurnContext): void {
+  private runZCode(session: Session, prompt: string, attachments?: Attachment[], nativeContext?: ResolvedNativeTurnContext, gate?: TeamTurnDeliveryGate): void {
     const token = Symbol(session.id)
     this.zcodeStarts.set(session.id, token)
+    gate?.arm(session.id)
+    let submitted = false
     const itemId = this.activeQueueItems.get(session.id)
     const ownsStart = () => this.sessions.get(session.id) === session && this.zcodeStarts.get(session.id) === token
       && this.activeQueueItems.get(session.id) === itemId && this.queues.get(session.id)?.some(item => item.id === itemId)
@@ -7794,7 +8882,7 @@ export class Orchestrator extends EventEmitter {
       const runner = await this.ensureZCodeRunner(session)
       await this.protocolConfigTails.get(session.id)
       await runner.flushConfig()
-      if (!ownsStart()) return
+      if (!ownsStart()) { gate?.fail(new Error('team_start_cancelled'), true); return }
       const records = session.zcodeState!.deliveries.filter(item => item.queueItemId === itemId)
       const prior = records.at(-1)
       if (prior?.phase === 'failed' && !prior.retryRequested) throw new Error('ZCode 上次输入已失败，请重新保存该队列条目以重试，或删除条目后继续')
@@ -7803,10 +8891,14 @@ export class Orchestrator extends EventEmitter {
       const record = prior?.phase === 'prepared' ? prior : runner.prepare(itemId, text,
         await zcodeAttachmentRefs(attachments, session.agentContract?.imageAttachments))
       if (record.submission.text !== text) throw new Error('ZCode 输入已经冻结，请恢复原始内容或删除未发送条目')
-      if (!ownsStart()) return
+      if (!ownsStart()) { gate?.fail(new Error('team_start_cancelled'), true); return }
       this.zcodeStarts.delete(session.id)
-      await runner.submit(record)
+      submitted = true
+      const ack = await runner.submit(record)
+      if (ack && ['accepted', 'duplicate'].includes(ack.status)) gate?.accept()
+      else gate?.fail(new Error(`zcode_submit_${ack?.status || 'rejected'}`), true)
     })().catch(error => {
+      gate?.fail(error, !submitted || (error as { deliveryState?: unknown } | null)?.deliveryState === 'not-submitted')
       if (this.sessions.get(session.id) !== session) return
       if (itemId && !this.queues.get(session.id)?.some(item => item.id === itemId)) return
       if (this.zcodeStarts.get(session.id) === token) this.zcodeStarts.delete(session.id)
@@ -7819,12 +8911,12 @@ export class Orchestrator extends EventEmitter {
   }
 
   /** Protocol runners expose the same orchestration events across native transports. */
-  private ensureProtocolRunner(session: Session, agent: AgentDef, config = session.config): ACPRunner | KimiWebRunner | DeepSeekHostRunner  {
+  private ensureProtocolRunner(session: Session, agent: AgentDef, config = session.config): ACPRunner | KimiWebRunner | StepCodeRunner | DeepSeekHostRunner  {
     let runner = this.protocolRunners.get(session.id)
     if (!runner) {
       const ref = this.seqRefs.get(session.id) || { n: 0 }
       this.seqRefs.set(session.id, ref)
-      runner =  new (agent.adapter === 'deepseek' && agent.capabilities.protocol === 'web' ? DeepSeekHostRunner : agent.adapter === 'kimi' ? KimiWebRunner : ACPRunner)(session.id, ref, agent, config, session.nativeSessionId, () => agent.adapter === 'deepseek' ? deepseekSessionRuntimeEnv(session.id, session.config) : agent.adapter === 'kimi' ? kimiSessionRuntimeEnv(session.id, session.config) : agent.adapter === 'mcode' ? mcodeSessionRuntimeEnv() : {})
+      runner =  new (agent.adapter === 'deepseek' && agent.capabilities.protocol === 'web' ? DeepSeekHostRunner : agent.adapter === 'kimi' ? KimiWebRunner : agent.adapter === 'stepcode' ? StepCodeRunner : ACPRunner)(session.id, ref, agent, config, this.nativeResumeId(session), () => agent.adapter === 'deepseek' ? deepseekSessionRuntimeEnv(session.id, session.config) : agent.adapter === 'kimi' ? kimiSessionRuntimeEnv(session.id, session.config) : agent.adapter === 'mcode' ? mcodeSessionRuntimeEnv() : agent.adapter === 'antigravity' ? antigravityRuntimeEnv() : agent.adapter === 'stepcode' ? stepCodeSessionRuntimeEnv() : {})
       this.protocolRunners.set(session.id, runner)
       this.bindProtocolRunner(session, runner)
     }
@@ -7837,8 +8929,10 @@ export class Orchestrator extends EventEmitter {
     prompt: string,
     attachments?: Attachment[],
     config: SessionConfig = session.config,
-    nativeContext?: ResolvedNativeTurnContext
+    nativeContext?: ResolvedNativeTurnContext,
+    gate?: TeamTurnDeliveryGate
   ): void {
+    gate?.arm(session.id)
     const runner = this.ensureProtocolRunner(session, agent, config)
     const configBarrier = this.protocolConfigTails.get(session.id) || Promise.resolve()
     const startToken = Symbol(session.id)
@@ -7846,19 +8940,40 @@ export class Orchestrator extends EventEmitter {
     const routedInputId = session.config.managedPurpose === 'router' ? this.currentTurnInput(session)?.payload.routedInputId : undefined
     let started = false
     void configBarrier.then(async () => {
-      if (this.protocolPendingStarts.get(session.id) !== startToken) return
+      if (this.protocolPendingStarts.get(session.id) !== startToken) { gate?.fail(new Error('team_start_cancelled'), true); return }
       // MiniMax Code runs the permission policy inside its own process, so the
       // selected mode has to be pushed down before every turn — otherwise a
       // mid-session change would never reach the agent.
-      if (config.worktree || session.config.requirementId || agent.adapter === 'kimi' || agent.adapter === 'deepseek' || agent.adapter === 'mcode' || agent.adapter === 'nika') await runner!.updateConfig(config)
-      if (this.protocolPendingStarts.get(session.id) !== startToken) return
+      if (config.worktree || session.config.requirementId || agent.adapter === 'kimi' || agent.adapter === 'deepseek' || agent.adapter === 'mcode' || agent.adapter === 'stepcode' || agent.adapter === 'nika' || agent.adapter === 'antigravity') await runner!.updateConfig(config)
+      if (this.protocolPendingStarts.get(session.id) !== startToken) { gate?.fail(new Error('team_start_cancelled'), true); return }
       this.protocolPendingStarts.delete(session.id)
-      if (this.sessions.get(session.id) !== session || session.status === 'cancelling') return
+      if (this.sessions.get(session.id) !== session || session.status === 'cancelling') {
+        gate?.fail(new Error('team_start_cancelled'), true)
+        return
+      }
       started = true
-      await runner!.startTurn(prompt, attachments)
+      const effectivePrompt = agent.adapter === 'antigravity'
+        ? formatAntigravityTurnPrompt(prompt, nativeContext)
+        : prompt
+      await runner!.startTurn(effectivePrompt, attachments)
+      // A minimal runner double that emits no acceptance event settles here.
+      if (!gate || this.teamTurnDeliveryGates.get(session.id) !== gate) return
+      // Real protocol runners report acceptance themselves (turnAccepted / a
+      // genuine remote signal). startTurn merely returning — or the local ACP
+      // turn_started boundary — is not proof the provider accepted the prompt.
+      if (runner instanceof ACPRunner || runner instanceof KimiWebRunner || runner instanceof StepCodeRunner || runner instanceof DeepSeekHostRunner) {
+        gate.fail(new Error('team_turn_not_confirmed'), false)
+        return
+      }
+      if (this.sessions.get(session.id) !== session || this.sessions.get(session.id)?.status === 'cancelling' || this.userInterruptedSessions.has(session.id) || this.protocolRunners.get(session.id) !== runner) {
+        gate.fail(new Error('team_start_cancelled'), true)
+        return
+      }
+      gate.accept()
     }).catch(error => {
-      if (this.sessions.get(session.id) !== session) return
-      if (!started && this.protocolPendingStarts.get(session.id) !== startToken) return
+      gate?.fail(error, !started || (error as { deliveryState?: unknown } | null)?.deliveryState === 'not-submitted')
+      if (this.sessions.get(session.id) !== session) { gate?.fail(new Error('team_start_cancelled'), true); return }
+      if (!started && this.protocolPendingStarts.get(session.id) !== startToken) { gate?.fail(new Error('team_start_cancelled'), true); return }
       this.protocolPendingStarts.delete(session.id)
       this.record(session.id, { type: 'error', state: 'failed', payload: { message: String(error),
         ...(!started && error instanceof DeepSeekHostError ? { code: error.code, nativeSubmission: 'not-submitted', routedInputId } : {}) } })
@@ -7867,9 +8982,12 @@ export class Orchestrator extends EventEmitter {
     })
   }
 
-  private bindProtocolRunner(session: Session, runner: ACPRunner | KimiWebRunner | DeepSeekHostRunner ): void {
+  private bindProtocolRunner(session: Session, runner: ACPRunner | KimiWebRunner | StepCodeRunner | DeepSeekHostRunner ): void {
     const ownsRunner = (): boolean =>
       this.protocolRunners.get(session.id) === runner && this.sessions.get(session.id) === session
+    runner.on('turnAccepted', () => { if (ownsRunner()) this.acceptTeamDelivery(session.id) })
+    runner.on('promptWritten', () => { if (ownsRunner()) this.markTeamDeliveryWritten(session.id) })
+    runner.on('turnNotSubmitted', (err: unknown) => { if (ownsRunner()) this.failTeamDelivery(session.id, err, true) })
     runner.on('configChanged', (config: SessionConfig) => {
       if (!ownsRunner() || this.deepseekConfigTransactions.has(session.id)) return
       session.config = { ...session.config, model:config.model, effort:config.effort, kimiThinking:config.kimiThinking, collaborationMode:config.collaborationMode,
@@ -7878,6 +8996,18 @@ export class Orchestrator extends EventEmitter {
     })
     runner.on('goalChanged', (goal: GoalState | undefined) => {
       if (ownsRunner()) this.updateGoalState(session, goal)
+    })
+    runner.on('activity', ({ pendingRequests }: { pendingRequests: boolean }) => {
+      if (!ownsRunner() || session.status === 'cancelling' || !runner.isRunning()) return
+      this.deferredDispatches.delete(session.id)
+      this.setStatus(session, pendingRequests ? 'awaiting-approval' : 'running')
+      this.persist()
+    })
+    runner.on('sessionInfo', ({ title, updatedAt }: { title?: string; updatedAt?: number }) => {
+      if (!ownsRunner()) return
+      if (!session.titleLocked && title?.trim() && this.sessionTitleGenerationPolicy?.(session) !== false) session.title = title.trim()
+      if (updatedAt && Number.isFinite(updatedAt)) session.updatedAt = Math.max(session.updatedAt || 0, updatedAt)
+      this.persist(); this.emit('sessionUpdated', {session,hasLiveStreamer:false})
     })
     runner.on('goalTurn', (turn: { state: string; autonomous?: boolean; error?: unknown }) => {
       if (!ownsRunner()) return
@@ -7889,13 +9019,22 @@ export class Orchestrator extends EventEmitter {
     })
     runner.on('event', (ev: UAEvent) => {
       if (!ownsRunner()) return
+      // ACP emits turn_started locally when session/prompt is written; only a
+      // real remote agent signal may accept the team delivery. Step Code has the
+      // same local boundary: its turn_started lands before the prompt RPC is acked.
+      if (!(ev.type === 'turn_started' && (runner instanceof ACPRunner || runner instanceof StepCodeRunner))) {
+        this.settleTeamDeliveryGateFromEvent(session.id, ev, false)
+      }
       ev = this.trackRecoveryEvent(session, ev)
       if (session.config.managedPurpose === 'router' && ev.type === 'error' && ev.payload.nativeSubmission === 'not-submitted') {
         ev = { ...ev, payload: { ...ev.payload, routedInputId: this.currentTurnInput(session)?.payload.routedInputId } }
       }
-      if (ev.type === 'turn_completed') this.channelSendTurns.delete(session.id)
+      if (ev.type === 'turn_completed') {
+        this.channelSendTurns.delete(session.id)
+        if (!ev.payload?.recoveryIntermediate) this.recordSubmittedTurnCompletion(session, ev.ts, false, { ev })
+      }
       const events = this.events.get(session.id)
-      if (events) appendEventSnapshot(events, ev)
+      if (events) this.appendCachedEvent(session.id, events, ev)
       if (session.config.agentId === 'deepseek') this.deepseekEvents.append(session.id, ev)
       this.logEvent(ev)
       this.bumpSessionActivity(session.id)
@@ -7951,6 +9090,7 @@ export class Orchestrator extends EventEmitter {
         authRequired
       }: { nativeSessionId?: string; interrupted?: boolean; failed?: boolean; authRequired?: boolean }) => {
         if (!ownsRunner()) return
+        this.settleTeamDeliveryGateOnDone(session.id, interrupted, failed)
         if (nativeSessionId && nativeSessionId !== session.nativeSessionId) {
           this.assignNativeSessionId(session, nativeSessionId)
         }
@@ -7998,11 +9138,17 @@ export class Orchestrator extends EventEmitter {
   }
 
   /** Claude reuses its SDK owner; fallback adapters create one runner per turn. */
-  private runOneShot(session: Session, agent: AgentDef, prompt: string, attachments?: Attachment[], config: SessionConfig = session.config): void {
+  private runOneShot(session: Session, agent: AgentDef, prompt: string, attachments?: Attachment[], config: SessionConfig = session.config, gate?: TeamTurnDeliveryGate): void {
+    gate?.arm(session.id)
     const runner = this.ensureTurnRunner(session, agent)
     this.runners.set(session.id, runner)
     runner.configureClaudeGoal(session.goal)
-    runner.start(agent, config, prompt, session.nativeSessionId, attachments, session.pendingClaudeFork)
+    try {
+      runner.start(agent, config, prompt, this.nativeResumeId(session), attachments, session.pendingClaudeFork)
+    } catch (error) {
+      gate?.fail(error, true)
+      throw error
+    }
   }
 
   private ensureTurnRunner(session: Session, agent: AgentDef): TurnRunner {
@@ -8012,6 +9158,12 @@ export class Orchestrator extends EventEmitter {
     const ref = this.seqRefs.get(session.id)!
     const runner = agent.adapter === 'qoder' ? new QoderRunner(session.id, ref) : new TurnRunner(session.id, ref)
     if (persistent) this.sdkRunners.set(session.id, runner)
+    runner.on('turnAccepted', () => {
+      if ((this.runners.get(session.id) === runner || this.sdkRunners.get(session.id) === runner) && this.sessions.get(session.id) === session) this.acceptTeamDelivery(session.id)
+    })
+    runner.on('turnNotSubmitted', (err: unknown) => {
+      if ((this.runners.get(session.id) === runner || this.sdkRunners.get(session.id) === runner) && this.sessions.get(session.id) === session) this.failTeamDelivery(session.id, err, true)
+    })
     runner.on('goalChanged', (goal: GoalState | undefined) => {
       if (this.sdkRunners.get(session.id) === runner && this.sessions.get(session.id) === session) this.updateGoalState(session, goal)
     })
@@ -8029,10 +9181,16 @@ export class Orchestrator extends EventEmitter {
 
     runner.on('event', (ev: UAEvent) => {
       if ((this.runners.get(session.id) !== runner && this.sdkRunners.get(session.id) !== runner) || this.sessions.get(session.id) !== session) return
+      // The SDK adapters emit turn_started before `sdk.request('send')`; they
+      // settle through `turnAccepted` after the send resolves instead.
+      if (!(ev.type === 'turn_started' && (agent.adapter === 'claude' || agent.adapter === 'qoder'))) this.settleTeamDeliveryGateFromEvent(session.id, ev, false)
       ev = this.trackRecoveryEvent(session, ev)
       ev = withPlanText(ev, this.events.get(session.id) || [])
       this.captureTurnEvent(session, ev)
-      if (ev.type === 'turn_completed' && !ev.payload.recoveryIntermediate) this.channelSendTurns.delete(session.id)
+      if (ev.type === 'turn_completed' && !ev.payload.recoveryIntermediate) {
+        this.channelSendTurns.delete(session.id)
+        this.recordSubmittedTurnCompletion(session, ev.ts, false, { ev })
+      }
       if (ev.type === 'turn_started') {
         const nativeSessionId = ev.payload.threadId ?? ev.payload.sessionId
         if (typeof nativeSessionId === 'string' && nativeSessionId.trim()) {
@@ -8041,7 +9199,7 @@ export class Orchestrator extends EventEmitter {
         }
       }
       const buffer = this.events.get(session.id)
-      if (buffer) appendEventSnapshot(buffer, ev)
+      if (buffer) this.appendCachedEvent(session.id, buffer, ev)
       this.logEvent(ev)
       this.bumpSessionActivity(session.id)
       this.emit('event', ev)
@@ -8056,6 +9214,7 @@ export class Orchestrator extends EventEmitter {
     })
     runner.on('done', async ({ nativeSessionId, interrupted, failed }: { nativeSessionId?: string; interrupted?: boolean; failed?: boolean }) => {
       if (this.runners.get(session.id) !== runner || this.sessions.get(session.id) !== session) return
+      this.settleTeamDeliveryGateOnDone(session.id, interrupted, failed)
       if (nativeSessionId && nativeSessionId !== session.nativeSessionId) {
         this.assignNativeSessionId(session, nativeSessionId)
       }
@@ -8098,7 +9257,7 @@ function resolveCreatePermissionMode(
 ): SessionConfig['permissionMode'] {
   const modes = agent.capabilities.permissionModes
   if (modes.length === 0) throw new Error(`${agent.name} 未声明可用权限模式`)
-  if (!requested) return modes[0].id
+  if (!requested) return resolveAgentPermission(agent)
   if (!modes.some((mode) => mode.id === requested)) {
     throw new Error(`${agent.name} 不支持权限模式：${requested}`)
   }
@@ -8109,7 +9268,11 @@ function requireAdvertisedPermissionMode(
   agent: AgentDef,
   requested: SessionConfig['permissionMode']
 ): NonNullable<SessionConfig['permissionMode']> {
-  if (!requested) throw new Error(`${agent.name} 缺少有效权限模式`)
+  if (!requested) {
+    const mode = resolveAgentPermission(agent)
+    if (!mode) throw new Error(`${agent.name} 未声明可用权限模式`)
+    return mode
+  }
   if (!agent.capabilities.permissionModes.some((mode) => mode.id === requested)) {
     throw new Error(`${agent.name} 不支持权限模式：${requested}`)
   }
@@ -8122,6 +9285,9 @@ function planCollaborationTransportError(
 ): string | undefined {
   if (config.collaborationMode !== 'plan') return undefined
   if (agent.adapter === 'claude' || agent.adapter === 'qoder') return undefined
+  // Step Code drives permissions through STEP_PERMISSION_PRESET; it has no plan
+  // collaboration transport, so the request is refused with a specific reason.
+  if (agent.adapter === 'stepcode') return '当前 Agent 不支持计划协作模式'
   if (isACPAdapter(agent.adapter) || agent.adapter === 'zcode') return undefined
   if (agent.adapter !== 'codex' && agent.adapter !== 'traex') {
     return 'plan_collaboration_requires_app_server'
@@ -8133,7 +9299,7 @@ function planCollaborationTransportError(
 function agentRunRoute(agent: AgentDef, config: SessionConfig): 'protocol' | 'app-server' | 'one-shot' | 'zcode' {
   if (agent.adapter === 'traex' && config.managedPurpose === 'router') return 'one-shot'
   if (agent.adapter === 'zcode') return 'zcode'
-  if (agent.capabilities.protocol === 'acp' || agent.capabilities.protocol === 'web') return 'protocol'
+  if (agent.capabilities.protocol === 'acp' || agent.capabilities.protocol === 'web' || agent.capabilities.protocol === 'step-rpc') return 'protocol'
   return usesAppServer(agent) ? 'app-server' : 'one-shot'
 }
 
@@ -8154,7 +9320,7 @@ function validateAttachmentsForAgent(
   // exists, reject each unsupported kind at the orchestrator boundary as well
   // (including restored sessions) instead of treating attachment support as a
   // single coarse boolean.
-  if ((!isACPAdapter(agent.adapter)) || !session.agentContract) return undefined
+  if ((!isACPAdapter(agent.adapter) && agent.adapter !== 'stepcode') || !session.agentContract) return undefined
   if (attachments.some((attachment) => attachment.kind === 'image') &&
       session.agentContract.imageAttachments !== true) {
     return `当前 ${agent.name} 未声明图片输入能力`
@@ -8234,6 +9400,7 @@ function copySessionContract(contract: SessionAgentContract): SessionAgentContra
     additionalDirectoriesNew: contract.additionalDirectoriesNew === true,
     additionalDirectoriesResume: contract.additionalDirectoriesResume === true,
     commands: [...contract.commands],
+    ...(contract.commandDetails?.length ? { commandDetails: contract.commandDetails.map((item) => ({ ...item })) } : {}),
     collaborationModes: [...(contract.collaborationModes || [])]
   }
 }

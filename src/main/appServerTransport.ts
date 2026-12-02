@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
 import { startTokenSpeedTelemetry, type TokenSpeedTelemetry } from './tokenSpeedTelemetry'
+import { tagNotSubmitted } from './teamRuntime'
 
 export interface AppServerRpcClientOptions {
   bin: string
@@ -210,7 +211,7 @@ class AppServerThreadRpc extends EventEmitter implements AppServerRpc {
   }
 
   requestSequenced<T>(method: string, params: unknown): Promise<SequencedRpcResult<T>> {
-    if (this.disposed) return Promise.reject(new Error('app-server 已关闭'))
+    if (this.disposed) return Promise.reject(tagNotSubmitted(new Error('app-server 已关闭')))
     if (method === 'thread/resume') this.claimThread((params as { threadId: string }).threadId)
     return new Promise((resolve, reject) => {
       this.pending.add(reject)
@@ -326,7 +327,7 @@ export class AppServerRpcClient extends EventEmitter implements AppServerRpc {
   }
 
   requestSequenced<T>(method: string, params: unknown): Promise<SequencedRpcResult<T>> {
-    if (!this.child) return Promise.reject(new Error('app-server 未连接'))
+    if (!this.child) return Promise.reject(tagNotSubmitted(new Error('app-server 未连接')))
     const id = this.nextId++
     return new Promise<SequencedRpcResult<T>>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -421,7 +422,7 @@ export class AppServerRpcClient extends EventEmitter implements AppServerRpc {
     clearTimeout(pending.timer)
     this.pending.delete(message.id)
     if (message.error) pending.reject(Object.assign(new Error(extractErrorMessage(message.error)), {
-      code: message.error.code, deliveryState: 'failed'
+      code: message.error.code, data: message.error.data, deliveryState: 'failed'
     }))
     else pending.resolve({ result: message.result, sequence })
   }

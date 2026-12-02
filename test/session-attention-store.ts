@@ -125,6 +125,64 @@ test('legacy markers are checked against actual answered history and imported on
   assert.deepEqual(badge.snapshot().unreadBySession, {})
 })
 
+test('restoration clears stale member and still-running team results', () => {
+  const saved = create(), leader = { ...owner, id: 'leader' }, member = { ...owner, id: 'member', teamBinding: { teamProjectId: 'tp', memberId: 'm1' } }
+  saved.handleEvent({ ...result, sessionId: member.id }, member)
+  saved.handleEvent({ ...result, sessionId: leader.id, seq: 11 }, leader)
+  const restored = create()
+  restored.restore(saved.serialize(), [leader, member], id => id === member.id ? leader.id : id)
+  assert.deepEqual(restored.snapshot().unreadBySession, { leader: 'main' }, 'a member hand-off is not a user result after restarting')
+
+  const active = create()
+  active.restore(saved.serialize(), [leader, member], id => id === member.id ? leader.id : id, session => session.id === leader.id ? 'waiting_members' : session.status)
+  assert.deepEqual(active.snapshot().unreadBySession, {}, 'a team still waiting for members is not unread after restarting')
+
+  const leaderOnly = create()
+  leaderOnly.handleEvent({ ...result, sessionId: leader.id }, leader)
+  const waiting = create()
+  waiting.restore(leaderOnly.serialize(), [leader], undefined, () => 'waiting_members')
+  assert.deepEqual(waiting.snapshot().unreadBySession, {}, 'restoring a running team clears its stale Leader result')
+  const finished = create()
+  finished.restore(leaderOnly.serialize(), [leader], undefined, () => 'completed')
+  assert.deepEqual(finished.snapshot().unreadBySession, { leader: 'main' }, 'restoring a finished team keeps its unread result')
+})
+
+test('restoration keeps a failure that left blocked queue messages', () => {
+  const queue = (patch: Partial<NonNullable<Session['pendingQueue']>[number]> = {}): NonNullable<Session['pendingQueue']> =>
+    [{ id: 'head', prompt: '继续', acceptedAt: 1, state: 'pending', attempts: 1, ...patch }]
+  const failedResult = create()
+  failedResult.handleStatus(owner, 'running')
+  failedResult.handleStatus(owner, 'error')
+  assert.equal(failedResult.snapshot().unreadBySession.task, 'main')
+
+  const blocked = { ...owner, status: 'error' as const, pendingQueue: queue() }
+  const blockedRestored = create()
+  blockedRestored.restore(failedResult.serialize(), [blocked])
+  assert.equal(blockedRestored.snapshot().unreadBySession.task, 'main', 'a blocked queue after failure stays unread after restarting')
+
+  const stillQueued = { ...owner, status: 'idle' as const, pendingQueue: queue() }
+  const autoRestored = create()
+  autoRestored.restore(failedResult.serialize(), [stillQueued])
+  assert.deepEqual(autoRestored.snapshot().unreadBySession, {}, 'a queue that still auto-dispatches hides the stale result')
+
+  const uncertain = { ...owner, status: 'error' as const, pendingQueue: queue({ deliveryUncertain: true }) }
+  const uncertainRestored = create()
+  uncertainRestored.restore(failedResult.serialize(), [uncertain])
+  assert.equal(uncertainRestored.snapshot().unreadBySession.task, 'main', 'an uncertain receipt remains a failure the user must read')
+})
+
+test('restoration seeds statuses from the effective team state instead of the native status', () => {
+  const failed = { ...owner, id: 'failed-team', status: 'idle' as const }
+  const badge = create()
+  badge.restore({ version: 1, legacyImported: true, channels: [] }, [failed], undefined, () => 'error')
+  badge.handleStatus(failed, 'error')
+  assert.deepEqual(badge.snapshot().unreadBySession, {}, 'a restored failed team is not a brand new failure')
+  const plain = create()
+  plain.restore({ version: 1, legacyImported: true, channels: [] }, [failed])
+  plain.handleStatus(failed, 'error')
+  assert.deepEqual(plain.snapshot().unreadBySession, { 'failed-team': 'main' }, 'without an effective status the native error is still noticed')
+})
+
 test('restoration drops removed/archived/tool sessions and maps team members to their visible row', () => {
   const badge = create()
   badge.handleEvent(result, owner)

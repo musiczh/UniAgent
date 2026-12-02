@@ -9,7 +9,7 @@ const result = await renderEventStream([], 'idle', 'task-board-delete', {
     import {projectTaskBoard} from './src/shared/taskBoard';
     import {DEFAULT_ROUTER_CONFIG} from './src/shared/router';
     const session=(id,status='idle',extra={})=>({id,title:'任务 '+id+' · 较长标题'.repeat(8),status,createdAt:1,config:{agentId:'codex',workdir:'/fixture',projectId:'p',requirementId:'r'},...extra});
-    const sessions=[session('done','completed'),session('running','running'),session('queued','queued'),session('fresh'),session('approval','awaiting-approval'),session('error','error'),session('standby','idle',{taskState:{phase:'standby'}}),session('archived','idle',{archived:true}),session('readonly','completed',{readOnly:true}),session('team','completed',{teamBinding:{teamProjectId:'team'}})];
+    const sessions=[session('done','completed',{updatedAt:200}),session('other-group','completed',{updatedAt:150,config:{agentId:'codex',workdir:'/fixture',projectId:'p'}}),session('approval-old','completed',{updatedAt:5}),session('running','running'),session('queued','queued'),session('fresh'),session('approval','awaiting-approval'),session('error','error'),session('standby','idle',{taskState:{phase:'standby'}}),session('verifying','idle',{taskState:{phase:'verifying'}}),session('archived','idle',{archived:true}),session('readonly','completed',{readOnly:true}),session('team','completed',{teamBinding:{teamProjectId:'team'}})];
     const request={requestId:'11111111-1111-4111-8111-111111111111',prompt:'路由失败输入'.repeat(12),scope:{kind:'requirement',requirementId:'r'},config:DEFAULT_ROUTER_CONFIG,state:'failed',version:4,delivery:'pending',createdAt:1,updatedAt:2};
     const calls=[],confirmations=[],opened=[],errors=[];let notify=()=>{},accept=false,fail=true,routeFail=false,release;
     const data={projects:[{id:'p',name:'空间'}],requirements:[{id:'r',name:'需求',projectId:'p',status:'active',dir:'/fixture/r'}],requirementsEnabled:true,projectsLoading:false,requirementsLoading:false};
@@ -33,15 +33,17 @@ const result = await renderEventStream([], 'idle', 'task-board-delete', {
     await wait(()=>card('done'),'board');q('[aria-label=展开已归档列]').click();await wait(()=>card('archived'),'archive');
     const ids=f.sessions.map(row=>row.id),available=ids.map(id=>({id,enabled:!!del(id)&&!del(id).disabled}));
     del('done').focus();const focusVisible=getComputedStyle(del('done').parentElement).opacity;
-    const layouts=[];for(const width of [640,1024,1360]){f.host.style.width=width+'px';await tick();for(const id of ['done','running','archived','router:'+f.request.requestId]){const el=card(id),controls=el.querySelector('.task-board-card-actions').getBoundingClientRect(),heading=el.querySelector('.task-board-card-heading'),open=el.querySelector('.task-board-card-open');layouts.push({width,id,actionCount:el.querySelectorAll('[data-action]').length,contained:controls.right<=el.getBoundingClientRect().right&&controls.left>=el.getBoundingClientRect().left,titlePadding:getComputedStyle(heading).paddingRight,textFills:Math.abs(heading.lastElementChild.getBoundingClientRect().right-(open.getBoundingClientRect().right-parseFloat(getComputedStyle(open).paddingRight)))<1,overflow:el.scrollWidth>el.clientWidth});}}
+    const layouts=[];for(const width of [640,1024,1360]){f.host.style.width=width+'px';await tick();for(const id of ['done','running','verifying','archived','router:'+f.request.requestId]){const el=card(id),controls=el.querySelector('.task-board-card-actions').getBoundingClientRect(),heading=el.querySelector('.task-board-card-heading'),open=el.querySelector('.task-board-card-open');layouts.push({width,id,actionCount:el.querySelectorAll('[data-action]').length,contained:controls.right<=el.getBoundingClientRect().right&&controls.left>=el.getBoundingClientRect().left,titlePadding:getComputedStyle(heading).paddingRight,textFills:Math.abs(heading.lastElementChild.getBoundingClientRect().right-(open.getBoundingClientRect().right-parseFloat(getComputedStyle(open).paddingRight)))<1,overflow:el.scrollWidth>el.clientWidth});}}
     f.host.style.width='1024px';await tick();
     del('done').click();await confirm(false);await tick();const cancelled={calls:f.calls.length,kept:!!card('done')};
-    f.accept(true);const button=del('done');button.click();button.click();await confirm();await wait(()=>f.calls.length===1,'delete pending');
+    f.accept(true);const decisionOrderBefore=[...f.host.querySelectorAll('[data-column=decision] .task-board-card')].map(el=>el.dataset.taskId);
+    const button=del('done');button.click();button.click();await confirm();await wait(()=>f.calls.length===1,'delete pending');
     const locked=!card('done')&&!document.querySelector('.session-delete-overlay');
     f.release();await wait(()=>q('[role=alert]')?.textContent.includes('任务删除失败'),'failure');const retained=!!card('done')&&!del('done').disabled;
     f.allow();del('done').click();await confirm();await wait(()=>f.calls.length===2,'retry');f.release();await wait(()=>!card('done'),'deleted');
+    const decisionOrderAfter=[...f.host.querySelectorAll('[data-column=decision] .task-board-card')].map(el=>el.dataset.taskId);
     const removedCount=q('[data-column=decision] header>span').textContent;
-    for(const id of ['running','queued','fresh','approval','error','standby','archived']){const n=f.calls.length;del(id).click();await confirm();await wait(()=>f.calls.length===n+1,'delete '+id);f.release();await wait(()=>!card(id),'remove '+id)}
+    for(const id of ['running','queued','fresh','approval','error','standby','verifying','archived','other-group','approval-old']){const n=f.calls.length;del(id).click();await confirm();await wait(()=>f.calls.length===n+1,'delete '+id);f.release();await wait(()=>!card(id),'remove '+id)}
     del('team').click();await confirm();await wait(()=>f.calls.at(-1)?.task==='team','team request');f.release();await wait(()=>q('[role=alert]')?.textContent.includes('团队任务仍在执行'),'team guard');const teamGuarded=!!card('team');
     f.mount(true);await wait(()=>q('.requirement-detail')&&del('readonly'),'scoped board');del('readonly').click();await confirm();await wait(()=>f.calls.at(-1)?.task==='readonly','scoped callback');f.release();await wait(()=>!card('readonly'),'scoped deletion');
     const routeId='router:'+f.request.requestId;await wait(()=>del(routeId),'failed route');
@@ -49,17 +51,22 @@ const result = await renderEventStream([], 'idle', 'task-board-delete', {
     const staleKept=!!card(routeId);f.routeFail(true);del(routeId).click();await wait(()=>q('[role=alert]')?.textContent.includes('路由删除失败'),'router failure');await tick();
     const routeRetained=!!card(routeId);f.routeFail(false);del(routeId).click();await wait(()=>!card(routeId),'route deleted');
     const routeRemovedCount=q('[data-column=active] header>span').textContent;
-    return {available,focusVisible,layouts,cancelled,locked,retained,removedCount,teamGuarded,staleKept,routeRetained,routeRemovedCount,routeState:f.request.state,confirmations:f.confirmations,calls:f.calls,opened:f.opened,errors:f.errors};
+    return {available,focusVisible,layouts,cancelled,locked,retained,decisionOrderBefore,decisionOrderAfter,removedCount,teamGuarded,staleKept,routeRetained,routeRemovedCount,routeState:f.request.state,confirmations:f.confirmations,calls:f.calls,opened:f.opened,errors:f.errors};
   })()`
 })
-assert.ok(result.available.every((entry: any) => entry.enabled), 'every ordinary task has deletion in all four columns, including read-only records and team leaders')
+assert.ok(result.available.every((entry: any) => entry.enabled), 'every ordinary task has deletion in all five columns, including read-only records and team leaders')
 assert.equal(result.focusVisible, '1')
-assert.deepEqual([...new Set(result.layouts.map((layout: any) => layout.actionCount))].sort(), [1, 2, 3])
-assert.ok(result.layouts.every((layout: any) => layout.contained && layout.titlePadding === '0px' && layout.textFills && !layout.overflow), 'one to three actions overlay full-width titles without overflowing, including archived and Router cards: ' + JSON.stringify(result.layouts))
+assert.deepEqual([...new Set(result.layouts.map((layout: any) => layout.actionCount))].sort(), [1, 2, 3, 4])
+assert.ok(result.layouts.every((layout: any) => layout.contained && layout.titlePadding === '0px' && layout.textFills && !layout.overflow), 'one to four actions overlay full-width titles without overflowing, including archived and Router cards: ' + JSON.stringify(result.layouts))
 assert.deepEqual(result.cancelled, { calls: 0, kept: true })
 assert.equal(result.locked, true, 'the confirmed card and dialog disappear while deletion is still pending')
 assert.equal(result.retained, true, 'failed deletion retains the card and permits retry')
-assert.equal(result.removedCount, '4', 'successful deletion updates the decision count')
+assert.equal(result.removedCount, '6', 'successful deletion updates the decision count')
+assert.deepEqual(
+  result.decisionOrderAfter,
+  result.decisionOrderBefore.filter((id: string) => id !== 'done'),
+  'deleting top card keeps older same-group card and all remaining cards in exact relative order'
+)
 assert.equal(result.teamGuarded, true)
 assert.equal(result.staleKept, true); assert.equal(result.routeRetained, true)
 assert.equal(result.routeRemovedCount, '0'); assert.equal(result.routeState, 'cancelled')

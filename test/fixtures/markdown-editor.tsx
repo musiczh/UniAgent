@@ -4,10 +4,12 @@ import { createMarkdownEditor, editorSlashMatch } from '../../src/renderer/markd
 import { parseEditorMarkdown, serializeEditorMarkdown } from '../../src/renderer/markdownDocument'
 import { MarkdownEditor } from '../../src/renderer/components/MarkdownEditor'
 import { Composer } from '../../src/renderer/components/Composer'
+import { TeamManagement } from '../../src/renderer/components/TeamManagement'
 import { useSlashField } from '../../src/renderer/hooks'
 import type { MarkdownInputHandle } from '../../src/renderer/markdownInput'
 import { installMarkdownInputDriver } from './markdown-input-driver.mjs'
 import '../../src/renderer/styles.css'
+import '../../src/renderer/components/teams.css'
 
 function check(value: unknown, message: string): asserts value { if (!value) throw new Error(message) }
 function equal(actual: unknown, expected: unknown, message: string) {
@@ -281,6 +283,7 @@ export async function run() {
   } finally { root.unmount(); container.remove() }
 
   await composerIntegration(results)
+  await teamManagementIntegration(results)
   return results
 }
 
@@ -366,5 +369,49 @@ async function composerIntegration(results: string[]) {
     equal(field.textContent, '', 'queue save clears the structured draft')
     results.push('actual Composer sending, failure recovery, clear and session draft restoration')
     results.push('actual Composer queue edit, Markdown save and clear')
+  } finally { root.unmount(); container.remove() }
+}
+
+async function teamManagementIntegration(results: string[]) {
+  let savedRules: string | undefined
+  Object.assign(window.uniagent, {
+    listRoles: async () => [],
+    saveTeam: async (draft: any) => { savedRules = draft.rules; return draft }
+  })
+  const container = document.createElement('div'); document.body.append(container)
+  const root = createRoot(container)
+  const definition: any = {
+    id: 'team-editor', revision: 1, name: '开发团队', description: '',
+    rules: '## 初始规则\n\n- **保持格式**', leaderMemberId: '', members: [],
+    limits: { concurrency: 0, maxAssignments: 0, taskMinutes: 0, runMinutes: 0 }, status: 'active'
+  }
+  root.render(<TeamManagement kind="teams" initialTeamId={definition.id} teams={[definition]} agents={[]} spaces={[]} onChanged={() => {}} />)
+  try {
+    await waitFor(() => container.querySelector('details.limit-settings'))
+    const details = container.querySelector<HTMLDetailsElement>('details.limit-settings')!
+    check(!details.open, 'team execution limits are collapsed by default')
+    const summary = details.querySelector('summary')!
+    summary.click(); check(details.open, 'execution limits expand on demand')
+    summary.click(); check(!details.open, 'execution limits collapse again')
+
+    await waitFor(() => container.querySelector('.team-rules-editor [contenteditable=true]'))
+    const field = container.querySelector<HTMLElement>('.team-rules-editor .markdown-editor-content')!
+    check(field.querySelector('h2')?.textContent === '初始规则', 'saved team rules render as Markdown')
+    check(field.querySelector('strong')?.textContent === '保持格式', 'saved inline formatting renders inside the team editor')
+    window.__markdownInput.fill(field, '### 实时规则\n\n1. 第一项\n2. **第二项**'); await tick()
+    check(field.querySelector('h3')?.textContent === '实时规则', 'team rule headings render while editing')
+    check(field.querySelector('strong')?.textContent === '第二项', 'team rule inline formatting renders while editing')
+
+    const longMarkdown = Array.from({ length: 20 }, (_, index) => `${index + 1}. 第 ${index + 1} 条规则`).join('\n')
+    window.__markdownInput.fill(field, longMarkdown); await tick()
+    const style = getComputedStyle(field)
+    const tenLineHeight = 10 * parseFloat(style.lineHeight) + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
+    check(Math.abs(parseFloat(style.maxHeight) - tenLineHeight) < 1, `team rules cap visible height at ten lines: ${style.maxHeight} vs ${tenLineHeight}`)
+    check(field.clientHeight <= Math.ceil(tenLineHeight), 'team rule editor cannot grow beyond ten lines')
+    check(field.scrollHeight > field.clientHeight, 'team rules beyond ten lines scroll inside the editor')
+    container.querySelector<HTMLButtonElement>('.team-page-title .set-save-btn')!.click()
+    await waitFor(() => savedRules !== undefined)
+    equal(savedRules, longMarkdown, 'saving team rules preserves Markdown source rather than rendered text')
+    results.push('team rules live Markdown, ten-line scrolling, source save and collapsible execution limits')
   } finally { root.unmount(); container.remove() }
 }

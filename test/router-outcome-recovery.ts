@@ -212,3 +212,102 @@ test('session replacement shares the second eight-second backoff and cannot exce
     assert.equal(f.db.sessionId(), 'replacement')
   } finally { await f.controller.close() }
 })
+
+test('target agent unavailable during newTask preserves ownership/title, surfaces concrete reason, and supports redetect_and_retry or switching agent; delivery check runs even while Router turn is active', async () => {
+  const f = await fixture()
+  try {
+    const unhealthyAgent: AgentDef = {
+      id: 'antigravity', name: 'Antigravity', adapter: 'antigravity', bin: '/usr/bin/true', icon: '', builtin: true, installed: true,
+      models: [{ id: 'gemini-pro-orchestrator-neon', label: 'Gemini Pro Neon', efforts: [] }],
+      capabilities: { modelSelect: true, reasoningEffort: false, streaming: true, permissionModes: [{ id: 'full-access', label: '完全访问', hint: '' }] },
+      lifecycle: { availability: 'unhealthy', auth: 'authenticated', health: 'unhealthy', updateStatus: 'idle', checkedAt: 1, detectionStatus: 'failed', detectionError: 'Antigravity 检测未通过（会话启动等待 15 秒超时），请检查网络、程序和模型配置后重试。' }
+    }
+    const healthyAgent: AgentDef = {
+      id: 'codex', name: 'Codex', adapter: 'codex', bin: '/usr/bin/true', icon: '', builtin: true, installed: true,
+      models: [{ id: 'gpt-5.4', label: 'GPT-5.4', efforts: ['high'] }],
+      capabilities: { modelSelect: true, reasoningEffort: true, streaming: true, permissionModes: [{ id: 'full-access', label: '完全访问', hint: '' }] },
+      lifecycle: { availability: 'available', auth: 'authenticated', health: 'healthy', updateStatus: 'idle', checkedAt: 1 }
+    }
+    let detectedAgentIds: string[] = []
+    let redetectFixesAgent = false
+    Object.assign(f.deps, {
+      agents: () => [{ id: f.config.agentId, installed: true, adapter: 'deepseek', models: [{ id: f.config.model, efforts: ['max'] }], capabilities: { auxiliarySystemPrompt: true, protocol: 'web' } } as AgentDef, unhealthyAgent, healthyAgent],
+      detectAgent: async (id: string) => {
+        detectedAgentIds.push(id)
+        if (redetectFixesAgent && id === 'antigravity') {
+          unhealthyAgent.lifecycle = { availability: 'available', auth: 'authenticated', health: 'healthy', updateStatus: 'idle', checkedAt: 2 }
+        }
+      },
+      objects: async () => [
+        { id: 'space-ua', kind: 'space', title: 'uniagent', summary: '桌面端', projectId: 'space-ua', version: '1' },
+        { id: 'req-iter', kind: 'requirement', title: 'uniagent日常迭代', summary: '日常迭代', projectId: 'space-ua', version: '1' }
+      ],
+      newTask: async (req: any, decision: any, execution: any) => {
+        if (execution.agentId === 'antigravity' && unhealthyAgent.lifecycle?.availability !== 'available') throw new Error('agent_not_available')
+        const created: Session = { id: 's_created_' + execution.agentId, title: decision.title || req.prompt, status: 'running', config: execution, createdAt: Date.now() }
+        f.sessions.set(created.id, created)
+        return created
+      }
+    })
+    const env = Object.fromEntries(routerMcpServers(f.db.sessionId())![0].env.map(row => [row.name, row.value]))
+    const call = async (name: string, args: unknown) => (await fetch(env.UNIAGENT_ROUTER_ENDPOINT, { method: 'POST',
+      headers: { authorization: 'Bearer ' + env.UNIAGENT_ROUTER_TOKEN }, body: JSON.stringify({ name, arguments: args }) })).json()
+
+    const input = await f.controller.submit({
+      requestId: randomUUID(),
+      prompt: '优化模型额度浮窗首屏加载与实时刷新',
+      execution: { agentId: 'antigravity', model: 'gemini-pro-orchestrator-neon', workdir: '/fixture', permissionMode: 'full-access' }
+    })
+    await f.wait(() => f.sent.length === 1)
+    const activeVersion = f.db.request(input.requestId)!.version
+    const assignResult = await call('router_assign_task', {
+      requestId: input.requestId,
+      version: activeVersion,
+      action: 'create_task_in_requirement',
+      projectId: 'space-ua',
+      requirementId: 'req-iter',
+      title: '优化模型额度浮窗首屏加载与实时刷新',
+      reason: '属于日常迭代的新目标'
+    })
+    assert.equal(assignResult.ok, true)
+    assert.equal(assignResult.value.state, 'needs_input')
+    assert.equal(assignResult.value.project, 'uniagent')
+    assert.equal(assignResult.value.requirement, 'uniagent日常迭代')
+    assert.equal(assignResult.value.title, '优化模型额度浮窗首屏加载与实时刷新')
+    assert.match(assignResult.value.error, /Antigravity 检测未通过（会话启动等待 15 秒超时）/)
+    const storedAfterAssign = f.db.request(input.requestId)!
+    assert.equal(storedAfterAssign.failure?.code, 'target-agent-unavailable')
+    assert.equal(storedAfterAssign.failure?.agentId, 'antigravity')
+    assert.equal(storedAfterAssign.delivery, 'pending')
+    await f.finish()
+
+    await assert.rejects(
+      f.controller.resolve({ requestId: input.requestId, expectedVersion: f.db.request(input.requestId)!.version, action: 'redetect_and_retry' }),
+      /Antigravity 检测未通过/
+    )
+    assert.deepEqual(detectedAgentIds, ['antigravity'])
+    assert.equal(f.db.request(input.requestId)!.state, 'needs_input')
+
+    redetectFixesAgent = true
+    const boundViaRedetect = await f.controller.resolve({ requestId: input.requestId, expectedVersion: f.db.request(input.requestId)!.version, action: 'redetect_and_retry' })
+    assert.equal(boundViaRedetect.state, 'bound')
+    assert.equal(boundViaRedetect.targetId, 's_created_antigravity')
+    assert.equal(boundViaRedetect.targetTitle, '优化模型额度浮窗首屏加载与实时刷新')
+    assert.equal(boundViaRedetect.projectName, 'uniagent')
+    assert.equal(boundViaRedetect.requirementName, 'uniagent日常迭代')
+
+    const target: Session = { id: 's_reconcile', title: '核对任务', status: 'running', config: { agentId: 'codex', workdir: '/fixture' }, createdAt: 1 }
+    f.sessions.set(target.id, target)
+    f.queue.push({ id: input.requestId, prompt: input.prompt, state: 'pending' })
+    f.db.update(input.requestId, f.db.request(input.requestId)!.version, {
+      state: 'bound', delivery: 'unknown', targetId: target.id,
+      autoRecovery: { attempts: 1, total: 1, phase: 'delivery', reason: 'checking', nextAt: Date.now() - 10 }
+    })
+    const otherActive = await f.controller.submit({ requestId: randomUUID(), prompt: '另一条正在路由的请求' })
+    await f.wait(() => (f.controller as any).active === otherActive.requestId)
+    ;(f.controller as any).pump()
+    await f.wait(() => f.db.request(input.requestId)?.delivery === 'queued')
+    assert.equal(f.db.request(input.requestId)!.autoRecovery?.nextAt, undefined, 'due delivery reconciliation completes without waiting for active Router turn')
+    await f.finish()
+  } finally { await f.controller.close() }
+})

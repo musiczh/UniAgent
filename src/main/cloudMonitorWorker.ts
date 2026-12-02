@@ -6,7 +6,7 @@ import { MonitorRecordFactory, type MonitorFeedback } from './cloudMonitorRecord
 import { MonitorTransport } from './cloudMonitorTransport'
 
 const port = parentPort!
-const queue = new MonitorQueue(join(workerData.root, 'cloud-monitor'))
+const queue = new MonitorQueue(join(workerData.root, 'cloud-monitor'), Date.now, undefined, workerData.persistDelayMs ?? 5_000)
 let factory: MonitorRecordFactory
 let transport: MonitorTransport
 let stopped = false
@@ -15,7 +15,7 @@ let commands: Promise<unknown> = Promise.resolve()
 let flight: Promise<void> | undefined
 
 async function recoverFeedback(): Promise<void> {
-  const before = queue.snapshot(), started = Date.now()
+  const before = queue.feedbackWatermarks(), started = Date.now()
   let directories
   try { directories = await readdir(join(workerData.root, 'router', 'reviews'), { withFileTypes: true }) }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') { await queue.scanned(started); return }; throw error }
@@ -33,16 +33,16 @@ async function recoverFeedback(): Promise<void> {
         if (row.savedAt < before.enabledAt || row.savedAt < before.feedbackScannedAt) continue
         const record = factory.feedback({ requestId: row.requestId, attemptId: row.attemptId, savedAt: row.savedAt,
           revision: row.revision, matches: row.matches, reason: row.reason, actualAction: row.actual?.decision?.action, expectedKind: row.expected?.kind })
-        if (record && !await queue.enqueue(record)) complete = false
+        if (record && !await queue.enqueue(record, { deferPersist: true })) complete = false
       }
     } catch { complete = false }
   }
   if (complete) await queue.scanned(started)
+  else await queue.flushPersist()
 }
 
 function status(): void {
-  const state = queue.snapshot()
-  port.postMessage({ kind: 'status', queued: state.records.length, dropped: state.dropped, nextAttemptAt: state.nextAttemptAt, lastError: state.lastError })
+  port.postMessage({ kind: 'status', ...queue.status() })
 }
 function schedule(): void {
   if (!stopped) timer = setTimeout(() => {
@@ -53,7 +53,7 @@ function schedule(): void {
 }
 const ready = (async () => {
   await queue.init(workerData.enabledAt)
-  factory = new MonitorRecordFactory(workerData.appVersion, workerData.distribution, queue.snapshot().salt)
+  factory = new MonitorRecordFactory(workerData.appVersion, workerData.distribution, queue.salt())
   transport = new MonitorTransport(workerData.config, queue)
   await recoverFeedback()
   status(); schedule()
@@ -75,7 +75,7 @@ port.on('message', message => {
     if (message.kind === 'diagnostic') record = factory.diagnostic(message.data)
     else if (message.kind === 'performance') record = factory.performance(message.code, message.data, message.at)
     else if (message.kind === 'feedback') record = factory.feedback(message.data as MonitorFeedback)
-    const stored = record ? await queue.enqueue(record) : false
+    const stored = record ? await queue.enqueue(record, { deferPersist: message.kind !== 'feedback' }) : false
     port.postMessage({ kind: 'ack', id: message.id, stored })
     status()
   }).catch(() => { port.postMessage({ kind: 'ack', id: message.id, stored: false }) })

@@ -24,6 +24,9 @@ assert.equal(planned.submission.mode, 'build')
 session.config = { ...session.config, permissionMode: 'full-access' }
 const unrestricted = runner.prepare('plan-full', 'Continue planning')
 assert.equal(unrestricted.submission.planEnabled, true, 'Plan must survive a permission change')
+session.config = { ...session.config, permissionMode: undefined }
+assert.equal((runner as any).mode(session.config), 'yolo', 'missing permissions use native full access')
+session.config = { ...session.config, permissionMode: 'full-access' }
 assert.equal(unrestricted.submission.mode, 'yolo')
 session.config = { ...session.config, collaborationMode: 'default' }
 const normal = runner.prepare('normal', 'Implement after leaving Plan')

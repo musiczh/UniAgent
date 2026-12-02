@@ -1,10 +1,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import DOMPurify from 'dompurify'
 import { spawn } from 'node:child_process'
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { ACPRunner, listMCodeSessions, loadMCodeSessionEvents } from '../src/main/acp/acpRunner.ts'
+import { EventStream } from '../src/renderer/components/EventStream.tsx'
+
+Object.assign(DOMPurify, { sanitize: (html: string) => html })
 import * as runnerModule from '../src/main/acp/acpRunner.ts'
 import {
   MCODE_PERMISSION_MODES,
@@ -780,6 +786,10 @@ await withRunner({}, async ({ runner, dir }) => {
     assert.equal(stripAssistantContext(submitted), 'hello')
     assert.ok(loaded.events.some((event) => event.type === 'user_message' && event.payload.text === submitted), 'native history retains the complete initialization and business input')
     assert.ok(loaded.events.some((event) => event.type === 'agent_message' && event.payload.text === 'MiniMax Code reply'))
+    assert.equal(loaded.events.at(-1)?.type, 'turn_completed')
+    assert.equal(loaded.events.at(-1)?.state, 'success')
+    const markup = renderToStaticMarkup(createElement(EventStream, { sessionId: sessions[0].id, status: 'idle', events: loaded.events }))
+    assert.match(markup, /processed-fold closed/, 'completed MiniMax Code history turn collapses by default')
   } finally {
     await rm(listDir, { recursive: true, force: true })
   }

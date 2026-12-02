@@ -15,6 +15,15 @@ const childCode = `process.on('SIGTERM',()=>{});require('node:readline').createI
 const descendantCode = `const {spawn}=require('node:child_process');const child=spawn(process.execPath,['-e',${JSON.stringify(childCode)}],{stdio:'ignore'});process.on('SIGTERM',()=>process.exit(0));require('node:readline').createInterface({input:process.stdin}).on('line',line=>{const frame=JSON.parse(line);setTimeout(()=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:frame.id,result:{protocolVersion:1,agentCapabilities:{},childPid:child.pid}})+String.fromCharCode(10)),300)});setInterval(()=>{},1000)`
 const fixture = process.argv[2] === 'acp-lifecycle-fixture'
 const owned: ProcessIdentity[] = []
+async function fixtureIdentity(pid: number): Promise<ProcessIdentity> {
+  let inspected = await inspectACPProcess(pid)
+  // Fixture preparation can race a slow macOS kernel query. Retry only one
+  // timed-out sample; ownership still requires an actual successful query.
+  // The inspection/teardown assertions below keep their original time bounds.
+  if (!inspected.ok && (inspected.error as { killed?: boolean }).killed) inspected = await inspectACPProcess(pid)
+  assert.ok(inspected.ok && inspected.process, 'fixture process identity must be verified')
+  return inspected.process
+}
 async function alive(identity: ProcessIdentity): Promise<boolean> {
   const inspected = await inspectACPProcess(identity.pid)
   assert.ok(inspected.ok)
@@ -89,13 +98,9 @@ if (fixture) {
       const connection = new ACPConnection({ bin: process.execPath, args: ['-e', mode === 'crash-descendant' ? descendantCode : childCode], providerLabel: ['Session', 'Probe', 'Quota'][n] })
       const response = await connection.initialize() as any
       connections.push(connection)
-      const inspected = await inspectACPProcess((connection as any).child.pid)
-      assert.ok(inspected.ok && inspected.process)
-      owned.push(inspected.process)
+      owned.push(await fixtureIdentity((connection as any).child.pid))
       if (response.childPid) {
-        const descendant = await inspectACPProcess(response.childPid)
-        assert.ok(descendant.ok && descendant.process)
-        owned.push(descendant.process)
+        owned.push(await fixtureIdentity(response.childPid))
       }
     }
     await flushACPProcessRecords()
@@ -137,16 +142,20 @@ if (fixture) {
     const connection = new ACPConnection({ bin: process.execPath, args: ['-e', descendantCode], providerLabel: 'Grok' })
     try {
       const response = await connection.initialize() as any
-      const inspected = await inspectACPProcess(response.childPid)
-      assert.ok(inspected.ok && inspected.process)
-      owned.push(inspected.process)
+      const identity = await fixtureIdentity(response.childPid)
+      owned.push(identity)
+      const services = await connection.serviceProcesses()
+      assert.deepEqual(services.map(value => value.pid).sort(),[(connection as any).child.pid,response.childPid].sort(),
+        'native services are limited to the current root and direct children')
+      assert.ok(sameProcessIdentity(services.find(value => value.pid === identity.pid)!,identity))
       const trace = captureFixtureCloseTrace(connection)
       await connection.closeAndWait()
       trace.markReturned()
+      assert.deepEqual(await connection.serviceProcesses(),[],'closed generations expose no native service processes')
       try {
-        assert.equal(await alive(inspected.process), false, 'completion must include the owned descendant, not only the leader close event')
+        assert.equal(await alive(identity), false, 'completion must include the owned descendant, not only the leader close event')
       } catch (originalFailure) {
-        await annotateFixtureFailure(originalFailure, inspected.process, trace)
+        await annotateFixtureFailure(originalFailure, identity, trace)
       }
     } finally { connection.close('SIGKILL'); await cleanup() }
   })

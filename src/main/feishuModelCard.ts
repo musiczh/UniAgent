@@ -20,6 +20,11 @@ function modelDepthOptions(agent: AgentDef, model: ModelDef): string[] {
     : agent.capabilities.reasoningEffort ? model.efforts : []
 }
 
+export function unknownAntigravityDepth(agent: AgentDef, modelId: string): boolean {
+  const model = agent.models.find(model => model.id === modelId)
+  return agent.adapter === 'antigravity' && modelId !== agent.defaultModel && model?.efforts.length === 0
+}
+
 export function selectFeishuModel(agent: AgentDef, modelId?: string, depth?: string): FeishuModelSelection {
   const model = resolveAgentModel(agent, modelId)
   if (!model) throw new Error('当前 Agent 暂无可选模型，请先在 UniAgent 中检查模型配置。')
@@ -34,7 +39,8 @@ export function feishuModelPatch(agent: AgentDef, selection: FeishuModelSelectio
   const model = agent.capabilities.modelSelect && agent.models.find(model => model.id === selection.model)
   if (!model) throw new Error('所选模型已不可用，请重新发送 /model。')
   const depths = modelDepthOptions(agent, model)
-  if (depths.length ? !depths.includes(selection.depth || '') : selection.depth !== undefined) {
+  if (!(agent.adapter === 'antigravity' && selection.depth === undefined) &&
+    (depths.length ? !depths.includes(selection.depth || '') : selection.depth !== undefined)) {
     throw new Error('所选思考深度已不可用，请重新选择模型。')
   }
   return {
@@ -66,7 +72,8 @@ export function feishuModelCard(id: string, session: Session, agent: AgentDef, s
     { tag: 'markdown', content: '**思考深度**' },
     depths.length ? { tag: 'select_static', name: 'depth', initial_option: selection.depth,
       options: depths.map(depth => option(depth, DEPTH_LABEL[depth] || depth)), behaviors: callback('selectDepth') }
-      : { tag: 'markdown', content: '此模型不支持设置思考深度。' },
+      : { tag: 'markdown', content: unknownAntigravityDepth(agent, model.id)
+        ? '切换后可获取思考深度选项。应用后先使用原生默认值。' : '此模型不支持设置思考深度。' },
     { tag: 'markdown', content: session.config.assistantSnapshot
       ? '仅修改当前助手对话。应用后从下一轮生效，助手身份、记忆和历史上下文保留。'
       : '仅修改当前对话。应用后从下一轮生效，保留历史上下文。' },

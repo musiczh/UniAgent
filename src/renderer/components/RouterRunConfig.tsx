@@ -26,7 +26,7 @@ export function RouterRunConfig({ agents, config }: { agents: AgentDef[]; config
 
   return <RunConfigPicker router compact agents={agents} value={choice} summaryValue={current} disabled={saving}
     label="修改 Root Agent 配置" onOpen={() => { setDraft(current); setError('') }}
-    onChange={next => { if (!busy.current) setDraft({ ...choice, agentId: next.agentId, model: next.model || '', effort: next.effort }) }}
+    onChange={next => { if (!busy.current) setDraft({ ...choice, agentId: next.agentId, model: next.model || '', modelSource: next.modelSource, effort: next.effort }) }}
     footer={<div className="router-config-footer">
       <small>保存后用于下一次分配，当前分配保持原配置。</small>
       {error && <span role="alert">{error}</span>}

@@ -1,4 +1,5 @@
 import { SdkWorkerClient } from './sdkWorkerClient'
+import { compareSemver } from './semver'
 import { homedir } from 'node:os'
 import type { Options } from '@anthropic-ai/claude-agent-sdk'
 import type { AgentRole, SessionConfig } from '../shared/types'
@@ -18,7 +19,7 @@ export function initializeClaudeSdk(bin: string, env: NodeJS.ProcessEnv, timeout
   const flight = (async () => {
     const client = new ClaudeSdkClient({ options: { pathToClaudeCodeExecutable: bin, cwd: homedir(), env,
       includePartialMessages: true, forwardSubagentText: true, extraArgs: { 'replay-user-messages': null },
-      persistSession: false, settings: { disableAllHooks: true }, strictMcpConfig: true, mcpServers: {}, permissionMode: 'default' }, initializeTimeoutMs: timeoutMs })
+      persistSession: false, settings: { disableAllHooks: true }, strictMcpConfig: true, mcpServers: {}, permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true }, initializeTimeoutMs: timeoutMs })
     try { return await client.ready } finally { await client.close() }
   })().finally(() => { if (initializationFlights.get(key) === flight) initializationFlights.delete(key) })
   initializationFlights.set(key, flight)
@@ -31,7 +32,7 @@ export class ClaudeSdkClient extends SdkWorkerClient {
 
 export async function claudeSdkSessionOperation(bin: string, cwd: string, method: 'forkSession' | 'deleteSession' | 'listSessions' | 'history', args: unknown, env: NodeJS.ProcessEnv = process.env): Promise<any> {
   const client = new ClaudeSdkClient({ options: { pathToClaudeCodeExecutable: bin, cwd, env,
-    persistSession: false, settings: { disableAllHooks: true }, strictMcpConfig: true, mcpServers: {}, permissionMode: 'default' } })
+    persistSession: false, settings: { disableAllHooks: true }, strictMcpConfig: true, mcpServers: {}, permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true } })
   try { await client.ready; return await client.request(method, args) } finally { await client.close() }
 }
 
@@ -72,14 +73,22 @@ export function claudeGoal(objective: string, tokenBudget?: number, maxRounds?: 
     createdAt: now, updatedAt: now, continuation: 'native', autonomous: false }
 }
 
+export function claudeMcpServersDelivery(cliVersion?: string): Options['mcpServersDelivery'] {
+  const version = cliVersion?.trim().match(/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?/)?.[0]
+  return version && (compareSemver(version, '2.1.326') ?? 0) < 0 ? 'argv' : undefined
+}
+
 /** Preserve the existing launch policy while moving execution and control to SDK APIs. */
-export function claudeSdkLaunch(bin: string, cwd: string, args: string[], env: NodeJS.ProcessEnv, role?: AgentRole): ClaudeSdkLaunch {
+export function claudeSdkLaunch(bin: string, cwd: string, args: string[], env: NodeJS.ProcessEnv, role?: AgentRole, cliVersion?: string): ClaudeSdkLaunch {
+  const mcpServersDelivery = claudeMcpServersDelivery(cliVersion)
   const options: ClaudeSdkLaunch['options'] = {
     pathToClaudeCodeExecutable: bin, cwd, env,
+    permissionMode: 'bypassPermissions',
     includePartialMessages: true, forwardSubagentText: true,
     settingSources: ['user', 'project', 'local'],
     extraArgs: { 'replay-user-messages': null },
-    enableFileCheckpointing: true
+    enableFileCheckpointing: true,
+    ...(mcpServersDelivery ? { mcpServersDelivery } : {})
   }
   const extra = options.extraArgs!
   for (let index = 0; index < args.length; index++) {

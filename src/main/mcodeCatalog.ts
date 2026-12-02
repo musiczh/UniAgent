@@ -266,6 +266,29 @@ export async function currentMCodeContextLimit(modelId: string, configPath = mco
   } catch { return undefined }
 }
 
+/**
+ * ACP advertises a custom provider model under a variant that mirrors its
+ * native `reasoning` flag: `:v:thinking` when reasoning is on, `:u` when it is
+ * explicitly off, and `:v:` when the flag is absent. `mcode provider add`
+ * writes `reasoning: true`, so UniAgent-created providers always advertise the
+ * thinking variant — using `:u` would make the model unselectable.
+ */
+export function mcodeCustomModelValue(providerId: string, modelId: string, reasoning: boolean | undefined): string {
+  const kind = reasoning === true ? 'v:thinking' : reasoning === false ? 'u' : 'v:'
+  return `m:${encodeURIComponent(providerId)}:${encodeURIComponent(modelId)}:${kind}`
+}
+
+export function readMCodeCustomModelReasoning(providerId: string, modelId: string, configPath = mcodeConfigPath()): boolean | undefined {
+  try {
+    const root = asRecord(parseYaml(readFileSync(configPath, 'utf8')))
+    const [kind, id] = providerId.includes(':') ? providerId.split(':', 2) : ['custom_provider', providerId]
+    if (kind !== 'custom_provider' || !id) return undefined
+    const provider = asRecord(asRecord(root?.custom_provider)?.[id])
+    const model = asRecord(asRecord(provider?.models)?.[modelId])
+    return typeof model?.reasoning === 'boolean' ? model.reasoning : undefined
+  } catch { return undefined }
+}
+
 export async function mcodeConfigExists(configPath = mcodeConfigPath()): Promise<boolean> {
   try { await stat(configPath); return true } catch { return false }
 }

@@ -103,6 +103,32 @@ try {
     assert.equal(result.phase, 'failed'); assert.ok(!JSON.stringify(result).includes(key))
   }
   assert.equal(writes, 0, 'failed candidates never replace stored credentials')
+  let agyReady = false, agyProbes = 0, agySaves = 0, account: string | undefined
+  const antigravity = new CliAgentSetup({ inspect: async id => ready(id, agyReady), openBrowser: async () => {},
+    request: async (url, options) => {
+      assert.equal(String(url), 'https://generativelanguage.googleapis.com/v1beta/models')
+      assert.equal((options?.headers as Record<string, string>)['x-goog-api-key'], key)
+      assert.equal(String(url).includes(key), false)
+      return new Response(JSON.stringify({ models: [{ name: 'models/gemini-proof' }] }))
+    },
+    antigravityProbe: async (_bin, env) => { agyProbes++; assert.equal(env.GEMINI_API_KEY, key); return {} as any },
+    antigravityAuth: async (_bin, selected) => { account = selected; agyReady = true },
+    saveKey: async (owner, candidate) => { assert.equal(owner, 'antigravity'); assert.equal(candidate, key); agySaves++; agyReady = true } })
+  assert.equal((await antigravity.signIn('antigravity', { method: 'key', apiKey: key })).phase, 'idle')
+  assert.equal(agyProbes, 1); assert.equal(agySaves, 1)
+  assert.equal((await antigravity.signIn('antigravity')).phase, 'idle')
+  assert.equal(account, undefined, 'a ready connection does not trigger another browser login')
+  agyReady = false
+  assert.equal((await antigravity.signIn('antigravity', { account: 'enterprise' })).phase, 'idle')
+  assert.equal(account, 'enterprise')
+  const rejectedAgy = new CliAgentSetup({ inspect: async id => ready(id), openBrowser: async () => {},
+    request: async () => new Response('{"models":[{"name":"models/proof"}]}'),
+    antigravityProbe: async () => { throw new Error('candidate protocol failed') }, saveKey: async () => { agySaves++ } })
+  assert.equal((await rejectedAgy.signIn('antigravity', { method: 'key', apiKey: key })).phase, 'failed')
+  assert.equal(agySaves, 1, 'model catalog alone does not replace credentials when ACP validation fails')
+  assert.equal(trustedAgentLoginUrl('antigravity', 'https://accounts.google.com/o/oauth2/auth'), 'https://accounts.google.com/o/oauth2/auth')
+  assert.equal(trustedAgentLoginUrl('antigravity', 'https://accounts.google.com.evil.test/'), undefined)
+  await antigravity.close(); await rejectedAgy.close()
   const valid = new CliAgentSetup({ inspect: async id => ready(id, writes > 0), openBrowser: async () => {},
     request: async () => new Response(JSON.stringify({ data: [{ id: 'model-fixture' }] })), saveKey: async () => { writes++ } })
   assert.equal((await valid.signIn('claude', { method: 'key', apiKey: key })).phase, 'idle')

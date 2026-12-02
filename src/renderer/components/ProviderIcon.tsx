@@ -12,6 +12,6 @@ const ARK_ICON = 'data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMjQiIGhlaWdodD0iMjQi
 export function ProviderIcon({ id, size = 24 }: { id: CodexSourceId | 'ark-coding-plan'; size?: number }): JSX.Element {
   const icon = id === 'ark-coding-plan' ? ARK_ICON : id === 'glm' ? GLM_ICON : id === 'mimo' ? MIMO_ICON : undefined
   return icon
-    ? <img src={icon} width={size} height={size} alt="" aria-hidden style={{ borderRadius: 6 }} />
+    ? <img src={icon} width={size} height={size} alt="" aria-hidden style={{ borderRadius: Math.min(6, Math.round(size * 0.25)) }} />
     : <AgentIcon agentId={id} size={size} />
 }

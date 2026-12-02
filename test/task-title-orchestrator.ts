@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { Orchestrator } from '../src/main/orchestrator'
+import { buildDurableQueueItem, Orchestrator } from '../src/main/orchestrator'
 import { SessionStore } from '../src/main/sessionStore'
 import { AppServerRunner } from '../src/main/appServerAdapter'
 import { TaskMetadataStore } from '../src/main/taskMetadataStore'
@@ -53,7 +53,7 @@ try {
   emit('turn_completed', { turnId: 'first' })
   await until(() => generated === 1)
   const before = { updatedAt: session.updatedAt, title: session.title, nativeId: session.nativeSessionId, config: structuredClone(session.config), taskState: structuredClone(session.taskState) }
-  resolveTitle('{"title":"修复任务图片漏显","description":"任务描述夹具","needsClarification":false}')
+  resolveTitle('{"title":"修复任务图片漏显","description":"任务描述夹具"}')
   await until(() => session.taskMetadata?.title === '修复任务图片漏显')
   assert.equal(session.title, before.title)
   assert.equal(session.updatedAt, before.updatedAt)
@@ -67,6 +67,46 @@ try {
   await titles.store.flush()
   await new Promise(resolve => setTimeout(resolve, 10))
   assert.equal(generated, 1, 'stable title does not rename on continuation')
+  for (const protocol of [false, true]) {
+    const promoted = { id: `promoted-${protocol}`, title: '接入方案路径', status: 'running', createdAt: 1,
+      config: { agentId: 'codex', workdir: root } } as any
+    const internal = host as any
+    internal.sessions.set(promoted.id, promoted)
+    internal.events.set(promoted.id, [])
+    internal.seqRefs.set(promoted.id, { n: 0 })
+    titles.store.initialize(promoted, false)
+    let acknowledge!: (receipt?: any) => void, rejectSteer!: (error: Error) => void
+    const runner = { steer: () => new Promise((resolve, reject) => { acknowledge = resolve; rejectSteer = reject }),
+      isRunning: () => true, interrupt() {}, dispose() {}, removeAllListeners() {} }
+    agent.capabilities.steer = true
+    const runners = protocol ? internal.protocolRunners : internal.streamers
+    runners.set(promoted.id, runner)
+    const record = (type: UAEvent['type'], payload: any) => internal.record(promoted.id, { type, payload })
+    record('user_message', { text: '根据方案接入 Antigravity' })
+    host.emit('taskInputAccepted', promoted.id)
+    const item = buildDurableQueueItem('加速')
+    internal.commitQueue(promoted, [item])
+    host.promoteQueueItem(promoted.id, item.id)
+    assert.equal(accepted.at(-1), '根据方案接入 Antigravity', 'unconfirmed steer cannot accept the queued input')
+    if (!protocol) record('agent_message', { id: 'early-reply', text: '我会读取 Antigravity 接入方案。' })
+    acknowledge({ appendedToTurn: true })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(accepted.at(-1), '加速', 'queue promotion must emit title input acceptance')
+    if (protocol) record('agent_message', { id: 'reply', text: '我会读取 Antigravity 接入方案。' })
+    await until(() => generated === 2 + Number(protocol))
+    resolveTitle('{"title":"接入 Antigravity","description":"根据实际协议接入 Antigravity。"}')
+    await until(() => promoted.taskMetadata?.title === '接入 Antigravity')
+    assert.ok(titles.store.current(promoted).seed?.primaryIntent.includes('根据方案接入 Antigravity'), 'steer retains the original goal')
+    assert.equal(host.getQueue(promoted.id).length, 0)
+    const failed = buildDurableQueueItem('不应命名的失败插话')
+    internal.commitQueue(promoted, [failed])
+    const acceptedCount = accepted.length
+    host.promoteQueueItem(promoted.id, failed.id)
+    rejectSteer(new Error('fixture rejected delivery'))
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(accepted.length, acceptedCount, 'failed steer cannot publish acceptance or reseed the title')
+    runners.delete(promoted.id)
+  }
   console.log('PASS task title through actual Orchestrator, first output gate, queue dispatch and activity/model/native/lifecycle preservation')
 } finally {
   await titles.close()

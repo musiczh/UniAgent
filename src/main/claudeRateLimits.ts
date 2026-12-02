@@ -1,3 +1,6 @@
+import { readFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import type { CodexRateLimits, CodexRateWindow } from '../shared/types'
 
 /**
@@ -33,4 +36,18 @@ export function rememberClaudeRateLimits(snapshot: CodexRateLimits): CodexRateLi
 
 export function getClaudeRateLimits(): CodexRateLimits | null {
   return latest
+}
+
+/** Only the two subscription metadata values are extracted from Claude's config. */
+export async function readClaudePlanType(path = join(homedir(), '.claude.json')): Promise<string | undefined> {
+  try {
+    const source = await readFile(path, 'utf8')
+    const account = /"oauthAccount"\s*:\s*\{((?:"(?:\\.|[^"\\])*"|[^"{}])*)\}/.exec(source)?.[1]
+    if (!account) return undefined
+    const type = /"organizationType"\s*:\s*"([a-z0-9_]*)"/i.exec(account)?.[1]?.toLowerCase()
+    const tier = /"organizationRateLimitTier"\s*:\s*"([a-z0-9_]*)"/i.exec(account)?.[1]?.toLowerCase()
+    if ([type, tier].some(value => value && /(?:^|_)(?:claude_)?max_?20x$|^rate_limit_tier_20x$/.test(value))) return 'claude_max_20x'
+    if ([type, tier].some(value => value && /(?:^|_)(?:claude_)?max_?5x$|^rate_limit_tier_5x$/.test(value))) return 'claude_max_5x'
+    return type === 'claude_pro' ? 'claude_pro' : undefined
+  } catch { return undefined }
 }

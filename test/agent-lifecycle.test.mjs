@@ -800,7 +800,8 @@ test('an earlier full refresh cannot overwrite an agent whose executable is bein
 
 test('whitelist matches real CLIs and Codex checks npm without invoking its updater', async () => {
   const whitelist = lifecycleCommandWhitelist()
-  assert.deepEqual(Object.keys(whitelist).sort(), ['claude', 'codex', 'deepseek', 'grok', 'kimi', 'mcode', 'qoder', 'traex'])
+  assert.deepEqual(Object.keys(whitelist).sort(), ['antigravity', 'claude', 'codex', 'deepseek', 'grok', 'kimi', 'mcode', 'qoder', 'traex'])
+  assert.deepEqual(whitelist.antigravity.update.args, ['update'])
   assert.deepEqual(whitelist.qoder.checkUpdate.args, ['update', '--check'])
   assert.deepEqual(whitelist.qoder.update.args, ['update'])
   assert.deepEqual(whitelist.codex.auth.args, ['login', 'status'])
@@ -1003,6 +1004,8 @@ test('app settings are versioned and expose complete application defaults', () =
     const store = new AppSettingsStore(dir)
     assert.deepEqual(store.get(), {
       schemaVersion: 1,
+      permissionDefaultsVersion: 1,
+      planQuota: { usdToCnyRate: 7.2, planOverrides: {} },
       autoUpdateAgentsOnLaunch: false,
       autoUpdateAgentsWhenIdle: false,
       autoCheckUpdate: true,

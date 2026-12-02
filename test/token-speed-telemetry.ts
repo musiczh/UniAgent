@@ -131,7 +131,7 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
   const response=await fetch(endpoint,{method:'POST',body:JSON.stringify(batch)});
   send({id:message.id,result:{status:response.status}});
  }else if(message.type==='control_request'){
-  send({type:'control_response',response:{subtype:'success',request_id:message.request_id,response:{commands:[],models:[]}}});
+  send({type:'control_response',response:{subtype:'success',request_id:message.request_id,response:{commands:[],models:[],mcp_servers_applied:true}}});
  }else if(message.type==='user'){
   send({type:'system',subtype:'init',session_id:'claude-main'});
   const response=await fetch(endpoint,{method:'POST',body:JSON.stringify(claude)});

@@ -71,7 +71,7 @@ assert.match(eventStream, /上下文压缩中…/)
 assert.match(eventStream, /上下文压缩完成/)
 assert.match(
   eventStream,
-  /previousTurn\?\.done && \(ev\.type === 'context_compaction' \|\| ev\.type === 'model_switch'\)/,
+  /previousTurn\?\.done && \(ev\.type === 'context_compaction' \|\| ev\.type === 'model_switch' \|\| startsAutonomousTurn\)/,
   'idle manual compaction must start a visible synthetic turn after turn_completed'
 )
 assert.match(styles, /\.context-compaction\s*\{[\s\S]*?white-space:\s*nowrap;/)

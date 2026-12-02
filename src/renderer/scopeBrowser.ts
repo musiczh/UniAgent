@@ -2,7 +2,7 @@ import type { Project, Session } from '@shared/types'
 import { isToolSession } from '@shared/types'
 import type { Requirement } from '@shared/requirementTypes'
 import type { SessionActivityStatus } from '@shared/sessionStatus'
-import { isSessionBusy } from '@shared/sessionStatus'
+import { hasAutoResumablePendingQueue, isSessionBusy } from '@shared/sessionStatus'
 import { TASK_EXECUTION_LABELS } from '@shared/task'
 import { taskHasEndedRound } from '@shared/taskLifecycle'
 
@@ -25,6 +25,7 @@ export function browserTaskStatus(session: Session, activity?: SessionActivitySt
   if (session.taskState?.error) return '状态待确认'
   if (session.taskState?.decisionHint?.count) return '需处理'
   if (session.taskState?.awaitingAcceptance) return '待验收'
+  if (session.taskState?.phase === 'verifying') return '待验证'
   if (session.taskState?.phase === 'standby') return '待推进'
   if (session.readOnly) return '只读记录'
   if (session.taskRegistration?.delivery === 'unknown') return '交付待确认'
@@ -48,8 +49,9 @@ export function browserAttention(sessions: Session[], requirements: Requirement[
     if (session.archived || session.config.managedPurpose || isToolSession(session)) continue
     const waiting = !!pending[session.id] || session.status === 'awaiting-approval' || !!session.taskState?.awaitingAcceptance || !!session.taskState?.error || !!session.taskState?.decisionHint?.count
     if (!waiting && !unread[session.id]) continue
-    const space = requirementsEnabled && session.config.requirementId ? owners.get(session.config.requirementId) : session.config.projectId
-    const keys = isAssistantConversation(session) ? ['assistant'] : [space && 'space:' + space, requirementsEnabled && session.config.requirementId && 'requirement:' + session.config.requirementId].filter(Boolean) as string[]
+    const requirementId = requirementsEnabled && session.config.requirementId ? session.config.requirementId : undefined
+    // 需求任务的提醒只落在需求行：项目行只统计项目直属任务，避免已结束的需求任务在项目右侧再显示一次数字。
+    const keys = isAssistantConversation(session) ? ['assistant'] : requirementId ? (owners.has(requirementId) ? ['requirement:' + requirementId] : []) : session.config.projectId ? ['space:' + session.config.projectId] : []
     for (const key of keys) {
       const count = result.get(key) || { waiting: 0, unread: 0 }
       if (waiting) count.waiting++; else count.unread++
@@ -98,9 +100,9 @@ export function browserRequirementTaskCounts(sessions: Session[], status: Record
     if (!requirementId || session.archived || session.status === 'archived' || session.taskState?.phase === 'archived' || session.config.managedPurpose || isToolSession(session) || isAssistantConversation(session)) continue
     const activity = status[session.id] || session.status
     const recovering = !!session.recovery && session.recovery.phase !== 'stopped'
-    const running = activity !== 'awaiting-approval' && (isSessionBusy(activity) || recovering || !!session.pendingQueue?.some(item => item.state === 'pending'))
+    const running = activity !== 'awaiting-approval' && (isSessionBusy(activity) || recovering || hasAutoResumablePendingQueue(session, activity))
     const waiting = !!unread[session.id] && !!taskAttentionLabel(session, activity, !!pending[session.id])
-    const acceptance = unread[session.id] === 'main' && !running && !waiting && session.taskState?.phase !== 'standby' &&
+    const acceptance = unread[session.id] === 'main' && !running && !waiting && session.taskState?.phase !== 'standby' && session.taskState?.phase !== 'verifying' &&
       (!!session.taskState?.awaitingAcceptance || taskHasEndedRound({ ...session, status: activity as Session['status'] }))
     const progress = !waiting && !acceptance && !!unread[session.id]
     if (!running && !waiting && !acceptance && !progress) continue

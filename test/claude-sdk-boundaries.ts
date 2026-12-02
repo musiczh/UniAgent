@@ -18,13 +18,35 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
  const v=JSON.parse(line);fs.appendFileSync(${JSON.stringify(wire)},line+'\\n');
  if(v.type==='control_request'){
   if(v.request.subtype==='interrupt'&&goalWait)result(goalWait,{subtype:'error_during_execution',is_error:true,errors:['interrupted']});
-  send({type:'control_response',response:{subtype:'success',request_id:v.request_id,response:{commands:[{name:'goal',builtin:true},{name:'code-review',builtin:true}],models:[]}}});return;
+  send({type:'control_response',response:{subtype:'success',request_id:v.request_id,response:{commands:[{name:'goal',builtin:true},{name:'code-review',builtin:true}],models:[],mcp_servers_applied:true}}});return;
  }
  if(v.type==='control_response' && v.response.request_id==='elicit'){result(active,{result:JSON.stringify(v.response.response)});return;}
  if(v.type!=='user')return;
  send({...v,isReplay:true,session_id:'boundary-native'});
  const text=Array.isArray(v.message.content)?v.message.content.filter(block=>block.type==='text').at(-1)?.text:v.message.content;
  if(text==='wait'){waiting=v.uuid;return;}
+ if(text==='start overlapping notification'){
+  result(v.uuid);
+  send({type:'system',subtype:'init',session_id:'boundary-native',model:'fixture'});
+  send({type:'assistant',message:{id:'overlap',content:[{type:'text',text:'后台结果'}]}});
+  return;
+ }
+ if(text==='next user input'){
+  result(undefined,{result:'后台结果'});
+  send({type:'system',subtype:'init',session_id:'boundary-native',model:'fixture'});
+  send({type:'assistant',user_message_uuid:v.uuid,message:{id:'next',stop_reason:'end_turn',content:[{type:'text',text:'新问题的答复'}]}});
+  result(v.uuid);return;
+ }
+ if(text==='background task'){
+  const init={type:'system',subtype:'init',session_id:'boundary-native',model:'fixture'};
+  send(init);
+  send({type:'assistant',message:{id:'main-message',stop_reason:'end_turn',content:[{type:'text',text:'主要回复'}]}});
+  result(v.uuid);
+  send({type:'system',subtype:'task_notification',task_id:'late-task',status:'stopped',summary:'Background command stopped'});
+  send(init);
+  send({type:'assistant',message:{id:'late-message',content:[{type:'text',text:'后台命令已停止。'}]}});
+  result('late-notification',{result:'后台命令已停止。'});return;
+ }
  if(text==='steer'){
   result('unrelated-background');result(waiting,{queued_turn_count:1});setTimeout(()=>result(v.uuid),40);return;
  }
@@ -66,6 +88,28 @@ try {
   await done
   assert.equal(doneCount,1)
   assert.equal(events.filter(event=>event.payload.kind==='usage').length,2,'unrelated result must not charge the active turn')
+
+  done=once(runner,'done')
+  runner.start(agent,config,'background task')
+  await done
+  await until(()=>events.some(event=>event.type==='agent_message' && event.payload.phase==='final_answer' && event.payload.text==='后台命令已停止。'))
+  const completion = events.findLastIndex(event=>event.type==='turn_completed')
+  const lateEvents = events.slice(completion + 1)
+  assert.ok(events.slice(0,completion).some(event=>event.payload.text==='主要回复' && event.payload.phase==='final_answer' && !event.payload.postCompletion))
+  assert.ok(lateEvents.some(event=>event.type==='subagent'), 'retain the background task status')
+  assert.ok(!lateEvents.some(event=>event.type==='turn_started'), 'idle SDK init must not open another turn for a background notification')
+  assert.equal(lateEvents.findLast(event=>event.type==='agent_message')?.payload.postCompletion,true)
+
+  done=once(runner,'done')
+  runner.start(agent,config,'start overlapping notification')
+  await done
+  await until(()=>events.some(event=>event.payload.text==='后台结果'))
+  done=once(runner,'done')
+  runner.start(agent,config,'next user input')
+  await done
+  const finals = events.filter(event=>event.payload.phase==='final_answer').slice(-2)
+  assert.deepEqual(finals.map(event=>[event.payload.text,!!event.payload.postCompletion]),[['后台结果',true],['新问题的答复',false]],
+    'a delayed background result belongs to the supplement and cannot complete the next user turn')
 
   done=once(runner,'done')
   const approval=once(runner,'event').catch(()=>{})

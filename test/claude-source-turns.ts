@@ -24,7 +24,7 @@ const send=value=>process.stdout.write(JSON.stringify(value)+'\\n');
 require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
  const input=JSON.parse(line);if(input.type==='control_request'){send({type:'control_response',response:{subtype:'success',request_id:input.request_id,response:{commands:[],models:[]}}});return}if(input.type!=='user')return;
  fs.writeFileSync('capture.json',JSON.stringify({...capture,input:input.message.content}));
- const mode=typeof input.message.content==='string'?input.message.content:input.message.content.filter(block=>block.type==='text').at(-1).text;
+ const mode=(typeof input.message.content==='string'?input.message.content:(input.message.content||[]).filter(block=>block?.type==='text').map(part=>part.text||'').filter(Boolean).at(-1)||'').trim().split('\\n').at(-1).trim();
  send({type:'system',subtype:'init',session_id:'fixture-session',model:'k3'});
  if(mode==='wait')return;
  if(mode.startsWith('retry-')){const status=Number(mode.slice(6));send({type:'system',subtype:'api_retry',attempt:1,max_retries:10,retry_delay_ms:10000,error_status:status,error:'authentication_failed'});if([401,402,403].includes(status))return;}
@@ -57,9 +57,12 @@ try {
     assert.equal(quotaEvents, 0)
     assert.ok(!JSON.stringify(events).includes(connection.apiKey))
     if (prompt === 'fail') assert.ok(events.some(event => event.type === 'error' && event.payload.message === '[API Key]'), JSON.stringify(events.filter(event => event.type === 'error')))
-    const usage = events.find(event => event.payload.kind === 'usage')?.payload.usage
+    const usageEvent = events.find(event => event.payload.kind === 'usage')
+    const usage = usageEvent?.payload.usage
     assert.equal(usage.inputTokens, 10); assert.equal(usage.outputTokens, 2)
-    assert.equal(usage.contextWindow, undefined); assert.equal(usage.cost, null)
+    assert.equal(usage.contextWindow, undefined)
+    assert.equal(usageEvent?.payload.cost, undefined, 'third-party Claude turns must ignore Claude CLI total_cost_usd')
+    assert.ok(Math.abs(usage.cost - 0.00006) < 1e-12, `expected Kimi K3 cost 0.00006, got ${usage.cost}`)
     const capture = JSON.parse(await readFile(join(directory, 'capture.json'), 'utf8'))
     assert.deepEqual(capture.input, [
       { type: 'text', text: '<uniagent_channel_context>\n当前消息通道：UniAgent App\n</uniagent_channel_context>' },

@@ -17,7 +17,7 @@ export function kimiConnectionStatus(auth: any, rows: any[]): 'needs-auth' | 'ne
   return auth.models_ready === true && rows.length > 0 ? 'ready' : 'needs-config'
 }
 export function kimiWebContract(rows: any[], status: any = {}, config?: SessionConfig): SessionAgentContract {
-  const permission = status.permission === undefined ? config?.permissionMode || 'ask'
+  const permission = status.permission === undefined ? config?.permissionMode || 'unattended'
     : (Object.keys(KIMI_PERMISSION_VALUES) as Array<keyof typeof KIMI_PERMISSION_VALUES>).find(mode => KIMI_PERMISSION_VALUES[mode] === status.permission)
   if (!permission) throw new Error('Kimi 返回了不支持的权限模式，无法确认当前权限。')
   const models = rows.filter(row => typeof row.model === 'string').map(row => ({

@@ -37,9 +37,9 @@ try {
 
   const unsupported = client.request('thread/items/list', {})
   ;(client as any).onMessage({
-    jsonrpc: '2.0', id: 5, error: { code: -32601, message: 'thread/items/list is not supported yet' }
+    jsonrpc: '2.0', id: 5, error: { code: -32601, message: 'thread/items/list is not supported yet', data: { type: 'unsupported' } }
   })
-  await assert.rejects(unsupported, { code: -32601, message: 'thread/items/list is not supported yet' })
+  await assert.rejects(unsupported, { code: -32601, message: 'thread/items/list is not supported yet', data: { type: 'unsupported' } })
 
   const sequencedClient = new AppServerRpcClient({
     bin: process.execPath,

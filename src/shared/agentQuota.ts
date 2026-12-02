@@ -4,6 +4,21 @@ import type { ZCodeModelService } from './zcode'
 
 export interface AgentQuotaSnapshot extends CodexSourceQuota {
   agentId: string
+  providerId?: string
+}
+
+export const AGENT_QUOTA_ADAPTERS: ReadonlySet<AgentDef['adapter']> = new Set([
+  'antigravity', 'codex', 'traex', 'claude', 'qoder', 'kimi', 'deepseek', 'grok', 'zcode', 'stepcode'
+])
+
+export function supportsAgentQuota(adapter: AgentDef['adapter']): boolean {
+  return AGENT_QUOTA_ADAPTERS.has(adapter)
+}
+
+export interface AgentQuotaUpdate {
+  agentId: string
+  providerId?: string
+  quota: AgentQuotaSnapshot | null
 }
 
 /** 无有效百分比时，在浏览器中查看厂商额度。 */
@@ -80,6 +95,13 @@ export function agentQuotaConsole(agent: AgentDef, mcodeRegion = agent.mcode?.re
         : zcodeService === 'bigmodel-api' ? 'https://bigmodel.cn/finance/overview'
           : 'https://www.bigmodel.cn/coding-plan/personal/usage'
       break
+    case 'stepcode': {
+      // The console follows the region, and the page follows the access mode:
+      // a Coding Plan lives on the plan page, a pay-as-you-go key on the key page.
+      const host = agent.stepcode?.region === 'global' ? 'https://platform.stepfun.ai' : 'https://platform.stepfun.com'
+      url = `${host}${agent.stepcode?.accessMode === 'platform' ? '/interface-key' : '/step-plan'}`
+      break
+    }
     default: return null
   }
   return { label: '控制台', ariaLabel: `打开 ${agent.name} 控制台查看额度`, url }

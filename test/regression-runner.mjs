@@ -45,6 +45,17 @@ try {
   assert.equal(invalid[0].status, 'failed', 'runner failures still produce a case result')
   const interrupt = await runCase(entry('signal', 'process.kill(process.ppid, "SIGTERM"); setInterval(() => {}, 1000)'), options)
   assert.equal(interrupt.status, 'cancelled', 'standalone/setup signal follows cleanup instead of abandoning its child')
+  const eperm = await runCase(entry('cleanup-eperm', 'console.log("ok")'), {
+    ...options,
+    kill: (pid, sig) => {
+      if (pid < 0 && sig === 'SIGKILL') throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' })
+      return process.kill(pid, sig)
+    }
+  })
+  assert.equal(eperm.status, 'passed')
+  assert.equal(eperm.code, 0)
+  assert.match(eperm.cleanupWarning || '', /unconfirmed process-group cleanup.*EPERM/)
+  assert.ok(readFileSync(eperm.log, 'utf8').includes('[cleanup] unconfirmed process-group cleanup'))
 
   const budget = await runSuite([
     entry('budget', 'setInterval(() => {}, 1000)'), entry('unstarted', '')

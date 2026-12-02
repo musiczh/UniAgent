@@ -31,7 +31,10 @@ class RecordingTransport extends EventEmitter {
   async start() {}
   async request(method, params) {
     this.calls.push({ method, params })
-    return this.handler(method, params)
+    const result = await this.handler(method, params)
+    return (method === 'thread/start' || method === 'thread/resume') && result.thread
+      ? { model: params.model, modelProvider: params.modelProvider, ...result }
+      : result
   }
   notify() {}
   respond() {}

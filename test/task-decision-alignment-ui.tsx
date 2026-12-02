@@ -26,7 +26,7 @@ for (const size of [{ width: 1800, height: 1000 }, { width: 1360, height: 900 },
         inputRevision:'input',turnRevision:'turn',busy:false,pendingDecisions:0};
       window.uniagent=new Proxy({getTaskState:async()=>structuredClone(snapshot),getTaskDecisions:async()=>[],listPresets:async()=>[],
         decideTask:async(id,input)=>{calls.push({id,input});await new Promise(resolve=>finishDecision=resolve);
-          snapshot.record.phase=input.disposition==='archive'?'archived':'standby';snapshot.record.version++;return structuredClone(snapshot)}},
+          snapshot.record.phase=input.disposition==='archive'?'archived':input.disposition;snapshot.record.version++;return structuredClone(snapshot)}},
         {get:(t,k)=>k in t?t[k]:String(k).startsWith('on')?()=>()=>{}:async()=>null});
       const capabilities={agentId:'codex',workdir:'/fixture',source:'native',candidates:[],errors:[],actions:{goal:false,review:false,plan:null}};
       const host=document.body.appendChild(document.createElement('div'));
@@ -63,6 +63,7 @@ for (const size of [{ width: 1800, height: 1000 }, { width: 1360, height: 900 },
       const completed=measure();
       f.rerender();await tick();const sameComposer=f.host.querySelector('.composer-wrap')===composer;
       f.setPhase('standby');await wait(()=>f.host.querySelector('.task-standby'));const standby=measure();
+      f.setPhase('verifying');await wait(()=>f.host.querySelector('.task-standby')?.textContent.includes('待验证'));const verifying=measure();
       f.setPhase('error');await wait(()=>f.host.querySelector('.task-decision-actions button')?.textContent==='关闭任务');const error=measure();
       f.setPhase('active');await wait(()=>f.host.querySelector('.task-decision-actions button')?.textContent==='暂存');
       f.setDelivery(true);await tick();await tick();
@@ -87,14 +88,14 @@ for (const size of [{ width: 1800, height: 1000 }, { width: 1360, height: 900 },
       f.finishDecision();await wait(()=>f.host.textContent.includes('任务已归档'));
       const hiddenWhenArchived=!f.host.querySelector('.task-decision-actions');
       f.setPhase('active');await wait(()=>f.host.querySelector('.task-decision-actions button:not(:disabled)'));
-      return{completed,standby,error,longDelivery,materialsAbsent,manualEntryAbsent,noTaskTabs,
+      return{completed,standby,verifying,error,longDelivery,materialsAbsent,manualEntryAbsent,noTaskTabs,
         readOnlyDisabled,hiddenWhileBusy,pendingDisabled,noDuplicate,hiddenWhenArchived,calls:f.calls,
         noTimingActions,noFakeTimer,
         sameComposer,errors:f.errors,host:bounds(f.host)};
     })()`
   })
   assert.deepEqual(result.errors, [], 'no renderer errors at ' + size.width)
-  for (const phase of ['completed', 'standby', 'error', 'longDelivery']) {
+  for (const phase of ['completed', 'standby', 'verifying', 'error', 'longDelivery']) {
     const layout = result[phase]
     const label = phase + ' at ' + size.width + ': ' + JSON.stringify(layout)
     assert.equal(layout.sameBar, true, 'actions share the actual timer bar, ' + label)
@@ -111,16 +112,18 @@ for (const size of [{ width: 1800, height: 1000 }, { width: 1360, height: 900 },
   assert.equal(result.sameComposer, true)
   assert.equal(result.noTaskTabs, true)
   assert.ok(Math.abs((result.completed.timer.left + result.completed.actions.right) / 2 - (result.completed.composer.left + result.completed.composer.right) / 2) < 1, 'timer and actions are centered together')
-  assert.equal(result.completed.buttons.length, 2)
-  assert.equal(result.standby.buttons.length, 1, 'disabled standby action is hidden')
-  assert.equal(result.standby.buttons[0].disabled, false)
+  assert.equal(result.completed.buttons.length, 3)
+  assert.equal(result.standby.buttons.length, 2, 'standby shows verifying and archive actions')
+  assert.equal(result.standby.buttons.every((b: any) => !b.disabled), true)
+  assert.equal(result.verifying.buttons.length, 2, 'verifying shows standby and archive actions')
+  assert.equal(result.verifying.buttons.every((b: any) => !b.disabled), true)
   assert.equal(result.error.buttons.length, 1)
   assert.equal(result.readOnlyDisabled, true)
   assert.equal(result.hiddenWhileBusy, true)
   assert.equal(result.pendingDisabled, true)
   assert.equal(result.noDuplicate, true)
   assert.equal(result.hiddenWhenArchived, true)
-  assert.equal(result.noTimingActions, 2, 'missing timing must not remove the original decision operations')
+  assert.equal(result.noTimingActions, 3, 'missing timing must not remove the original decision operations')
   assert.equal(result.noFakeTimer, true)
   assert.deepEqual(result.calls.map(call=>[call.id,call.input.disposition]), [['alignment','standby'],['alignment','archive']])
   assert.ok(result.calls.every(call=>call.input.actionId && call.input.inputRevision==='input' && call.input.turnRevision==='turn'))

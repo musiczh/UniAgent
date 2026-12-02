@@ -79,7 +79,9 @@ try {
     assert.equal(distribution.isDistributionAgent(id), false)
     assert.equal(distribution.isDistributionAgent('custom', id), false)
   }
-  for (const id of ['codex', 'claude', 'grok', 'kimi', 'deepseek', 'mcode', 'zcode', 'qoder']) assert.equal(distribution.isDistributionAgent(id), true)
+  for (const id of ['codex', 'claude', 'grok', 'kimi', 'deepseek', 'mcode', 'zcode', 'qoder', 'stepcode', 'antigravity']) assert.equal(distribution.isDistributionAgent(id), true)
+  const readme = await readFile(join(first.destination, 'README.md'), 'utf8')
+  for (const name of ['Codex', 'Claude Code', 'Grok', 'Kimi Code', 'DeepSeek Harness', 'MiniMax Code', 'ZCode', 'Qoder', 'Step Code', 'Antigravity']) assert.ok(readme.includes(name))
   const cdp = await import(pathToFileURL(join(first.destination, 'test/cdp-fixture.mjs')))
   assert.equal(cdp.program, 'UniAgent Public')
   assert.equal(cdp.binary, 'release/mac-arm64/UniAgent Public.app/Contents/MacOS/UniAgent Public')
@@ -115,4 +117,8 @@ if(output){const name=JSON.parse(fs.readFileSync('package.json')).build.productN
   await assert.rejects(exportPublic({ sourceRoot, destination: sourceRoot }), /Unsafe export destination/)
   assert.equal(publicPackage({ version: '1.1.0', keywords: [], scripts: {}, build: {} }, '1.2.0').version, '1.2.0')
 } finally { await rm(root, { recursive: true, force: true }) }
+const publicOrchestrator = publicSource(await readFile(new URL('../src/main/orchestrator.ts', import.meta.url), 'utf8'), 'src/main/orchestrator.ts')
+assert.doesNotMatch(publicOrchestrator, /\b(?:loadNikaHistory|readNikaImage|assertNikaConfig|NikaRunner)\b/, 'public orchestrator must not retain stripped Nika runtime symbols')
+const publicAntigravity = publicSource(await readFile(new URL('../src/main/antigravityService.ts', import.meta.url), 'utf8'), 'src/main/antigravityService.ts')
+assert.doesNotMatch(publicAntigravity, /localModelDiagnostics/, 'public antigravity service must not import stripped localModelDiagnostics')
 console.log('Public source export: deterministic commits, private modules/history exclusion and fail-closed boundaries passed')

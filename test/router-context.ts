@@ -31,6 +31,13 @@ assert.ok(row.sources?.some(row => row.text.includes('原始方案讨论')), 'th
 assert.ok(row.recentChanges?.some(row => row.text.includes('尚需验证')))
 assert.ok(first.find(row => row.id === 'req')?.recentChanges?.length)
 await context.objects(); assert.equal(reads, 1, 'unchanged history is not rehydrated for each query')
+const teamLeader: Session = { ...task, id: 'team-leader', teamBinding: { teamProjectId: 'tp', memberId: 'leader', isLeader: true } }
+const teamMember: Session = { ...task, id: 'team-member', teamBinding: { teamProjectId: 'tp', memberId: 'member' } }
+const teamContext = new RouterContextService({ projects: () => [], requirements: async () => [], overview: async () => { throw Error('unused') },
+  sessions: () => [teamLeader, teamMember], events: async () => [], seed: () => undefined }, () => now)
+assert.equal((await teamContext.objects()).length, 0, 'RouterAgent never indexes team sessions, including the writable Leader')
+assert.equal(await teamContext.detail(teamLeader.id), undefined)
+assert.equal(await teamContext.detail(teamMember.id), undefined)
 const input: UAEvent = { sessionId: task.id, seq: 5, ts: now + 10, type: 'user_message', payload: { text: '继续验证原任务的配置冲突' } }
 events.push(input); context.observe(input)
 assert.match((await context.objects()).find(row => row.id === task.id)!.summary, /配置冲突/)

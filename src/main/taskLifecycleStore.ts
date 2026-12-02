@@ -36,7 +36,7 @@ export class TaskLifecycleStore {
         catch (error) { this.errors.set(session.id, new Error('任务业务记录无法读取，请保留数据并重试', { cause: error })) }
       }
       const record = this.records.get(session.id), revision = taskInputRevision(session)
-      if (record && (record.phase === 'standby' || record.delivery) && record.phase !== 'archived' && record.inputRevision !== revision) {
+      if (record && (record.phase === 'standby' || record.phase === 'verifying' || record.delivery) && record.phase !== 'archived' && record.inputRevision !== revision) {
         try {
           await this.change(session, 'input:' + revision, JSON.stringify(['input', revision]), value => {
             value.phase = 'active'; value.delivery = undefined; value.userDecision = undefined; value.inputRevision = revision
@@ -49,10 +49,10 @@ export class TaskLifecycleStore {
   }
   private parse(id: string, value: TaskLifecycleRecord): TaskLifecycleRecord {
     if (!value || value.formatVersion !== 1 || value.taskId !== id || !Number.isSafeInteger(value.version) || value.version < 0 ||
-      !['active','standby','archived'].includes(value.phase) || typeof value.inputRevision !== 'string' || !Array.isArray(value.reports) || !Array.isArray(value.history) || !Array.isArray(value.operations) ||
-      value.previousPhase !== undefined && !['active','standby'].includes(value.previousPhase) ||
+      !['active','standby','verifying','archived'].includes(value.phase) || typeof value.inputRevision !== 'string' || !Array.isArray(value.reports) || !Array.isArray(value.history) || !Array.isArray(value.operations) ||
+      value.previousPhase !== undefined && !['active','standby','verifying'].includes(value.previousPhase) ||
       value.decisionHint !== undefined && (!Number.isSafeInteger(value.decisionHint.count) || value.decisionHint.count < 0 || !['high','medium'].includes(value.decisionHint.priority)) ||
-      value.userDecision !== undefined && (!value.userDecision || typeof value.userDecision.actionId !== 'string' || typeof value.userDecision.inputRevision !== 'string' || typeof value.userDecision.turnRevision !== 'string' || !['standby','archive'].includes(value.userDecision.disposition)) ||
+      value.userDecision !== undefined && (!value.userDecision || typeof value.userDecision.actionId !== 'string' || typeof value.userDecision.inputRevision !== 'string' || typeof value.userDecision.turnRevision !== 'string' || !['standby','verifying','archive'].includes(value.userDecision.disposition)) ||
       value.history.some(event => !event || typeof event.id !== 'string' || typeof event.title !== 'string' || !Number.isFinite(event.ts)) ||
       value.operations.some(op => !op || typeof op.id !== 'string' || typeof op.fingerprint !== 'string')) throw new Error('任务业务记录格式错误')
     for (const report of [...value.reports, ...(value.delivery ? [value.delivery] : [])]) {

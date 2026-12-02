@@ -10,6 +10,7 @@ import type { AgentDef, HistoryForkPoint, SessionSummary, UAEvent, UASubAgent } 
 import { deriveSessionTitle, isCrossForkSourceAgent, isCrossForkTargetAgent } from '../shared/types'
 import { resolveAgentModel } from '../shared/agentChoices'
 import { isAsyncQuestion } from '../shared/interactionRequests'
+import { stripUniAgentInputContext } from '../shared/uniagentInputContext'
 import { diagnostics } from './diagnostics'
 import { historyModelEvidenceOf, normalizeServerModelNotification, restoredMaxMode } from './maxMode'
 import { ContextCompactionHistory } from './contextCompactionHistory'
@@ -28,6 +29,7 @@ import {
   listMCodeSessions,
   loadMCodeSessionEvents,
   loadGrokSessionEvents,
+  loadAntigravityACPEvents,
   loadKimiSessionEvents
 } from './acp/acpRunner'
 import { listKimiWebSessions as listKimiSessions } from './kimiHistory.ts'
@@ -38,6 +40,8 @@ import { updateClaudeTaskPlan } from './claudeTaskPlan'
 import { filesFromTurnChanges } from './turnFileChanges'
 import { loadDeepSeekHostHistory, listDeepSeekHostSessions } from './deepseekHostHistory.ts'
 import { mcodeRuntimeEnv } from './mcodeService.ts'
+import { listAntigravityHistory, loadAntigravitySessionEvents } from './antigravityHistory.ts'
+import { loadStepCodeSessionEvents } from './stepcode/history.ts'
 
 /**
  * History scanning + replay (Doc2 需求 3.2). Reads each CLI's native session
@@ -126,7 +130,15 @@ const KNOWN_CLAUDE_RECORDS = new Set([
   'queue-operation',
   'attachment',
   'last-prompt',
-  'file-history-snapshot'
+  'file-history-snapshot',
+  'cost-state',
+  'atis-latch',
+  'mode',
+  'api-request',
+  'api-request-blob',
+  'api-request-shape',
+  'tools-used',
+  'file-history-delta'
 ])
 // Claude message content block types we recognize.
 const KNOWN_CLAUDE_BLOCKS = new Set([
@@ -476,12 +488,12 @@ async function forEachHeadLine(
  */
 function rolloutUserText(o: any): string {
   if (o.type === 'event_msg' && o.payload?.type === 'user_message') {
-    const m = o.payload.message
-    if (typeof m === 'string' && m.trim() && !isSyntheticUserText(m)) return m.trim()
+    const m = typeof o.payload.message === 'string' ? stripUniAgentInputContext(o.payload.message) : ''
+    if (m.trim() && !isSyntheticUserText(m)) return m.trim()
     return ''
   }
   if (o.type === 'response_item' && o.payload?.type === 'message' && o.payload.role === 'user') {
-    const t = collectResponseText(o.payload.content)
+    const t = stripUniAgentInputContext(collectResponseText(o.payload.content))
     if (t && !isSyntheticUserText(t)) return t
     return ''
   }
@@ -491,7 +503,7 @@ function rolloutUserText(o: any): string {
     const items: any[] = p.items || p.added || p.messages || []
     for (const it of Array.isArray(items) ? items : []) {
       if (it?.role === 'user' || it?.type === 'message') {
-        const t = collectResponseText(it.content)
+        const t = stripUniAgentInputContext(collectResponseText(it.content))
         if (t && !isSyntheticUserText(t)) return t
       }
     }
@@ -568,7 +580,7 @@ async function listClaude(): Promise<SessionSummary[]> {
           if (!cwd && o.cwd) cwd = o.cwd
           if (!title && o.type === 'user' && !isClaudeInternalUserRecord(o)) {
             const c = o.message?.content
-            const t = typeof c === 'string' ? c : Array.isArray(c) ? textFromBlocks(c) : ''
+            const t = stripUniAgentInputContext(typeof c === 'string' ? c : Array.isArray(c) ? textFromBlocks(c) : '')
             if (t && !t.startsWith('<')) title = t.slice(0, 60)
           }
           if (cwd && title) break
@@ -584,6 +596,7 @@ async function listClaude(): Promise<SessionSummary[]> {
 }
 
 export async function listAgentHistory(agentId: string, agentBin?: string): Promise<SessionSummary[]> {
+  if (agentId === 'antigravity') return listAntigravityHistory()
   if (agentId === 'deepseek') {
     if (!agentBin) throw new Error('DeepSeek 历史需要已检测的可执行文件')
     return listDeepSeekHostSessions()
@@ -833,8 +846,20 @@ export async function loadSessionEvents(
   agentBin?: string,
   cwd?: string,
   onProgress?: HistoryProgressCallback
-): Promise<{ events: UAEvent[]; cwd?: string; model?: string; effort?: string; maxMode?: boolean; contextWindow?: number }> {
+): Promise<{ events: UAEvent[]; cwd?: string; model?: string; effort?: string; maxMode?: boolean; contextWindow?: number; syntheticTimestamps?: boolean; approximateTimestamps?: boolean }> {
   onProgress?.({ phase: 'locating' })
+  if (agentId === 'antigravity') {
+    if (agentBin) {
+      try {
+        onProgress?.({phase:'replaying'})
+        return await loadAntigravityACPEvents(id, agentBin, cwd)
+      } catch {
+        // Native transcripts remain readable when the CLI is offline or this
+        // conversation is already owned. Never load it through a second owner.
+      }
+    }
+    return loadAntigravitySessionEvents(id)
+  }
   if (agentId === 'deepseek') {
     if (!agentBin) throw new Error('DeepSeek 历史需要已检测的可执行文件')
     return loadDeepSeekHostHistory(id)
@@ -857,6 +882,12 @@ export async function loadSessionEvents(
     if (!agentBin) throw new Error('MiniMax Code 历史需要已检测到的 ACP 可执行文件')
     onProgress?.({ phase: 'replaying' })
     return loadMCodeSessionEvents(id, agentBin, cwd, mcodeRuntimeEnv())
+  }
+  if (agentId === 'stepcode') {
+    // Step Code persists its own JSONL log, so replay is a plain file read and
+    // needs no process — unlike kimi/mcode, a missing binary is not fatal here.
+    onProgress?.({ phase: 'reading' })
+    return loadStepCodeSessionEvents(id, agentBin ?? '', cwd ?? '')
   }
   if (agentId !== 'codex' && agentId !== 'traex') return { events: [] }
   const baseDir = agentId === 'traex' ? TRAE_DIR : CODEX_DIR
@@ -2337,7 +2368,7 @@ export async function loadCodexLikeEvents(
     turnId = scanTurnId
   ): void => {
     // Response user messages include image placeholders absent from display items.
-    const normalized = (role === 'user' ? text.replace(/<image\b[^>]*>[\s\S]*?<\/image>/g, '') : text).trim()
+    const normalized = (role === 'user' ? stripUniAgentInputContext(text).replace(/<image\b[^>]*>[\s\S]*?<\/image>/g, '') : text).trim()
     if (!normalized) return
     const key = JSON.stringify([scanSegment, role, normalized])
     const copies = conversationCopies.get(key) ?? []
@@ -2917,7 +2948,9 @@ export async function loadCodexLikeEvents(
           if (!conversationPositions.has(String(index))) continue
           // Skip the harness's synthetic context blobs (recommended_plugins,
           // environment_context, AGENTS.md, <skill>… ) — keep only real user text.
-          if (!isSyntheticUserText(textOut)) pushUserMessage({ text: textOut })
+          // UniAgent host context blocks prefix the real input and are stripped first.
+          const visible = stripUniAgentInputContext(textOut)
+          if (visible && !isSyntheticUserText(visible)) pushUserMessage({ text: visible })
         }
         // developer/system roles are pure instruction context → skip.
       }
@@ -2948,7 +2981,7 @@ export async function loadCodexLikeEvents(
           itemType === 'usermessage' &&
           conversationPositions.has(`${index}:${completionIndex}`)
         ) {
-          const text = collectResponseText(item.content)
+          const text = stripUniAgentInputContext(collectResponseText(item.content))
           if (
             text &&
             !isSyntheticUserText(text) &&
@@ -3050,8 +3083,9 @@ export async function loadCodexLikeEvents(
           (currentTurnId && restoredGoalTextsByTurn.get(currentTurnId)?.has(String(p.message || '').trim())) ||
           (typeof p.id === 'string' && knownGoalIds.has(p.id))
         ) break
-        if (p.message && !String(p.message).startsWith('<')) {
-          pushUserMessage({ text: p.message })
+        const visibleMessage = stripUniAgentInputContext(String(p.message || ''))
+        if (visibleMessage && !visibleMessage.startsWith('<')) {
+          pushUserMessage({ text: visibleMessage })
         }
         break
       case 'agent_message':
@@ -3076,7 +3110,7 @@ export async function loadCodexLikeEvents(
         const item = p.item
         const itemType = String(item?.type ?? '').toLowerCase()
         if (itemType === 'usermessage' && conversationPositions.has(String(index))) {
-          const text = collectResponseText(item.content)
+          const text = stripUniAgentInputContext(collectResponseText(item.content))
           if (
             text &&
             !isSyntheticUserText(text) &&
@@ -3293,7 +3327,12 @@ export async function loadCodexLikeEvents(
         if (turnOpen ? currentTurnId === openTurnId : nativeTurnIncomplete) {
           cancelPendingResponseTools()
           flushTurnUsage()
-          push('system_notice', { kind: 'interrupted', text: '本轮已中断。' })
+          // 原生 reason 决定渲染层把这次中断归为“用户主动中断”还是意外中断。
+          push('system_notice', {
+            kind: 'interrupted',
+            text: '本轮已中断。',
+            ...(typeof p.reason === 'string' && p.reason.trim() ? { reason: p.reason.trim() } : {})
+          })
           closeOpenTurn('cancelled')
         }
         nativeTurnIncomplete = false
@@ -3627,15 +3666,19 @@ async function loadClaudeEvents(
       // notes) are transcript bookkeeping; replaying them fabricates user turns.
       const internal = isClaudeInternalUserRecord(o)
       const userEventType = o.uniagentGoal === true ? 'goal_message' : 'user_message'
-      const visibleUser = !internal && (typeof c === 'string' && !c.startsWith('<') || Array.isArray(c) && c.some((block: any) => block.type === 'text' && block.text))
+      // UniAgent host context blocks prefix the real input; strip them before the
+      // harness-tag filter so assistant-channel prompts still replay.
+      const visibleText = typeof c === 'string' ? stripUniAgentInputContext(c) : ''
+      const visibleUser = !internal && (typeof c === 'string' && !!visibleText && !visibleText.startsWith('<') || Array.isArray(c) && c.some((block: any) => block.type === 'text' && !!stripUniAgentInputContext(String(block.text || ''))))
       if (visibleUser && openTurnId) push('turn_completed', { turnId: openTurnId }, 'success')
       if (typeof c === 'string') {
-        if (!internal && !c.startsWith('<')) push(userEventType, { text: c })
+        if (!internal && visibleText && !visibleText.startsWith('<')) push(userEventType, { text: visibleText })
       } else if (Array.isArray(c)) {
         for (const block of c) {
           reportUnknownClaudeBlock(block, 'claude', id)
           if (block.type === 'text' && block.text) {
-            if (!internal) push(userEventType, { text: block.text })
+            const blockText = stripUniAgentInputContext(String(block.text))
+            if (!internal && blockText) push(userEventType, { text: blockText })
           }
           else if (block.type === 'tool_result') {
             const id = typeof block.tool_use_id === 'string' ? block.tool_use_id : ''

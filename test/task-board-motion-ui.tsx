@@ -10,7 +10,7 @@ const result = await renderEventStream([], 'idle', 'task-board-motion', {
     const change=phase=>{sessions[0]={...sessions[0],status:phase==='active'?'running':phase==='decision'?'interrupted':'idle',taskState:{...sessions[0].taskState,phase:phase==='decision'?'active':phase,version:sessions[0].taskState.version+1,updatedAt:Date.now()}};changed()};
     const state=()=>({record:sessions[0].taskState,busy:false,pendingDecisions:0,inputRevision:'input',turnRevision:'turn'});let complete;
     const action=phase=>new Promise(resolve=>{complete=()=>{complete=undefined;change(phase);resolve(state())}});
-    window.uniagent=new Proxy({getTaskBoard:async query=>projectTaskBoard(sessions,()=>[],query),onTaskBoardChanged:cb=>{changed=cb;return()=>{}},getTaskDecisions:async()=>[],getEvents:async()=>[],getTaskState:async()=>state(),interrupt:()=>action('decision'),decideTask:(_id,input)=>action(input.disposition==='archive'?'archived':'standby')},{get:(t,k)=>k in t?t[k]:String(k).startsWith('on')?()=>()=>{}:async()=>[]});
+    window.uniagent=new Proxy({getTaskBoard:async query=>projectTaskBoard(sessions,()=>[],query),onTaskBoardChanged:cb=>{changed=cb;return()=>{}},getTaskDecisions:async()=>[],getEvents:async()=>[],getTaskState:async()=>state(),interrupt:()=>action('decision'),decideTask:(_id,input)=>action(input.disposition==='archive'?'archived':input.disposition)},{get:(t,k)=>k in t?t[k]:String(k).startsWith('on')?()=>()=>{}:async()=>[]});
     const host=document.body.appendChild(document.createElement('div'));host.style.cssText='position:fixed;left:180px;top:70px;width:1100px;height:700px;display:flex;background:var(--bg)';let root;const mount=()=>{root=createRoot(host);root.render(React.createElement(TaskBoard,{projects:[{id:'p',name:'项目'}],requirements:[],onCreate:()=>{},onOpenTask:id=>opened.push(id),onDeleteTask:async()=>{}}))};mount();window.boardMotion={host,opened,change,complete:()=>complete(),pending:()=>!!complete,refresh:()=>changed(),title:text=>{sessions[0].title=text;changed()},remount:()=>{root.unmount();mount()},reduce:()=>reduced=true};
   `,
   inspect: `(async()=>{
@@ -35,8 +35,11 @@ const result = await renderEventStream([], 'idle', 'task-board-motion', {
       checks[action+'ReplacesSource']=!source.isConnected;measureFlight(action,from);await tick(300);
     };
     await wait(()=>card());await tick(40);checks.initialNoEntry=card().getAnimations().length===0&&!flight();
-    const initial=card().getBoundingClientRect();f.change('standby');await wait(()=>card()?.dataset.cardColumn==='standby'&&flight());
+    const initial=card().getBoundingClientRect();
+    const sibling=f.host.querySelector('[data-task-id="b"]');
+    f.change('standby');await wait(()=>card()?.dataset.cardColumn==='standby'&&flight());
     checks.crossColumnAnimated=flight().inert&&flight().getAnimations()[0].effect.getTiming().duration===240;
+    checks.sameColumnReflowInPlace=!document.querySelector('body>[data-motion-key="task:b"]')&&sibling.style.opacity!=='0'&&sibling.getAnimations().some(a=>a.effect.getTiming().duration===240);
     checks.singleTask=f.host.querySelectorAll('[data-task-id="a"]').length===1;
     checks.countTransition=f.host.querySelector('[data-column="active"]>header').getAnimations().some(a=>a.effect.getTiming().duration===180);
     measureFlight('stateChange',initial);await tick(300);checks.flightCleaned=!flight()&&card().style.opacity!== '0';
@@ -44,7 +47,7 @@ const result = await renderEventStream([], 'idle', 'task-board-motion', {
     f.title('最新任务名称');await wait(()=>card()?.textContent.includes('最新任务名称'));await tick(30);checks.titleTransition=card().getAnimations().some(a=>a.effect.getTiming().duration===180);await tick(220);
     card().querySelector('button').click();await tick();checks.clickStillWorks=f.opened[0]==='a';
     f.change('active');await wait(()=>card()?.dataset.cardColumn==='active');await tick(300);
-    await clickAction('pause','decision');await clickAction('standby','standby');
+    await clickAction('pause','decision');await clickAction('standby','standby');await clickAction('verifying','verifying');await clickAction('standby','standby');
     f.host.querySelector('[aria-label="展开已归档列"]').click();await wait(()=>f.host.querySelector('.archive-expanded'));await tick(300);
     await clickAction('archive','archived');
     f.change('active');await wait(()=>card()?.dataset.cardColumn==='active'&&flight());

@@ -90,7 +90,7 @@ async function withProbeData<T>(run: (home: string, workdir: string) => Promise<
 async function probe(bin: string): Promise<ACPContract> {
   return withProbeData(async (home, workdir) => {
     const runner = new ACPRunner('mcode-probe', { n: 0 }, { ...baseAgent, bin },
-      { agentId: 'mcode', workdir, permissionMode: 'ask' }, undefined, childEnv({ MINIMAX_DATA_DIR: home }))
+      { agentId: 'mcode', workdir, permissionMode: 'full-access' }, undefined, childEnv({ MINIMAX_DATA_DIR: home }))
     try { return (await runner.probeSession(false)).contract }
     finally { await runner.disposeAndWait() }
   })

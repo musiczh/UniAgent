@@ -2,7 +2,7 @@ import type { Session, UAEvent } from './types'
 import { asInteractionRequest, isPendingInteraction, withPlanText } from './interactionRequests'
 import { isMcpToolApproval } from './questions'
 
-export const TASK_IPC = { decisions: 'task:decisions', resolve: 'task:resolve', state: 'task:state', decide: 'task:decide', board: 'task:board', changed: 'task:changed' } as const
+export const TASK_IPC = { decisions: 'task:decisions', resolve: 'task:resolve', state: 'task:state', decide: 'task:decide', cancelAction: 'task:cancel-action', board: 'task:board', boardQuestion: 'task:board-question', changed: 'task:changed' } as const
 export interface TaskDecision {
   id: string
   version: string

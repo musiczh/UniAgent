@@ -10,10 +10,13 @@ import { migrateAssistantCarrier, type PersonalAssistant } from '../src/shared/a
 import type { AgentDef, Session } from '../src/shared/types.ts'
 
 // Only agents able to inject a system prompt at session startup may carry the assistant.
-for (const id of ['codex', 'traex', 'claude', 'qoder'].filter(id => isDistributionAgent(id))) {
+for (const id of ['codex', 'traex', 'claude', 'qoder', 'deepseek'].filter(id => isDistributionAgent(id))) {
   assert.equal(BUILTIN_AGENTS.find(agent => agent.id === id)?.capabilities.startupSystemPrompt, true, `${id} must be marked as a startup system prompt carrier`)
 }
-for (const id of ['kimi', 'grok', 'deepseek', 'zcode']) {
+// DeepSeek Harness binds sessionInstructions through its owned Host's
+// systemPrompt.section (see test/deepseek-host-context.ts), which is a session-level
+// system channel, not a per-turn prompt wrap. It must stay selectable for the assistant.
+for (const id of ['kimi', 'grok', 'zcode']) {
   assert.ok(!BUILTIN_AGENTS.find(agent => agent.id === id)?.capabilities.startupSystemPrompt, `${id} remains outside the existing personal-assistant carrier selection`)
 }
 
@@ -32,9 +35,14 @@ const agent = (id: string, supported: boolean, available = true): AgentDef => ({
 const storedAssistant = (defaultAgentId: string, extra: Partial<PersonalAssistant> = {}): PersonalAssistant => ({
   id: 'personal', enabled: true, defaultAgentId, autoReviewEnabled: true, createdAt: 1, updatedAt: 1, ...extra
 })
+const antigravity = { ...agent('antigravity', false, false), adapter: 'antigravity' as const }
+const codex = agent('codex', true)
 
 // Carrier migration: a supported stored default needs no rewrite.
-assert.equal(migrateAssistantCarrier(storedAssistant('codex'), [agent('codex', true)]), null)
+assert.equal(migrateAssistantCarrier(storedAssistant('codex'), [codex]), null)
+assert.equal(migrateAssistantCarrier(storedAssistant('antigravity'), [codex]), null, 'the core catalog has not confirmed Antigravity capabilities')
+assert.equal(migrateAssistantCarrier(storedAssistant('antigravity'), [codex, antigravity]), null, 'a failed probe must retain the configured default')
+assert.equal(migrateAssistantCarrier(storedAssistant('antigravity'), [codex, { ...antigravity, lifecycle: lifecycle('available') }])?.defaultAgentId, 'codex')
 
 // An unsupported stored default switches to the first available carrier with freshly resolved defaults.
 const switched = migrateAssistantCarrier(
@@ -69,7 +77,7 @@ for (const candidates of [
 const root = await mkdtemp(join(tmpdir(), 'ua-assistant-support-'))
 try {
   const sessionFile = join(root, 'sessions.json')
-  const agents = new Map([agent('codex', true), agent('kimi', false)].map(def => [def.id, def]))
+  const agents = new Map([codex, agent('kimi', false)].map(def => [def.id, def]))
   const snapshot = { assistantId: 'personal', soul: '灵魂', soulRevision: 1, workingRules: '规则', workingRulesRevision: 1 } as const
   const base = (id: string, agentId: string): Session => ({
     id, title: id, config: { agentId, workdir: '/repo', permissionMode: 'ask' }, status: 'idle', createdAt: 1, origin: 'created'
@@ -77,6 +85,7 @@ try {
   const sessions: Session[] = [
     { ...base('kimi-assistant', 'kimi'), config: { agentId: 'kimi', workdir: '/repo', permissionMode: 'ask', assistantSnapshot: { ...snapshot } } },
     { ...base('codex-assistant', 'codex'), config: { agentId: 'codex', workdir: '/repo', permissionMode: 'ask', assistantSnapshot: { ...snapshot } } },
+    { ...base('antigravity-assistant', 'antigravity'), nativeSessionId: 'agy-conversation', config: { agentId: 'antigravity', workdir: '/repo', permissionMode: 'ask', assistantSnapshot: { ...snapshot }, assistantChannel: 'app' } },
     { ...base('ghost-assistant', 'ghost'), config: { agentId: 'ghost', workdir: '/repo', permissionMode: 'ask', assistantSnapshot: { ...snapshot } } },
     { ...base('team-kimi', 'kimi'), teamBinding: { teamProjectId: 'project', memberId: 'member' }, config: { agentId: 'kimi', workdir: '/repo', permissionMode: 'ask', assistantSnapshot: { ...snapshot } } },
     { ...base('handoff-kimi', 'kimi'), handoffId: 'handoff-1', config: { agentId: 'kimi', workdir: '/repo', permissionMode: 'ask', assistantSnapshot: { ...snapshot } } },
@@ -96,6 +105,7 @@ try {
     assert.deepEqual(orchestrator.getSessionById('codex-assistant')?.config.assistantSnapshot, { ...snapshot }, 'carrier sessions keep the assistant')
     assert.ok(orchestrator.getSessionById('team-kimi')?.config.assistantSnapshot, 'team bindings are out of scope')
     assert.ok(orchestrator.getSessionById('handoff-kimi')?.config.assistantSnapshot, 'handoff sessions are out of scope')
+    agents.set('antigravity', antigravity)
     assert.deepEqual(orchestrator.detachUnsupportedAssistantSessions(), [], 'detach must be idempotent')
   } finally {
     orchestrator.disposeAll()
@@ -105,6 +115,10 @@ try {
   try {
     assert.equal(reloaded.getSessionById('kimi-assistant')?.config.assistantSnapshot, undefined, 'detach must persist')
     assert.ok(reloaded.getSessionById('codex-assistant')?.config.assistantSnapshot, 'kept snapshots must survive the roundtrip')
+    const retained = reloaded.getSessionById('antigravity-assistant')
+    assert.deepEqual(retained?.config.assistantSnapshot, snapshot)
+    assert.equal(retained?.config.assistantChannel, 'app')
+    assert.equal(retained?.nativeSessionId, 'agy-conversation')
   } finally {
     reloaded.disposeAll()
   }

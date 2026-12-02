@@ -7,6 +7,7 @@ import { homedir, tmpdir } from 'node:os'
 import { createInterface } from 'node:readline'
 import { createRequire } from 'node:module'
 import { isMainThread, Worker, workerData } from 'node:worker_threads'
+import type { PlanQuotaUsage } from '../shared/planQuotaTypes'
 import type {
   KabooDailyTrend, KabooProfile, KabooProfileResult, KabooStats, KabooUsageQuery
 } from '../shared/types'
@@ -14,9 +15,12 @@ import { validateTokenUsageQuery } from '../shared/tokenUsageQuery.ts'
 import { isDistributionAgent } from '../shared/distribution.ts'
 import { CODEX_DIR, TRAE_DIR, CLAUDE_PROJECTS } from './history'
 import { isCompressedRollout, nativeJsonLines, decodeRolloutBatch, withDecodedHistoryFile } from './historyCompression'
-import { computeCost, loadPricing, type PricingFile } from './pricing'
+import { canonicalModelId, computeCost, loadPricing, type PricingFile } from './pricing'
+import { deepseekCost } from './deepseekPricing.ts'
 import { logTokenUsage } from './tokenUsageLog.ts'
 import { resolveUserDataHome } from './userData'
+import { projectAntigravityUsage } from './acp/acpEventProjection.ts'
+import { discoverAntigravityHistoryRoots } from './antigravityHistory.ts'
 
 /**
  * UniAgent-native Token usage (本机全量口径). A second, Kaboo-independent source:
@@ -41,7 +45,7 @@ import { resolveUserDataHome } from './userData'
 /** A normalized usage contribution attributed to one native event time. */
 interface UsageRecord {
   filePath: string
-  agentId: 'codex' | 'traex' | 'claude' | 'kimi' | 'grok' | 'zcode' | 'deepseek'
+  agentId: 'codex' | 'traex' | 'claude' | 'kimi' | 'grok' | 'zcode' | 'deepseek' | 'antigravity'
   modelId?: string
   projectPath?: string
   updatedAt: number
@@ -53,6 +57,8 @@ interface UsageRecord {
   reasoningTokens: number
   /** Estimated via pricing.ts (null when the model is unpriceable). */
   cost: number | null
+  /** True when `cost` came directly from an authoritative provider ledger field. */
+  providerCost?: boolean
 }
 
 /** One file's latest summary plus optional per-day deltas for cross-day sessions. */
@@ -94,7 +100,7 @@ interface Counters {
   reasoningTokens: number
 }
 
-interface HistoryJob {
+export interface HistoryJob {
   file: string
   agentId: SessionUsage['agentId']
   mtimeMs: number
@@ -103,7 +109,7 @@ interface HistoryJob {
   endDay: string
 }
 
-const CACHE_VERSION = 6
+const CACHE_VERSION = 7
 /**
  * Bumped when the DeepSeek ledger decoder changes in a way that invalidates the
  * usage already persisted in the cache. DeepSeek session bundles are concatenated
@@ -396,7 +402,7 @@ async function parseCodexSummary(
   const usage = latest?.precise
     ? await readPreciseTotal(file, latest.total)
     : counters(latest?.total)
-  const cost = computeCost(usage, metadata.model, pricing)
+  const cost = computeCost(usage, metadata.model, pricing, { userDataHome: NATIVE_USER_DATA, at: mtimeMs })
   return {
     filePath: identity, mtimeMs, size, agentId,
     modelId: metadata.model,
@@ -495,7 +501,7 @@ async function parseCodexDetailed(
       projectPath: cwd,
       updatedAt: at,
       ...delta,
-      cost: computeCost(delta, model, pricing)
+      cost: computeCost(delta, model, pricing, { userDataHome: NATIVE_USER_DATA, at })
     }, timeZone)
   }
   return {
@@ -505,18 +511,20 @@ async function parseCodexDetailed(
     startedAt,
     updatedAt: mtimeMs,
     ...total,
-    cost: computeCost(total, model, pricing),
+    cost: computeCost(total, model, pricing, { userDataHome: NATIVE_USER_DATA, at: mtimeMs }),
     daily: serializeBuckets(buckets)
   }
 }
 
 async function parseClaude(
-  file: string, mtimeMs: number, size: number, pricing: PricingFile, timeZone: string
+  file: string, mtimeMs: number, size: number, pricing: PricingFile, timeZone: string,
+  onUsage?: (event: PlanQuotaUsage) => void
 ): Promise<SessionUsage> {
   let text = ''
   try {
     text = await readFile(file, 'utf8')
   } catch {
+    if (onUsage) throw new Error('claude_ledger_unreadable')
     /* vanished / unreadable → empty session */
   }
   // Claude streams each assistant message to disk multiple times (partial + final
@@ -543,8 +551,8 @@ async function parseClaude(
     if (!model && m.model) model = m.model
     const id = typeof m.id === 'string' ? m.id : ''
     const u = m.usage
-    if (!u || (id && seen.has(id))) continue
-    if (id) seen.add(id)
+    if (!u || (!onUsage && id && seen.has(id))) continue
+    if (id && !onUsage) seen.add(id)
     // Fold cache-read + cache-write into total input so `inputTokens` is the true
     // billable input; `cachedInputTokens` stays a subset for the breakdown.
     const usage: Counters = {
@@ -553,6 +561,13 @@ async function parseClaude(
       cachedInputTokens: num(u.cache_read_input_tokens),
       cacheWriteTokens: num(u.cache_creation_input_tokens),
       reasoningTokens: num(u.output_tokens_details?.thinking_tokens)
+    }
+    if (onUsage) {
+      const at = instant(o.timestamp)
+      if (at) onUsage({ agent: 'claude', at, rawModel: typeof m.model === 'string' ? m.model : undefined, eventId: id || undefined,
+        modelProvider: typeof (o.modelProvider ?? m.modelProvider) === 'string' ? o.modelProvider ?? m.modelProvider : undefined,
+        thirdParty: Boolean(o.claudeSourceRuntime || m.claudeSourceRuntime || o.isThirdParty), ...usage })
+      continue
     }
     input += usage.inputTokens
     cacheRead += usage.cachedInputTokens
@@ -566,10 +581,10 @@ async function parseClaude(
       projectPath: cwd,
       updatedAt: at,
       ...usage,
-      cost: computeCost(usage, m.model || model, pricing)
+      cost: computeCost(usage, m.model || model, pricing, { userDataHome: NATIVE_USER_DATA, at })
     }, timeZone)
   }
-  const cost = computeCost({ inputTokens: input, outputTokens: output, cachedInputTokens: cacheRead }, model, pricing)
+  const cost = computeCost({ inputTokens: input, outputTokens: output, cachedInputTokens: cacheRead }, model, pricing, { userDataHome: NATIVE_USER_DATA, at: mtimeMs })
   return {
     filePath: file, mtimeMs, size, agentId: 'claude',
     modelId: model, projectPath: cwd, startedAt, updatedAt: mtimeMs,
@@ -603,28 +618,51 @@ async function withDecodedRollout<T>(
   return withDecodedHistoryFile(job.file, async target => run(target, (await stat(target)).size, job.file))
 }
 
-async function parseNativeLedger(job: HistoryJob, pricing: PricingFile, timeZone: string): Promise<SessionUsage> {
+async function parseNativeLedger(job: HistoryJob, pricing: PricingFile, timeZone: string, onUsage?: (event: PlanQuotaUsage) => void): Promise<SessionUsage> {
   const { file, agentId, mtimeMs, size } = job
   const total = counters(undefined)
   const buckets = new Map<string, Map<string, UsageRecord>>()
   let startedAt = mtimeMs
-  const add = (record: UsageRecord): void => {
+  const add = (record: UsageRecord, scope?: string): void => {
     if (!hasUsage(record)) return
+    if (onUsage) {
+      onUsage({ agent: agentId, at: record.updatedAt, rawModel: record.modelId, scope,
+        inputTokens: record.inputTokens, cachedInputTokens: record.cachedInputTokens, outputTokens: record.outputTokens })
+      return
+    }
     startedAt = Math.min(startedAt, record.updatedAt)
     addCounters(total, record)
     addDailyRecord(buckets, localDay(record.updatedAt, timeZone), record, timeZone)
   }
   const record = (session: string, at: number, usage: Counters, model?: string, cwd?: string, cost?: number): UsageRecord => ({
     filePath: session, agentId, updatedAt: at, ...usage, modelId: model, projectPath: cwd,
-    cost: cost ?? computeCost(usage, model, pricing)
+    cost: onUsage ? null : cost ?? computeCost(usage, model, pricing, { userDataHome: NATIVE_USER_DATA, at }),
+    ...(cost !== undefined ? { providerCost: true } : {})
   })
-  if (agentId === 'zcode') {
+  if (agentId === 'antigravity') {
+    const seen = new Set<string>()
+    for await (const item of nativeJsonLines(file)) {
+      if (item.type !== 'PLANNER_RESPONSE') continue
+      const key = String(item.step_index ?? item.created_at)
+      if (seen.has(key)) continue
+      seen.add(key)
+      const usage = projectAntigravityUsage(item)
+      const at = Date.parse(item.created_at)
+      if (usage.usageIsIncomplete || !Number.isFinite(at)) continue
+      add(record(`antigravity:${basename(join(file, '../../..'))}`, at, {
+        inputTokens: usage.inputTokens!, outputTokens: usage.outputTokens!, cachedInputTokens: usage.cachedInputTokens!,
+        cacheWriteTokens: usage.cacheCreationInputTokens || 0, reasoningTokens: usage.reasoningTokens || 0
+      }, item.model))
+    }
+  } else if (agentId === 'zcode') {
     const Database = createRequire(import.meta.url)('better-sqlite3')
     const db = new Database(file, { readonly: true, fileMustExist: true })
     try {
       // One row per actual request attempt. Message/part/turn summaries overlap
       // this table, including forked history, so they must never be added to it.
-      const rows = db.prepare(`SELECT u.session_id, u.model_id, u.started_at, u.completed_at,
+      const providerColumn = onUsage && db.pragma('table_info(model_usage)').some((column: { name: string }) => column.name === 'provider_id')
+        ? 'u.provider_id' : 'NULL'
+      const rows = db.prepare(`SELECT u.session_id, u.model_id, u.started_at, u.completed_at, ${providerColumn} AS quota_provider_id,
         u.input_tokens, u.output_tokens, u.cache_read_input_tokens,
         u.cache_creation_input_tokens, u.reasoning_tokens, s.directory
         FROM model_usage u JOIN session s ON s.id = u.session_id`).iterate()
@@ -635,7 +673,7 @@ async function parseNativeLedger(job: HistoryJob, pricing: PricingFile, timeZone
           outputTokens: num(row.output_tokens), cachedInputTokens: num(row.cache_read_input_tokens),
           cacheWriteTokens: num(row.cache_creation_input_tokens), reasoningTokens: num(row.reasoning_tokens)
         }
-        add(record(`${file}#${row.session_id}`, num(row.completed_at || row.started_at), usage, row.model_id, row.directory))
+        add(record(`${file}#${row.session_id}`, num(row.completed_at || row.started_at), usage, row.model_id, row.directory), row.quota_provider_id ?? undefined)
       }
     } finally { db.close() }
   } else if (agentId === 'grok') {
@@ -644,10 +682,10 @@ async function parseNativeLedger(job: HistoryJob, pricing: PricingFile, timeZone
     for await (const item of nativeJsonLines(file)) {
       const update = item.params?.update
       if (update?.sessionUpdate !== 'turn_completed' || !update.usage || !update.prompt_id) continue
-      const at = typeof item.timestamp === 'number' ? item.timestamp * 1000 : instant(item.timestamp) ?? mtimeMs
+      const at = typeof item.timestamp === 'number' ? item.timestamp * 1000 : instant(item.timestamp) ?? (onUsage ? 0 : mtimeMs)
       const usage = update.usage
       const models = usage.modelUsage && typeof usage.modelUsage === 'object' && Object.keys(usage.modelUsage).length
-        ? Object.entries(usage.modelUsage) : [[summary.current_model_id, usage]]
+        ? Object.entries(usage.modelUsage) : [[onUsage ? update.model_id ?? update.modelId : summary.current_model_id, usage]]
       turns.set(update.prompt_id, models.filter(([, value]) => value && typeof value === 'object').map(([model, value]: any) => {
         const tokens: Counters = {
           inputTokens: num(value.inputTokens), outputTokens: num(value.outputTokens),
@@ -676,8 +714,8 @@ async function parseNativeLedger(job: HistoryJob, pricing: PricingFile, timeZone
         outputTokens: num(u.output), cachedInputTokens: num(u.inputCacheRead ?? u.input_cache_read),
         cacheWriteTokens: num(u.inputCacheCreation ?? u.input_cache_creation), reasoningTokens: 0
       }
-      const at = num(item.time) || num(item.timestamp) * 1000 || mtimeMs
-      add(record(`kimi:${session}`, at, usage, item.model || 'kimi-code', cwd))
+      const at = num(item.time) || num(item.timestamp) * 1000 || (onUsage ? 0 : mtimeMs)
+      add(record(`kimi:${session}`, at, usage, onUsage ? item.model ?? item.message?.payload?.model : item.model || 'kimi-code', cwd))
     }
   } else if (agentId === 'deepseek') {
     let session = basename(join(file, '..')), cwd: string | undefined, model: string | undefined, inherited = false
@@ -764,10 +802,23 @@ async function claudeFiles(): Promise<string[]> {
   return out
 }
 
-async function discoverHistory(timeZone: string): Promise<HistoryJob[]> {
+async function discoverHistory(timeZone: string, planQuota = false, userDataHome = NATIVE_USER_DATA): Promise<HistoryJob[]> {
   const jobs: Array<{ file: string; agentId: UsageRecord['agentId'] }> = []
-  for (const file of await codexLikeFiles(CODEX_DIR)) jobs.push({ file, agentId: 'codex' })
-  for (const file of isDistributionAgent('traex') ? await codexLikeFiles(TRAE_DIR) : []) jobs.push({ file, agentId: 'traex' })
+  const antigravity = new Map<string, { file: string; modified: number; size: number }>()
+  for (const root of await discoverAntigravityHistoryRoots()) {
+    let ids: string[] = []
+    try { ids = await readdir(join(root, 'brain')) } catch { continue }
+    for (const id of ids) if (/^[A-Za-z0-9_-]{1,128}$/.test(id)) {
+      const file = join(root, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl')
+      try {
+        const info = await stat(file), previous = antigravity.get(id)
+        if (!previous || info.mtimeMs > previous.modified || info.mtimeMs === previous.modified && info.size > previous.size) antigravity.set(id, { file, modified: info.mtimeMs, size: info.size })
+      } catch { /* No finalized transcript yet. */ }
+    }
+  }
+  for (const { file } of antigravity.values()) jobs.push({ file, agentId: 'antigravity' })
+  for (const file of await codexLikeFiles(planQuota && process.env.CODEX_HOME ? process.env.CODEX_HOME : CODEX_DIR)) jobs.push({ file, agentId: 'codex' })
+  for (const file of !planQuota && isDistributionAgent('traex') ? await codexLikeFiles(TRAE_DIR) : []) jobs.push({ file, agentId: 'traex' })
   for (const file of await claudeFiles()) jobs.push({ file, agentId: 'claude' })
   for (const root of new Set([process.env.KIMI_CODE_HOME || join(homedir(), '.kimi-code'), join(homedir(), '.kimi')])) {
     for (const file of await nativeFiles(join(root, 'sessions'), name => name === 'wire.jsonl')) jobs.push({ file, agentId: 'kimi' })
@@ -775,7 +826,7 @@ async function discoverHistory(timeZone: string): Promise<HistoryJob[]> {
   for (const file of await nativeFiles(join(process.env.GROK_HOME || join(homedir(), '.grok'), 'sessions'), name => name === 'updates.jsonl')) {
     jobs.push({ file, agentId: 'grok' })
   }
-  for (const root of new Set([process.env.DSH_HOME || join(homedir(), '.dsh'), join(NATIVE_USER_DATA, 'deepseek', 'home')])) {
+  if (!planQuota) for (const root of new Set([process.env.DSH_HOME || join(homedir(), '.dsh'), join(NATIVE_USER_DATA, 'deepseek', 'home')])) {
     const files = await nativeFiles(root, name => /^session\.v[34]\.jsonl(?:\.zstd)?$/.test(name))
     // A format migration keeps an older generation beside the new ledger.
     const latest = new Map<string, string>()
@@ -785,7 +836,7 @@ async function discoverHistory(timeZone: string): Promise<HistoryJob[]> {
     }
     for (const file of latest.values()) jobs.push({ file, agentId: 'deepseek' })
   }
-  for (const file of await nativeFiles(join(NATIVE_USER_DATA, 'zcode', 'data'), name => name === 'session.sqlite')) {
+  for (const file of await nativeFiles(join(userDataHome, 'zcode', 'data'), name => name === 'session.sqlite')) {
     jobs.push({ file, agentId: 'zcode' })
   }
   if (process.env.ZCODE_SESSION_DB_PATH && !jobs.some(job => job.file === process.env.ZCODE_SESSION_DB_PATH)) {
@@ -812,6 +863,25 @@ async function discoverHistory(timeZone: string): Promise<HistoryJob[]> {
     }
   }
   return found
+}
+
+/** Share the ledger locations and native event decoders without using the
+ * consumption panel's time buckets or its independent cache. */
+export function discoverPlanQuotaHistory(userDataHome: string): Promise<HistoryJob[]> {
+  return discoverHistory('UTC', true, userDataHome)
+}
+
+export async function readPlanQuotaNativeEvents(job: HistoryJob): Promise<PlanQuotaUsage[]> {
+  const events: PlanQuotaUsage[] = []
+  const messages = new Map<string, PlanQuotaUsage>()
+  const onUsage = (event: PlanQuotaUsage): void => {
+    if (event.eventId) messages.set(event.eventId, event)
+    else events.push(event)
+  }
+  const unusedPricing = { version: 1, models: {} }
+  if (job.agentId === 'claude') await parseClaude(job.file, job.mtimeMs, job.size, unusedPricing, 'UTC', onUsage)
+  else await parseNativeLedger(job, unusedPricing, 'UTC', onUsage)
+  return events.concat([...messages.values()])
 }
 
 function rolloutStartDay(file: string): string | undefined {
@@ -1075,22 +1145,42 @@ async function datesForQuery(
 }
 
 function modelFamily(modelId?: string): string {
-  const id = (modelId || '').toLowerCase()
-  if (/gpt|codex|o\d/.test(id)) return 'OpenAI'
-  if (/claude|opus|sonnet|haiku/.test(id)) return 'Anthropic'
+  const id = (canonicalModelId(modelId, NATIVE_USER_DATA) || modelId || '').toLowerCase()
+  if (/gpt|codex|\bo[134](?:-|$)/.test(id)) return 'OpenAI'
+  if (/claude|opus|sonnet|haiku|fable/.test(id)) return 'Anthropic'
   if (/gemini/.test(id)) return 'Google'
   if (/kimi/.test(id)) return 'Moonshot'
   if (/grok/.test(id)) return 'xAI'
   if (/glm/.test(id)) return '智谱'
   if (/mimo/.test(id)) return '小米 MiMo'
   if (/deepseek/.test(id)) return 'DeepSeek'
+  if (/minimax/.test(id)) return 'MiniMax'
+  if (/qwen/.test(id)) return '通义千问'
+  if (/doubao|seed/.test(id)) return '豆包'
   if (/openrouter/.test(id)) return 'OpenRouter'
   return '其它'
 }
 
+function resolveRecordCost(s: UsageRecord, pricing: PricingFile): number | null {
+  if (s.providerCost === true) return s.cost
+  if (s.agentId === 'grok' && s.providerCost === undefined && typeof s.cost === 'number' && s.cost > 0) {
+    return s.cost
+  }
+  if (s.agentId === 'deepseek') {
+    const official = deepseekCost({
+      uncachedInputTokens: Math.max(0, s.inputTokens - s.cachedInputTokens - s.cacheWriteTokens),
+      cacheReadTokens: s.cachedInputTokens,
+      cacheWriteTokens: s.cacheWriteTokens,
+      outputTokens: s.outputTokens
+    }, s.modelId, s.updatedAt)
+    if (official !== null) return official
+  }
+  return computeCost(s, s.modelId, pricing, { userDataHome: NATIVE_USER_DATA, at: s.updatedAt })
+}
+
 const AGENT_LABEL: Record<UsageRecord['agentId'], string> = {
   codex: 'Codex', traex: 'TraeX', claude: 'Claude Code',
-  kimi: 'Kimi Code', grok: 'Grok', zcode: 'ZCode', deepseek: 'DeepSeek Harness'
+  kimi: 'Kimi Code', grok: 'Grok', zcode: 'ZCode', deepseek: 'DeepSeek Harness', antigravity: 'Antigravity'
 }
 
 /** CLI input includes cached-read tokens; Kaboo exposes fresh input separately. */
@@ -1110,22 +1200,22 @@ function emptyStats(): KabooStats {
   }
 }
 
-function accumulate(target: KabooStats, s: UsageRecord): void {
+function accumulate(target: KabooStats, s: UsageRecord, cost: number | null): void {
   target.tokens += totalTokens(s)
-  target.cost += s.cost ?? 0
+  target.cost += cost ?? 0
   target.inputTokens += freshInput(s)
   target.outputTokens += s.outputTokens
   target.cachedTokens += s.cachedInputTokens
   target.reasoningTokens += s.reasoningTokens
 }
 
-function statsFor(records: UsageRecord[], start: string, end: string, tz: string): KabooStats {
+function statsFor(records: UsageRecord[], start: string, end: string, tz: string, pricing: PricingFile): KabooStats {
   const out = emptyStats()
   const sessions = new Set<string>()
   for (const record of records) {
     const day = localDay(record.updatedAt, tz)
     if (start && (day < start || day > end)) continue
-    accumulate(out, record)
+    accumulate(out, record, resolveRecordCost(record, pricing))
     sessions.add(record.filePath)
   }
   out.sessions = sessions.size
@@ -1133,6 +1223,7 @@ function statsFor(records: UsageRecord[], start: string, end: string, tz: string
 }
 
 function buildProfile(all: UsageRecord[], query: KabooUsageQuery): KabooProfile {
+  const pricing = loadPricing()
   const tz = query.timeZone
   const start = query.start || ''
   const end = query.end || ''
@@ -1143,7 +1234,7 @@ function buildProfile(all: UsageRecord[], query: KabooUsageQuery): KabooProfile 
   }
   const records = all.filter(inRange)
 
-  const stats = statsFor(records, '', '', tz)
+  const stats = statsFor(records, '', '', tz, pricing)
   const trend = new Map<string, KabooDailyTrend & { models: Map<string, number>; sessionIds: Set<string> }>()
   const models = new Map<string, { tokens: number; cost: number; family: string }>()
   const tools = new Map<string, { tokens: number; cost: number; sessionIds: Set<string> }>()
@@ -1164,6 +1255,7 @@ function buildProfile(all: UsageRecord[], query: KabooUsageQuery): KabooProfile 
 
   for (const s of records) {
     const total = totalTokens(s)
+    const recordCost = resolveRecordCost(s, pricing) ?? 0
     const day = localDay(s.updatedAt, tz)
     if (hourlyTrend && day === hourlyTrend.date) {
       hourlyTrend.tokens[localHourWeekday(s.updatedAt, tz).hour] += total
@@ -1179,7 +1271,7 @@ function buildProfile(all: UsageRecord[], query: KabooUsageQuery): KabooProfile 
       trend.set(day, bucket)
     }
     bucket.tokens += total
-    bucket.cost += s.cost ?? 0
+    bucket.cost += recordCost
     bucket.inputTokens += freshInput(s)
     bucket.outputTokens += s.outputTokens
     bucket.cachedTokens += s.cachedInputTokens
@@ -1191,21 +1283,21 @@ function buildProfile(all: UsageRecord[], query: KabooUsageQuery): KabooProfile 
     if (s.modelId) {
       const m = models.get(s.modelId) || { tokens: 0, cost: 0, family: modelFamily(s.modelId) }
       m.tokens += total
-      m.cost += s.cost ?? 0
+      m.cost += recordCost
       models.set(s.modelId, m)
     }
 
     const toolKey = AGENT_LABEL[s.agentId]
     const tool = tools.get(toolKey) || { tokens: 0, cost: 0, sessionIds: new Set<string>() }
     tool.tokens += total
-    tool.cost += s.cost ?? 0
+    tool.cost += recordCost
     tool.sessionIds.add(s.filePath)
     tools.set(toolKey, tool)
 
     const projKey = s.projectPath ? basename(s.projectPath) || s.projectPath : '(未知项目)'
     const proj = projects.get(projKey) || { tokens: 0, cost: 0, sessionIds: new Set<string>(), models: new Set<string>() }
     proj.tokens += total
-    proj.cost += s.cost ?? 0
+    proj.cost += recordCost
     proj.sessionIds.add(s.filePath)
     if (s.modelId) proj.models.add(s.modelId)
     projects.set(projKey, proj)
@@ -1215,7 +1307,7 @@ function buildProfile(all: UsageRecord[], query: KabooUsageQuery): KabooProfile 
   let prevStats: KabooStats | undefined
   if (start && end) {
     const previous = previousWindow(query)!
-    prevStats = statsFor(all, previous.start, previous.end, tz)
+    prevStats = statsFor(all, previous.start, previous.end, tz, pricing)
   }
 
   return {

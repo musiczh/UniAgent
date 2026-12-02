@@ -144,7 +144,7 @@ try {
     minimaxArgs = args; minimaxProvider = { providerId: 'custom_provider:provider-fixture', name: args[args.indexOf('--name') + 1] }; return { stdout: '' }
   }) as any)
   const minimax = await mcode.apply(source, { ...binding, agentId: 'mcode' }, connection, agent)
-  assert.equal(minimax.nativeModels?.['deepseek-flash'], 'm:custom_provider%3Aprovider-fixture:deepseek-flash:u')
+  assert.equal(minimax.nativeModels?.['deepseek-flash'], 'm:custom_provider%3Aprovider-fixture:deepseek-flash:v:')
   await mcode.apply(source, { ...binding, agentId: 'mcode', ...minimax }, connection, agent)
   assert.equal(minimaxArgs[minimaxArgs.indexOf('--model') + 1], 'deepseek-flash')
   assert.ok(minimaxArgs.includes('--support-image')); assert.equal(minimaxArgs[minimaxArgs.indexOf('--context-limit') + 1], '1000000')

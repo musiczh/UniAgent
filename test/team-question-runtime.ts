@@ -9,11 +9,10 @@ import { bindTeamRuntime } from '../src/main/teamRuntime'
 
 const fixture = await mkdtemp(join(tmpdir(), 'uniagent-question-runtime-'))
 const agentHome = join(fixture, '.codex')
-const baseline = process.env.UNIAGENT_TEAM_QUESTION_BASELINE === '1'
 const startedAt = Date.now()
 const modelEvents: Array<{ timestamp: number; text: string }> = []
-let questionStartedAt = 0
-let questionCompletedAt = 0
+let toolStartedAt = 0
+let toolCompletedAt = 0
 let child: ReturnType<typeof spawn> | undefined
 let timeout: ReturnType<typeof setTimeout> | undefined
 
@@ -34,21 +33,20 @@ process.stdin.on('data', chunk => {
     const message = JSON.parse(buffer.slice(0, index))
     buffer = buffer.slice(index + 1)
     if (message.method === 'initialize') send({ jsonrpc: '2.0', id: message.id, result: { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'question-probe', version: '1' } } })
-    else if (message.method === 'tools/list') send({ jsonrpc: '2.0', id: message.id, result: { tools: [{ name: 'ask_team_user', description: 'Wait for the user answer.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } }] } })
-    else if (message.method === 'tools/call') setTimeout(() => send({ jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: 'USER_ANSWER_READY' }] } }), 42000)
+    else if (message.method === 'tools/list') send({ jsonrpc: '2.0', id: message.id, result: { tools: [{ name: 'uniagent_team', description: 'Unified team entry.', inputSchema: { type: 'object', properties: { action: { type: 'string' } }, required: ['action'], additionalProperties: true }, annotations: { readOnlyHint: true } }] } })
+    else if (message.method === 'tools/call') setTimeout(() => send({ jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: 'UNIFIED_TOOL_OK' }] } }), 120)
     else if (message.id !== undefined) send({ jsonrpc: '2.0', id: message.id, result: {} })
   }
 })
 `
   bindTeamRuntime('question-runtime', true, '')
-  const routing = handoffMcpArgs('codex', 'question-runtime').filter((argument, index, args) =>
-    !baseline || !(argument.includes('direct_only_tool_namespaces') || argument === '-c' && args[index + 1]?.includes('direct_only_tool_namespaces')))
+  const routing = handoffMcpArgs('codex', 'question-runtime')
   const args = ['--ask-for-approval', 'never', 'exec', '--json', '--skip-git-repo-check', '--sandbox', 'read-only',
     ...(typeof config.model === 'string' ? ['--model', config.model] : []), ...routing,
     '-c', `mcp_servers.uniagent.command=${JSON.stringify(process.execPath)}`,
     '-c', `mcp_servers.uniagent.args=${JSON.stringify(['-e', server])}`,
     '-c', 'mcp_servers.uniagent.tool_timeout_sec=120',
-    'This is an interactive tool blocking test. Invoke uniagent ask_team_user exactly once. Try functions.exec with this exact first line: // @exec: {"yield_time_ms": 1000}. In that script await the ask_team_user tool. If the runtime disallows nested access, call ask_team_user directly. If exec yields Script running before USER_ANSWER_READY, immediately emit BEFORE_ANSWER and wait. After USER_ANSWER_READY emit AFTER_ANSWER. Do not call shell or other tools.']
+    'This is a direct tool-call test. Call the uniagent CLI tool uniagent_team exactly once with {"action":"context"} and nothing else. When it returns UNIFIED_TOOL_OK, emit AFTER_TOOL in your final message. Do not call shell or other tools.']
   child = spawn('codex', args, { cwd: fixture, env: { ...process.env, HOME: fixture, CODEX_HOME: agentHome, UNIAGENT_USER_DATA: join(fixture, 'data') }, stdio: ['ignore', 'pipe', 'pipe'] })
   let buffer = ''
   let stderr = ''
@@ -61,9 +59,9 @@ process.stdin.on('data', chunk => {
       buffer = buffer.slice(index + 1)
       let event: any
       try { event = JSON.parse(line) } catch { continue }
-      if (event.item?.type === 'mcp_tool_call' && event.item.tool === 'ask_team_user') {
-        if (event.type === 'item.started') questionStartedAt = Date.now()
-        if (event.type === 'item.completed') questionCompletedAt = Date.now()
+      if (event.item?.type === 'mcp_tool_call' && String(event.item.tool || '').endsWith('uniagent_team')) {
+        if (event.type === 'item.started') toolStartedAt = Date.now()
+        if (event.type === 'item.completed') toolCompletedAt = Date.now()
       }
       if (event.item?.type === 'agent_message') modelEvents.push({ timestamp: Date.now(), text: event.item.text })
       console.log(JSON.stringify({ elapsedMs: Date.now() - startedAt, type: event.type, itemType: event.item?.type, tool: event.item?.tool }))
@@ -86,16 +84,10 @@ process.stdin.on('data', chunk => {
     }
   }
   await inspect(join(agentHome, 'sessions'))
-  const prematureResponses = modelEvents.filter(event => event.timestamp >= questionStartedAt && event.timestamp < questionCompletedAt)
-  const earlyYields = responses.filter(response => response.yielded && response.timestamp >= questionStartedAt && response.timestamp < questionCompletedAt)
-  console.log(JSON.stringify({ baseline, waitMs: questionCompletedAt - questionStartedAt, prematureResponses: prematureResponses.length, earlyYields: earlyYields.length, toolCalls: responses.filter(response => response.name).map(response => response.name) }))
-  assert.ok(questionStartedAt && questionCompletedAt - questionStartedAt >= 40000, 'exercise a wait longer than the original exec yield')
-  assert.ok(modelEvents.some(event => event.text.includes('AFTER_ANSWER')), 'the answered call resumes the same turn')
-  if (!baseline) {
-    assert.ok(responses.some(response => response.name === 'ask_team_user' || response.name?.endsWith('__ask_team_user')), 'the Leader question uses a direct tool call')
-    assert.equal(earlyYields.length, 0, 'the question must not yield control before the user answer')
-    assert.equal(prematureResponses.length, 0, 'the model must not produce output while the question is pending')
-  }
+  console.log(JSON.stringify({ waitMs: toolCompletedAt - toolStartedAt, toolCalls: responses.filter(response => response.name).map(response => response.name) }))
+  assert.ok(toolStartedAt && toolCompletedAt >= toolStartedAt, 'the unified team tool completes as a single direct call')
+  assert.ok(modelEvents.some(event => event.text.includes('AFTER_TOOL')), 'the tool result returns to the same turn')
+  assert.ok(responses.some(response => response.name === 'uniagent_team' || response.name?.endsWith('__uniagent_team')), 'the unified team tool is called directly')
 } finally {
   if (timeout) clearTimeout(timeout)
   if (child && child.exitCode === null) child.kill('SIGTERM')

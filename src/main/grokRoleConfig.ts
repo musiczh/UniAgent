@@ -52,7 +52,7 @@ export function grokRoleUnavailableReason(role: AgentRole): string | undefined {
 export function buildGrokSessionMeta(config: SessionConfig): Record<string, unknown> | undefined {
   const meta: Record<string, unknown> = {}
   if (config.permissionMode === 'approve-for-me') meta.autoMode = true
-  if (config.permissionMode === 'full-access') meta.yoloMode = true
+  if ((config.roleSnapshot?.permissionMode || config.permissionMode || 'full-access') === 'full-access') meta.yoloMode = true
   const role = config.roleSnapshot
   if (role) {
     const reason = grokRoleUnavailableReason(role)

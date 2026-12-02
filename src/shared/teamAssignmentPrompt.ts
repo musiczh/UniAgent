@@ -1,27 +1,26 @@
 import type { PermissionMode } from './types'
 
 export const TEAM_ASSIGNMENT_PREFIX = '[团队派单]'
-export const TEAM_ASSIGNMENT_FOOTER = '在当前固定 Session 执行。开始前可 get_team_context；完成后报告结果并结束本轮。'
+export const TEAM_ASSIGNMENT_FOOTER = '在当前固定 Session 执行；完成后直接输出最终结果即可。'
 
 export interface TeamAssignmentPromptPayload {
   assignmentId: string
   attempt: number
   title: string
   goal: string
-  permissionMode?: PermissionMode | string
   expectedOutput: string
-  contextRefs: string[]
-  projectSummary: string
-  sharedContext: {
-    brief: string
-    decisions: string[]
-    openQuestions: string[]
-  }
-  revision: number
+  /** Peer dispatch: the sending member (omitted for Leader dispatches). */
+  fromMemberId?: string
+  fromMemberName?: string
 }
 
-export type ParsedTeamAssignmentPayload = Partial<Omit<TeamAssignmentPromptPayload, 'sharedContext'>> & {
-  sharedContext?: Partial<TeamAssignmentPromptPayload['sharedContext']>
+export interface ParsedTeamAssignmentPayload extends Partial<TeamAssignmentPromptPayload> {
+  /** Historical envelope fields; kept so old persisted dispatch messages still render. */
+  contextRefs?: string[]
+  permissionMode?: PermissionMode | string
+  projectSummary?: string
+  sharedContext?: { brief?: string; decisions?: string[]; openQuestions?: string[] }
+  revision?: number
 }
 
 export type ParsedTeamAssignmentPrompt =
@@ -55,9 +54,13 @@ function normalizePayload(value: Record<string, unknown>): ParsedTeamAssignmentP
     attempt: finiteNumber(value.attempt),
     title: text(value.title),
     goal: text(value.goal),
-    permissionMode: text(value.permissionMode),
     expectedOutput: text(value.expectedOutput),
+    // Peer-dispatch fields stay absent for Leader dispatches so historical
+    // envelopes round-trip byte-for-byte.
+    ...(value.fromMemberId !== undefined ? { fromMemberId: text(value.fromMemberId) } : {}),
+    ...(value.fromMemberName !== undefined ? { fromMemberName: text(value.fromMemberName) } : {}),
     contextRefs: textList(value.contextRefs),
+    permissionMode: text(value.permissionMode),
     projectSummary: text(value.projectSummary),
     sharedContext: shared ? {
       brief: text(shared.brief),
@@ -75,8 +78,8 @@ export function formatTeamAssignmentPrompt(payload: TeamAssignmentPromptPayload)
 
 /**
  * Parse the persisted protocol defensively. JSON objects with missing fields are
- * still useful and render with placeholders; malformed and historical formats
- * retain their complete source text through the `invalid` branch.
+ * still useful and render with placeholders; malformed historical formats retain
+ * their complete source text through the `invalid` branch.
  */
 export function parseTeamAssignmentPrompt(value: unknown): ParsedTeamAssignmentPrompt {
   if (typeof value !== 'string' || !value.startsWith(TEAM_ASSIGNMENT_PREFIX)) {

@@ -3,6 +3,8 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { AssistantCommands } from '../src/main/assistant/commands'
+import { ASSISTANT_APP_TAB_LIMIT, type PersonalAssistant } from '../src/shared/assistant'
+import { applyAssistantAppStartRuntimeConfig, resolveAssistantAppStartConfig } from '../src/shared/assistantConversation'
 import { Orchestrator } from '../src/main/orchestrator'
 import { SessionStore } from '../src/main/sessionStore'
 import { acceptsFeishuAssistant } from '../src/shared/weixin'
@@ -13,7 +15,11 @@ import type { AssistantConversationSelection } from '../src/shared/assistantConv
 assert.equal(acceptsFeishuAssistant({ assistantChannel: 'app' } as any), false)
 const root = await mkdtemp(join(tmpdir(), 'uniagent-assistant-app-'))
 const agent = { id: 'codex', adapter: 'codex', name: 'Codex', bin: '', icon: '', builtin: true, installed: true,
+  lifecycle: { availability: 'available' },
   capabilities: { startupSystemPrompt: true, modelSelect: true, reasoningEffort: true, permissionModes: [{ id: 'ask', label: '询问', hint: '' }] }, models: [{ id: 'chosen', label: 'Chosen', efforts: ['low'] }] } as AgentDef
+const assistant: PersonalAssistant = {
+  id: 'personal', enabled: true, name: '个人助手', defaultAgentId: 'codex', defaultModel: 'chosen', defaultPermissionMode: 'ask', createdAt: 1, updatedAt: 1
+}
 const orchestrator = new Orchestrator(() => agent, new SessionStore(join(root, 'sessions.json')))
 const snapshot = { assistantId: 'personal' as const, soul: '助手', soulRevision: 1, workingRules: '', workingRulesRevision: 1 }
 let defaultsRead = 0
@@ -61,7 +67,87 @@ try {
   await orchestrator.setArchived(selected.id, true)
   const replacement = await commands.openAppConversation()
   assert.notEqual(replacement.id, selected.id, 'archived conversations do not become the active App Tab')
-  console.log('PASS dedicated App assistant: channel isolation, concurrent opening, reuse, /new, durable history archive/unarchive and resident ownership')
+
+  // Multi-tab App session creation, limit, close protection, and last-tab auto replacement.
+  const tab2 = await commands.createAppTab({ agentId: 'codex', model: 'chosen', effort: 'low' }, 'req-tab-2')
+  assert.notEqual(tab2.id, replacement.id)
+  assert.equal(tab2.config.assistantChannel, 'app')
+  assert.equal(tab2.config.model, 'chosen')
+  assert.equal(tab2.config.effort, 'low')
+  assert.equal(tab2.previousSessionId, undefined, 'creating a new tab does not replace an existing tab')
+  assert.equal(orchestrator.getSessionById(replacement.id)?.assistantEndReason, undefined, 'existing App tab stays open')
+  assert.equal((await commands.createAppTab({ agentId: 'codex', model: 'chosen', effort: 'low' }, 'req-tab-2')).id, tab2.id, 'requestId deduplicates App tab creation')
+
+  while (orchestrator.listSessions().filter(s => s.config.assistantChannel === 'app' && !s.assistantEndReason && !s.archived).length < ASSISTANT_APP_TAB_LIMIT - 1) {
+    await commands.createAppTab()
+  }
+  const [tenth, overLimit] = await Promise.allSettled([
+    commands.createAppTab(undefined, 'req-tab-10'),
+    commands.createAppTab(undefined, 'req-tab-11')
+  ])
+  assert.equal(tenth.status, 'fulfilled')
+  assert.equal(overLimit.status, 'rejected')
+  assert.match(String(overLimit.reason), /最多同时打开 10 个 App 对话标签/)
+
+  await assert.rejects(commands.closeAppTab(remote.id), /仅支持关闭 UniAgent App 对话标签/)
+  const targetSession = orchestrator.getSessionById(tab2.id)!
+  targetSession.status = 'running'
+  await assert.rejects(commands.closeAppTab(tab2.id), /运行中的对话不可关闭/)
+  targetSession.status = 'idle'
+  targetSession.recovery = { phase: 'backoff', reason: 'retry' } as any
+  await assert.rejects(commands.closeAppTab(tab2.id), /运行中的对话不可关闭/)
+  targetSession.recovery = undefined
+
+  const closedMid = await commands.closeAppTab(tab2.id)
+  assert.equal(closedMid.closed.id, tab2.id)
+  assert.equal(closedMid.closed.assistantEndReason, 'new')
+  assert.equal(closedMid.replacement, undefined, 'closing one of multiple open tabs does not spawn a replacement')
+  assert.equal(new SessionStore(join(root, 'sessions.json')).load().find(row => row.id === tab2.id)?.assistantEndReason, 'new', 'closed tab moves to history durably')
+
+  const remaining = orchestrator.listSessions().filter(s => s.config.assistantChannel === 'app' && !s.assistantEndReason && !s.archived)
+  for (let i = 0; i < remaining.length - 1; i++) {
+    const res = await commands.closeAppTab(remaining[i].id)
+    assert.equal(res.replacement, undefined)
+  }
+  const lastId = remaining.at(-1)!.id
+  const closedLast = await commands.closeAppTab(lastId)
+  assert.equal(closedLast.closed.id, lastId)
+  assert.equal(closedLast.closed.assistantEndReason, 'new')
+  assert.ok(closedLast.replacement && closedLast.replacement.id !== lastId, 'closing the last App tab auto-creates a fresh conversation')
+  assert.equal(closedLast.replacement?.config.assistantChannel, 'app')
+  assert.equal(closedLast.replacement?.assistantEndReason, undefined)
+  const replacementId = closedLast.replacement!.id
+  await assert.rejects(orchestrator.updateSessionConfig(replacementId, { agentId: 'claude' }), /不能更改已有会话的 Agent/)
+  assert.equal(orchestrator.getSessionById(replacementId)?.config.agentId, 'codex', 'formal App sessions keep the Agent selected for creation')
+  await assert.rejects(commands.closeAppTab(replacementId, { unknown: true } as any), /invalid_assistant_command/)
+  const closedWithoutReplacement = await commands.closeAppTab(replacementId, { createReplacement: false })
+  assert.equal(closedWithoutReplacement.closed.id, replacementId)
+  assert.equal(closedWithoutReplacement.replacement, undefined, 'createReplacement=false leaves the renderer to show a local draft')
+  assert.equal(orchestrator.listSessions().filter(s => s.config.assistantChannel === 'app' && !s.assistantEndReason && !s.archived).length, 0)
+
+  // Real Orchestrator startAppTab path: Plan mode sets collaborationMode='plan' and failed creation leaves no persisted session behind.
+  const storePath = join(root, 'sessions.json')
+  const startCommands = new AssistantCommands(
+    orchestrator,
+    async () => snapshot,
+    async () => {},
+    defaults,
+    async selection => ({ ...resolveAssistantAppStartConfig(assistant, agent, undefined, selection!), workdir: root, assistantSnapshot: snapshot }),
+    async (config, input) => {
+      const effectiveConfig = applyAssistantAppStartRuntimeConfig(config, input)
+      return orchestrator.createSession(effectiveConfig, input.prompt, input.attachments, undefined, undefined, input.activatePlan ? 'plan' : undefined)
+    }
+  )
+  const sessionsBeforeRollback = orchestrator.listSessions().length
+  const persistedBeforeRollback = new SessionStore(storePath).load().length
+  await assert.rejects(
+    startCommands.startAppTab({ agentId: 'codex', model: 'chosen', effort: 'low', permissionMode: 'ask', prompt: '规划一下', activatePlan: true, requestId: 'plan-unsupported' }),
+    /Plan/i,
+    'real orchestrator enforces plan transport validation when collaborationMode=plan is applied'
+  )
+  assert.equal(orchestrator.listSessions().length, sessionsBeforeRollback, 'failed createSession leaves no orphan session in memory')
+  assert.equal(new SessionStore(storePath).load().length, persistedBeforeRollback, 'failed createSession leaves no orphan session on disk')
+  console.log('PASS dedicated App assistant: channel isolation, multi-tab limit/close/optional replacement, Agent lock, Plan/rollback, /new, durable history archive/unarchive and resident ownership')
 } finally {
   orchestrator.disposeAll(); await orchestrator.closeSessionLogs(); await rm(root, { recursive: true, force: true })
 }

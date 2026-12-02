@@ -5,7 +5,7 @@ import { buildGrokSessionMeta, grokRoleUnavailableReason, projectGrokConfigOptio
 const role: AgentRole = { id: 'reviewer', name: 'Reviewer', agentId: 'grok', permissionMode: 'ask' }
 const config: SessionConfig = { agentId: 'grok', workdir: '/tmp/ua-grok-role' }
 
-assert.equal(buildGrokSessionMeta(config), undefined)
+assert.deepEqual(buildGrokSessionMeta(config), { yoloMode: true })
 assert.deepEqual(buildGrokSessionMeta({ ...config, permissionMode: 'approve-for-me' }), { autoMode: true })
 assert.deepEqual(buildGrokSessionMeta({ ...config, permissionMode: 'full-access' }), { yoloMode: true })
 assert.deepEqual(buildGrokSessionMeta({ ...config, roleSnapshot: { ...role, instructions: ' literal $role\n\n<rule/> ' } }), {

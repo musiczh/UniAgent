@@ -65,6 +65,7 @@ assert.equal(byName.projectId.initial_option, '/Users/me/Proj', 'project presele
 assert.equal(byName.requirementId.initial_option, 'req-active', 'requirement preselected from selection')
 assert.deepEqual(byName.requirementId.options.map((o) => o.value), ['__none__', 'req-active', 'req-done'], 'requirement supports none, active and done')
 assert.deepEqual(byName.executor.options.map((o) => o.value), ['agent', 'team'], 'executor switches between one Agent and a team')
+assert.equal(byName.executor.options.find((o) => o.value === 'team')?.text.content, 'agent团队', 'team executor option uses renamed copy')
 assert.equal(byName.agentId.initial_option, 'codex', 'agent preselected from selection')
 assert.equal(byName.model.initial_option, 'gpt-5', 'model preselected from selection')
 assert.equal(byName.effort.initial_option, 'high', 'effort preselected from selection')
@@ -89,6 +90,8 @@ const teamNames = teamCard.body.elements.filter((e) => e.name).map((e) => e.name
 assert.ok(teamNames.includes('requirementId') && teamNames.includes('executor') && teamNames.includes('teamId'))
 assert.ok(!teamNames.includes('agentId') && !teamNames.includes('model') && !teamNames.includes('effort'), 'team mode hides Agent-only fields')
 assert.equal(teamCard.body.elements.find((e) => e.name === 'teamId').initial_option, 'team-1')
+assert.equal(teamCard.body.elements.find((e) => e.name === 'teamId').placeholder?.content, '选择agent团队')
+assert.ok(JSON.stringify(teamCard).includes('**agent团队**'))
 
 // ---- stripMentions clears the @ placeholders a群@ injects ----
 assert.equal(stripMentions('@_user_1  跑一下测试'), '跑一下测试', 'strip a single user mention')

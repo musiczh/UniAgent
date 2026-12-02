@@ -232,8 +232,8 @@ try {
   })
   const planResponse = Orchestrator.prototype.respondToRequest.call(orchestrator, 'plan-session', approvalId, { decision: 'approved' })
   assert.equal(planResponse.handled, true)
-  assert.equal(approvedSession.config.permissionMode, 'ask')
-  assert.deepEqual(switchedModes, ['default'])
+  assert.equal(approvedSession.config.permissionMode, 'full-access')
+  assert.deepEqual(switchedModes, ['bypassPermissions'])
 
   const routedPrompts = []
   const runningSession = { config: { agentId: 'claude' }, status: 'running' }
@@ -286,6 +286,8 @@ try {
 
   const { TeamService } = await server.ssrLoadModule('/src/main/teamService.ts')
   const validateTeam = TeamService.prototype.validateTeam
+  // validateTeam delegates to the private inspectTeam; a bare { agents } stub cannot resolve it.
+  const teamHost = (agents) => Object.assign(Object.create(TeamService.prototype), { agents: () => agents })
   const teamDefinition = {
     leaderMemberId: 'leader',
     members: [
@@ -293,11 +295,15 @@ try {
       { id: 'worker', role: { id: 'codex-worker', name: 'Codex Worker', agentId: 'codex', permissionMode: BUILTIN_AGENTS.find((entry) => entry.id === 'codex').capabilities.permissionModes[0].id } }
     ]
   }
-  validateTeam.call({ agents: () => BUILTIN_AGENTS }, teamDefinition)
-  assert.doesNotThrow(() => validateTeam.call({ agents: () => [
+  validateTeam.call(teamHost(BUILTIN_AGENTS), teamDefinition)
+  assert.doesNotThrow(() => validateTeam.call(teamHost([
+    { ...claudeDef, capabilities: { ...claudeDef.capabilities, steer: true } },
+    BUILTIN_AGENTS.find((entry) => entry.id === 'codex')
+  ]), teamDefinition), 'a steer-capable Claude Leader joins the team')
+  assert.throws(() => validateTeam.call(teamHost([
     { ...claudeDef, capabilities: { ...claudeDef.capabilities, steer: false } },
     BUILTIN_AGENTS.find((entry) => entry.id === 'codex')
-  ] }, teamDefinition), 'teams can continue through queued input without steer')
+  ]), teamDefinition), /不支持运行中补充（steer）/, 'a non-steer Claude seat is rejected by the unified team gate')
 
   const queueStates = await exerciseClaudeQueuePromotion(Orchestrator, claudeDef, createOrchestrator)
   assert.deepEqual(queueStates, { delivered: [], retried: ['pending'], retryNotice: true })

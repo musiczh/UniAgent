@@ -49,6 +49,7 @@ try {
   const sent: string[] = []
   const host = Object.assign(Object.create(Orchestrator.prototype), {
     sessions: new Map([[session.id, session]]), activeQueueItems: new Map(), queues: new Map(), recoveryTurns: new Map(),
+    pendingTeamGates: new Map(), teamTurnDeliveryGates: new Map(), userInterruptedSessions: new Set(),
     currentTurnInput: () => ({ payload: { source: 'app' } }),
     setStatus: (s: Session, status: any) => { s.status = status }, runStreaming: (_s: any, _a: any, text: string) => { sent.push(text) }
   }) as any

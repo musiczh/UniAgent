@@ -1,6 +1,8 @@
-import type { AgentDef, AgentRole, Attachment, ModelDef, ReasoningEffort, SessionConfig, UAEvent } from './types'
+import type { AgentDef, AgentRole, Attachment, ModelDef, ReasoningEffort, SessionConfig, UAEvent, WorkspaceSelection } from './types'
 import { superAgentModels, superAgentUnavailable } from './superAgent.ts'
 import { TASK_DESCRIPTION_TOKEN_LIMIT } from './taskTitle.ts'
+import { sameModelSource } from './agentChoices.ts'
+import { codexModelKey } from './codexModelIdentity.ts'
 import type { RouterReviewPrompt } from './routerReview'
 import type { RouterClarificationOption, RouterClarificationRound } from './routerClarification'
 
@@ -8,6 +10,7 @@ export interface RouterConfig {
   enabled: boolean
   agentId: string
   model: string
+  modelSource?: SessionConfig['modelSource']
   effort?: ReasoningEffort
   version: number
 }
@@ -89,12 +92,22 @@ export function routerScanFor(reading: RouterReading | undefined, scope: RouterS
 }
 export type RouterRequestState = 'queued' | 'routing' | 'needs_input' | 'committing' | 'bound' | 'failed' | 'cancelled'
 export type RouterDelivery = 'pending' | 'queued' | 'accepted' | 'dispatching' | 'running' | 'unknown' | 'finished' | 'failed'
+/**
+ * RouterAgent 的执行方也可以是 agent 团队：它只是「新建任务」时的一种特殊
+ * 执行方，复用已有任务时与普通 Agent 一样沿用任务自身配置。团队任务仍不参与
+ * 复用候选，因此这里只携带创建团队任务所需的身份与工作区选择。
+ */
+export interface RouterTeamExecutor {
+  teamId: string
+  workspaceSelection?: WorkspaceSelection
+}
 export interface RouterInput {
   requestId: string
   prompt: string
   attachments?: Attachment[]
   scope?: RouterScope
   execution?: SessionConfig
+  team?: RouterTeamExecutor
   feishu?: { botAppId: string; chatId: string; rootMessageId: string; cardMessageId: string; threadId?: string }
 }
 export interface RouterRequest extends RouterInput {
@@ -113,7 +126,7 @@ export interface RouterRequest extends RouterInput {
   clarifications?: RouterClarificationRound[]
   routerSessionId?: string
   recovery?: { attempts: 1; previousSessionId: string }
-  failure?: { code: string; sessionId: string }
+  failure?: { code: string; sessionId: string; agentId?: string }
   autoRecovery?: { attempts: number; total: number; phase: 'routing' | 'delivery'; reason: string; nextAt?: number }
   supplements?: Array<{ text: string; question?: string; optionId?: string; attachments?: Attachment[]; sourceId?: string }>
   decision?: RouterDecision
@@ -185,7 +198,7 @@ export interface RouterConversationSession {
 export interface RouterResolution {
   requestId: string
   expectedVersion: number
-  action: 'continue_original' | 'create_new' | 'answer' | 'configure' | 'retry' | 'verify' | 'cancel'
+  action: 'continue_original' | 'create_new' | 'answer' | 'configure' | 'redetect_and_retry' | 'retry' | 'verify' | 'cancel'
   answer?: string
   optionId?: string
   attachments?: Attachment[]
@@ -222,24 +235,41 @@ export function routerOutcomeLabel(request: Pick<RouterRequest, 'state' | 'deliv
 export function routerConfig(raw: unknown): RouterConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...DEFAULT_ROUTER_CONFIG }
   const value = raw as Partial<RouterConfig>
+  const source = value.modelSource
+  const modelSource: SessionConfig['modelSource'] = source?.kind === 'native' ? { kind: source.kind }
+    : (source?.kind === 'third-party' || source?.kind === 'local') && typeof source.sourceId === 'string' && source.sourceId.trim() && source.sourceId.length <= 200
+      ? { kind: source.kind, sourceId: source.sourceId } : undefined
   return { enabled: value.enabled === true, agentId: typeof value.agentId === 'string' ? value.agentId : DEFAULT_ROUTER_CONFIG.agentId,
     model: typeof value.model === 'string' ? value.model : DEFAULT_ROUTER_CONFIG.model,
+    ...(modelSource ? { modelSource } : {}),
     ...(typeof value.effort === 'string' ? { effort: value.effort } : {}),
     version: Number.isSafeInteger(value.version) && value.version! > 0 ? value.version! : 1 }
+}
+export function resolveRouterModel(agent: AgentDef | undefined, selection: Pick<SessionConfig, 'model' | 'modelSource'>): ModelDef | undefined {
+  if (!agent || !selection.model) return undefined
+  const { model, modelSource } = selection
+  const exact = agent.models.filter(row => row.id === model)
+  if (modelSource) return exact.find(row => sameModelSource(row.modelSource, modelSource))
+  if (agent.adapter === 'codex' && model.startsWith('ferry-')) {
+    const ferry = { kind: 'third-party', sourceId: 'ferry' } as const
+    const migratedId = codexModelKey(model, ferry)
+    return agent.models.find(row => (row.id === migratedId || row.id === model) && sameModelSource(row.modelSource, ferry))
+  }
+  return exact.find(row => sameModelSource(row.modelSource, undefined)) ?? (exact.length === 1 ? exact[0] : undefined)
 }
 export function resolveRouterConfig(config: RouterConfig, agents: AgentDef[]): { available: boolean; reason?: string } {
   const agent = agents.find(row => row.id === config.agentId)
   const unavailable = superAgentUnavailable(agent)
   if (unavailable) return { available: false, reason: unavailable }
   if (!agent) return { available: false, reason: '未找到所选 Agent' }
-  const model = agent.models.find(row => row.id === config.model && (!row.modelSource || row.modelSource.kind === 'native'))
+  const model = resolveRouterModel(agent, config)
   if (!model) return { available: false, reason: '所选模型已不可用，请重新选择。' }
   if (!routerModels(agent).includes(model)) return { available: false, reason: '所选 Agent 或模型不支持图片输入，请选择可接收图片的模型。' }
   if (config.effort && !model.efforts.includes(config.effort)) return { available: false, reason: '所选模型不支持此思考强度。' }
   return { available: true }
 }
 export function routerModels(agent: AgentDef): ModelDef[] {
-  return superAgentModels(agent).filter(model => !model.modelSource || model.modelSource.kind === 'native')
+  return superAgentModels(agent)
 }
 export function routerRole(config: SessionConfig): AgentRole | undefined {
   return config.managedPurpose === 'router' ? { id: 'uniagent-router', name: 'RouterAgent', agentId: config.agentId,
@@ -313,4 +343,4 @@ export const ROUTER_SYSTEM_PROMPT = `你是 UniAgent RouterAgent。你的交付�
 
 查询语义：catalog(kind=space) 只列项目，kind=requirement 配合 projectId 查需求。task_briefs(selectedScope) 中 requirement 仅列该需求任务，space 仅列项目直属任务，不包含需求任务；自动候选限近 72 小时且可写。已定位 taskId 可直接 task_detail 读取旧任务或归档资料；复用旧任务需要当前目标明确指向且具有连续性，归档或只读不能分配。默认 task_detail 提供当前关键材料及 sources 目录，sourceRef 读取原文，cursor 续读相同查询。分页完成只代表所述查询范围内的结果，不代表全项目或来源正文完整。列表保留快照版本，旧列表不能证明当前没有候选；版本变化时按需 refresh 相关范围。
 
-提交：使用本轮上下文或最近工具结果的 version，reason 简述项目、需求和任务结论的关键依据。宿主校验身份、硬范围、目标资格、投递版本与防重，不要求提交扫描或证据字段。工具格式或版本错误按回执修正同一目标，不交给用户解决协议错误。可用 initialRequirementContext 传递已读的目标、约束、决定和真实资料入口，含宿主包装最多 2000 token，超限语义压缩后重提；不额外制造业务步骤。澄清只用于路由，宿主只向业务任务投递原输入和原附件。仅在收到 state=bound 且 delivery 为 accepted、queued、running 或 finished 后确认分配成功并结束；needs_input 表示等待补充，unknown 表示待宿主核对，不重复投递。`
+提交：使用本轮上下文或最近工具结果的 version，reason 简述项目、需求和任务结论的关键依据。宿主校验身份、硬范围、目标资格、投递版本与防重，不要求提交扫描或证据字段。工具格式或版本错误按回执修正同一目标，不交给用户解决协议错误。如果是新建任务，可用 initialRequirementContext 传递需求中与任务相关的前置信息，注意只能简单分析任务并从需求已有的相关信息中查找，不能深入去分析探索任务本身，后者属于执行者的范畴，含宿主包装最多 2000 token，超限语义压缩后重提；不额外制造业务步骤。澄清只用于路由，宿主只向业务任务投递原输入和原附件。仅在收到 state=bound 且 delivery 为 accepted、queued、running 或 finished 后确认分配成功并结束；needs_input 表示等待补充，unknown 表示待宿主核对，不重复投递。`

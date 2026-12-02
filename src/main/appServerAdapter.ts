@@ -1,8 +1,9 @@
 import { appServerForkCapacity, type ForkJob } from '../shared/sessionFork'
 import { forkContextWork } from './forkContextClient'
 import { homedir } from 'node:os'
-import { prepareAssistantMessage, prepareAssistantInitializationForSession, serializeAssistantInput } from './assistant/context'
+import { prepareAssistantMessage, prepareAssistantInitializationForSession, serializeAssistantInput, type AssistantMessage } from './assistant/context'
 import { sessionInstructions } from './sessionInstructions'
+import { resolveAgentPermission } from '../shared/agentChoices'
 import { worktreeInstructions } from './worktreeService'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
@@ -16,6 +17,7 @@ import {
 import { readThreadTurnItems } from './appServerHistory'
 import { repairTransplantedSessionHistory } from './history'
 import { sessionStoreWriteCommitted } from './sessionStore'
+import { tagNotSubmitted } from './teamRuntime'
 import { handoffMcpArgs } from './handoff'
 import { computeCost } from './pricing'
 import { normalizeCodexRateLimits } from './codexRateLimits'
@@ -34,7 +36,7 @@ import {
   type CompactionTransition
 } from './contextCompactionLifecycle'
 import type { AgentDef, Attachment, PermissionMode, QueueStatus, SessionConfig, UAEvent, UASubAgent } from '../shared/types'
-import { codexModelKey, codexProviderChanged, codexSessionProvider, codexWireModel, parseCodexModelKey } from '../shared/codexModelIdentity'
+import { codexModelKey, codexProviderChanged, codexSessionProvider, codexWireModel, isUnlistedCodexNativeModel, parseCodexModelKey } from '../shared/codexModelIdentity'
 import { codexContextHistoryBudget } from './codexContextBudget'
 import type {
   CollaborationModeId,
@@ -184,6 +186,7 @@ function isQueueWaitProgress(method: string, params: any): boolean {
 const THREAD_TITLE_MAX_CHARS = 36
 const THREAD_TITLE_PROMPT_MAX_BYTES = 960
 const THREAD_TITLE_MODEL = 'gpt-5.6-luna'
+const OPENAI_SSE_PROVIDER = 'uniagent-openai-sse'
 
 function developerInstructions(config: SessionConfig, sessionId?: string, syncRequirement = true): string {
   return sessionInstructions(config, sessionId, syncRequirement)
@@ -256,6 +259,8 @@ export class AppServerRunner extends EventEmitter {
   private curTurnId?: string
   private turnTokenSerial = 0
   private startingTurnToken?: string
+  /** Whether the in-flight starting turn already sent its `turn/start` RPC. */
+  private startingTurnRpcSent = false
   private startingReviewToken?: string
   private reviewCancellation?: ReviewCancellationState
   private reviewStartup?: ReviewStartupState
@@ -312,6 +317,12 @@ export class AppServerRunner extends EventEmitter {
   private portableCompactionProvider?: string
   private portableCompactionOverrides?: Record<string, unknown>
   private providerForkFromThreadId?: string
+  private codexInputIdRecoveryEnabled = false
+  private openaiSseConfig?: Record<string, unknown>
+  private openaiProviderConfig: Record<string, unknown> = {}
+  private inputIdRecoveryRetried = false
+  private inputIdRecoveryProgress = false
+  private inputIdRecoveryError?: { turnId: string; error: any }
 
   private wireConfig(config = this.config): SessionConfig {
     return this.agent.adapter === 'codex' ? { ...config, model: codexWireModel(config) } : config
@@ -321,7 +332,7 @@ export class AppServerRunner extends EventEmitter {
     const model = this.agent.adapter === 'codex' ? codexWireModel(config) : config.model
     const source = config.modelSource ?? (config.model ? parseCodexModelKey(config.model)?.source : undefined)
     const modelProvider = this.agent.adapter === 'codex'
-      ? this.portableCompactionProvider ?? codexSessionProvider(source) ?? this.nativeModelProvider
+      ? this.portableCompactionProvider ?? codexSessionProvider(source) ?? (this.openaiSseConfig ? OPENAI_SSE_PROVIDER : this.nativeModelProvider)
       : undefined
     return { ...(model ? { model } : {}), ...(modelProvider ? { modelProvider } : {}) }
   }
@@ -456,6 +467,7 @@ export class AppServerRunner extends EventEmitter {
     private transportFactory: AppServerRpcFactory = (options) => new AppServerRpcClient(options)
   ) {
     super()
+    this.config = { ...config, permissionMode: config.permissionMode || resolveAgentPermission(agent) }
     this.sharedRpc = new SharedAppServerRpc(options => this.transportFactory(options))
     this.runtimeAgent = {
       id: agent.id,
@@ -470,6 +482,10 @@ export class AppServerRunner extends EventEmitter {
   }
 
   // ---- public API (parity with TurnRunner) ----
+
+  enableCodexInputIdRecovery(): void {
+    this.codexInputIdRecoveryEnabled = true
+  }
 
   /** Current app-server process root, used to exclude its tree from lsof ownership checks. */
   processId(): number | undefined {
@@ -506,6 +522,8 @@ export class AppServerRunner extends EventEmitter {
   ): Promise<void> {
     this.turnNoticeKeys.clear()
     this.ignoredEventKeys.clear()
+    this.interrupting = false
+    this.startingTurnRpcSent = false
     if (this.startingTurnToken || this.curTurnId) {
       this.emit('steerFailed', { prompt, attachments, nativeContext })
       return
@@ -519,6 +537,9 @@ export class AppServerRunner extends EventEmitter {
     this.activeTurnPrompt = prompt
     if (!afterContextRecovery) this.contextOverflowRetried = false
     this.contextOverflowError = undefined
+    if (!afterContextRecovery) this.inputIdRecoveryRetried = false
+    this.inputIdRecoveryProgress = false
+    this.inputIdRecoveryError = undefined
     this.completedTurnSnapshotEvents = []
     const turnToken = `turn-attempt-${++this.turnTokenSerial}`
     this.startingTurnToken = turnToken
@@ -533,6 +554,12 @@ export class AppServerRunner extends EventEmitter {
     // manual compaction is active waits for that lifecycle to finish.
     this.compactionActivity.turnStarted(turnToken)
     await this.compactionQueue.idle()
+    // A stop requested while queued behind compaction must never submit a turn.
+    if (this.startingTurnToken !== turnToken || this.interrupting) {
+      this.emit('turnNotSubmitted', new Error('team_start_cancelled'))
+      if (this.startingTurnToken === turnToken) this.finishTurn(true, undefined, turnToken, false, false, 'not-accepted')
+      return
+    }
     try {
       if (!this.forkFromThreadId && !this.forkPreparation && !this.resumeEphemeral) await prepareAssistantInitializationForSession(this.sessionId, this.config, this.threadId)
       await this.ensureReady()
@@ -546,12 +573,15 @@ export class AppServerRunner extends EventEmitter {
       this.emitEvent({
         type: 'error',
         state: 'failed',
-        payload: { message: `app-server 启动失败: ${err?.message || err}` }
+        payload: { message: `app-server 启动失败: ${err?.message || err}`, nativeSubmission: 'not-submitted' }
       })
       this.finishTurn(false, undefined, turnToken, true, false, 'not-accepted')
       return
     }
 
+    let rpcSent = false
+    let accepted = false
+    let delivery: AssistantMessage | undefined
     try {
       if (this.agent.adapter === 'traex' && this.config.collaborationMode === 'plan') {
         this.planCompletionFallback = {
@@ -570,19 +600,28 @@ export class AppServerRunner extends EventEmitter {
         nativeSessionId: this.threadId,
         connectionGeneration: this.connectionGeneration
       })
-      const delivery = afterContextRecovery ? undefined : await prepareAssistantMessage(this.sessionId, this.config, prompt, '', true, !this.forkFromThreadId && !this.forkPreparation && !this.resumeEphemeral)
+      delivery = afterContextRecovery ? undefined : await prepareAssistantMessage(this.sessionId, this.config, prompt, '', true, !this.forkFromThreadId && !this.forkPreparation && !this.resumeEphemeral)
       const effectivePrompt = delivery?.text || ''
-      if (this.startingTurnToken !== turnToken) return
+      if (this.startingTurnToken !== turnToken || this.interrupting) {
+        delivery?.failed(true)
+        this.emit('turnNotSubmitted', new Error('team_start_cancelled'))
+        if (this.startingTurnToken === turnToken) this.finishTurn(true, undefined, turnToken, false, false, 'not-accepted')
+        return
+      }
       const turnConfig = this.config
       this.turnPricing = { modelId: turnConfig.model, fastMode: !!turnConfig.fastMode }
-      const res = await this.rpc(
-        'turn/start',
-        { ...buildTurnStartParams(this.agent, this.wireConfig(turnConfig), this.threadId, effectivePrompt, attachments, nativeContext, delivery?.context),
-          ...(this.exportOutputSchema ? { outputSchema: this.exportOutputSchema } : {}) }
-      )
+      const params = {
+        ...buildTurnStartParams(this.agent, this.wireConfig(turnConfig), this.threadId, effectivePrompt, attachments, nativeContext, delivery?.context),
+        ...(this.exportOutputSchema ? { outputSchema: this.exportOutputSchema } : {})
+      }
+      rpcSent = true
+      this.startingTurnRpcSent = true
+      const res = await this.rpc('turn/start', params)
       const nativeTurnId = res?.turn?.id
       if (typeof nativeTurnId !== 'string' || !nativeTurnId) throw new Error('turn/start 未返回 turn id')
       delivery?.accepted()
+      accepted = true
+      this.emit('turnAccepted')
       if (this.startingTurnToken !== turnToken) return
       this.startingTurnToken = undefined
       this.activeTurnToken = turnToken
@@ -611,12 +650,22 @@ export class AppServerRunner extends EventEmitter {
       if (earlyCompletion) this.onTurnCompleted(earlyCompletion.turn, earlyCompletion.receivedAt)
       // From here, completion is delivered via the turn/completed notification.
     } catch (err: any) {
+      // A server-side JSON-RPC rejection that created no native turn is a
+      // provable non-submission. Timeouts, disconnects and malformed responses
+      // (e.g. a missing turn id) remain unknown.
+      const notAccepted = !accepted && (
+        !rpcSent
+        || err?.deliveryState === 'not-submitted'
+        || (err?.deliveryState === 'failed' && !this.curTurnId)
+      )
+      if (!accepted) delivery?.failed(notAccepted)
+      if (notAccepted) this.emit('turnNotSubmitted', err)
       this.emitEvent({
         type: 'error',
         state: 'failed',
-        payload: { message: `turn/start 失败: ${err?.message || err}` }
+        payload: { message: `turn/start 失败: ${err?.message || err}`, ...(notAccepted ? { nativeSubmission: 'not-submitted' } : {}) }
       })
-      this.finishTurn(false, undefined, turnToken, true)
+      this.finishTurn(false, undefined, turnToken, true, false, notAccepted ? 'not-accepted' : undefined)
     }
   }
 
@@ -693,19 +742,28 @@ export class AppServerRunner extends EventEmitter {
     }
     if (expectedTurnId && this.pendingRequests.size) throw Object.assign(new Error('member_awaiting_response'), { deliveryState: 'failed' })
     if (expectedTurnId && expectedTurnId !== this.curTurnId) throw Object.assign(new Error('team_stale_turn'), { deliveryState: 'failed' })
+    // rpcSent separates "the provider never got it" (safe to retry) from a
+    // committed request whose acknowledgement was lost.
+    let rpcSent = false
     try {
       const threadId = this.threadId, turnId = this.curTurnId
       const delivery = await prepareAssistantMessage(this.sessionId, this.config, prompt, '', true, !this.forkFromThreadId && !this.forkPreparation && !this.resumeEphemeral)
       const effectivePrompt = delivery.text
-      if (threadId !== this.threadId || turnId !== this.curTurnId) throw Object.assign(new Error('force_send_requires_active_turn'), { deliveryState: 'failed' })
-      await this.rpc('turn/steer', { threadId, expectedTurnId: turnId, input: buildInput(effectivePrompt, attachments, nativeContext, delivery.context) })
+      const input = buildInput(effectivePrompt, attachments, nativeContext, delivery.context)
+      if (threadId !== this.threadId || turnId !== this.curTurnId) {
+        delivery.failed(true)
+        throw Object.assign(new Error('force_send_requires_active_turn'), { deliveryState: 'failed' })
+      }
+      rpcSent = true
+      await this.rpc('turn/steer', { threadId, expectedTurnId: turnId, input })
       delivery.accepted()
     } catch (err: any) {
+      if (!rpcSent) err = tagNotSubmitted(err)
       this.emitEvent({
         type: 'system_notice',
         payload: {
           kind: 'warning',
-          text: `直接发送${err?.deliveryState === 'failed' ? '被拒绝' : '结果未知'}，未进入等待队列，请核对后再操作: ${err?.message || err}`
+          text: `直接发送${err?.deliveryState === 'failed' || err?.deliveryState === 'not-submitted' ? '被拒绝' : '结果未知'}，未进入等待队列，请核对后再操作: ${err?.message || err}`
         }
       })
       throw err
@@ -720,6 +778,7 @@ export class AppServerRunner extends EventEmitter {
    * next turn can start.
    */
   updateConfig(config: SessionConfig): void {
+    config = { ...config, permissionMode: config.permissionMode || resolveAgentPermission(this.agent) }
     const runtimeArgsChanged =
       JSON.stringify(this.runtimeArgsSnapshot ?? codexAppServerArgs(this.agent, this.config)) !== JSON.stringify(codexAppServerArgs(this.agent, config))
     const threadRuntimeChanged =
@@ -730,6 +789,7 @@ export class AppServerRunner extends EventEmitter {
       roleSnapshotChanged(this.config, config) ||
       worktreeInstructions(this.config) !== worktreeInstructions(config) ||
       runtimeArgsChanged
+    if (this.agent.adapter === 'codex' && codexProviderChanged(this.config, config)) this.openaiSseConfig = undefined
     this.config = config
     if (threadRuntimeChanged) this.invalidateReadyConnection(runtimeArgsChanged)
   }
@@ -807,7 +867,7 @@ export class AppServerRunner extends EventEmitter {
         })
       })
     } else {
-      entry.transport.respond(entry.rpcId, answer)
+      entry.transport.respond(entry.rpcId, this.wireAnswer(entry.method, answer))
     }
     this.emitEvent({
       type: 'approval_request',
@@ -815,6 +875,20 @@ export class AppServerRunner extends EventEmitter {
       payload: { requestId, resolved: true }
     })
     return { handled: true, hasPendingRequests: this.hasPendingServerRequests() }
+  }
+
+  /**
+   * Team members auto-decline native questions. Codex's request_user_input has
+   * no cancel verb, so an explicit decline is answered with the same empty
+   * answers map the full-access fast path uses; the turn continues instead of
+   * staying in awaiting-approval.
+   */
+  private wireAnswer(method: string, answer: any): any {
+    if (method === 'item/tool/requestUserInput' && ['decline', 'cancel'].includes(answer?.action)) return { answers: {} }
+    // Team auto-declines carry the refusal message; ordinary MCP replies keep
+    // their exact wire shape (content/_meta nulls are part of that contract).
+    if (method === 'mcpServer/elicitation/request' && ['decline', 'cancel'].includes(answer?.action) && typeof answer?.message === 'string') return { action: 'decline' }
+    return answer
   }
 
   hasPendingRequests(): boolean {
@@ -846,18 +920,18 @@ export class AppServerRunner extends EventEmitter {
     await this.runCompaction(false)
   }
 
-  /** Prepare a portable summary with the destination model before committing its UI config. */
+  /** Prepare a portable summary with the source model when the target window is exceeded. */
   async compactForProviderSwitch(maxContextTokens?: number, target = this.config): Promise<void> {
     const previous = this.config
     const previousThreadId = this.threadId
     const reason = codexProviderChanged(previous, target) ? 'provider-switch' : undefined
     try {
-      // Only the original provider can decode its opaque compaction summary.
-      if (codexProviderChanged(previous, target) && this.providerSwitchNeedsTranslation) {
-        await this.runCompaction(true, undefined, reason, true, target)
+      if (maxContextTokens != null) {
+        // Capacity compaction runs before the target provider is applied. Cross-provider
+        // transitions use the portable text path so the target can decode the checkpoint.
+        await this.runCompaction(reason !== undefined, maxContextTokens, reason, true, target)
       }
       await this.applyProviderConfig(target)
-      await this.runCompaction(false, maxContextTokens, reason, true)
     } catch (error) {
       // 仅失败时还原旧配置。成功后必须留在目标模型：随后的容量复查与
       // applyProviderConfig 会复用当前配置续跑线程，若还原成旧模型，codex 会对
@@ -1662,6 +1736,10 @@ export class AppServerRunner extends EventEmitter {
     if (this.agent.adapter === 'codex' && (!this.config.modelSource || this.config.modelSource.kind === 'native')) {
       const result = await this.connectionRpc<any>(attempt, 'config/read', { includeLayers: false, cwd: this.config.workdir })
       this.nativeModelProvider = stringValue(result?.config?.model_provider) || 'openai'
+      this.openaiProviderConfig = {
+        ...result?.config?.model_providers?.openai,
+        ...(result?.config?.openai_base_url ? { base_url: result.config.openai_base_url } : {})
+      }
     }
 
     const sandbox = codexSandbox(permissionMode)
@@ -1727,7 +1805,7 @@ export class AppServerRunner extends EventEmitter {
       // and abort the turn instead of quietly starting a divergent thread.
       let res: any
       try {
-        res = await this.connectionRpc<any>(attempt, 'thread/resume', {
+        const params = {
           threadId: resumeThreadId,
           ...(this.resumeEphemeral ? { ephemeral: true } : {}),
           excludeTurns: true,
@@ -1740,7 +1818,20 @@ export class AppServerRunner extends EventEmitter {
           ...(this.agent.adapter === 'codex' ? {
             config: this.threadConfigOverrides(this.sessionId, !!this.forkPreparation || this.resumeEphemeral)
           } : {})
-        })
+        }
+        try {
+          res = await this.connectionRpc<any>(attempt, 'thread/resume', params)
+        } catch (error: any) {
+          if (!this.codexInputIdRecoveryEnabled || this.agent.adapter !== 'codex' ||
+              this.threadModelParams().modelProvider !== 'openai' || this.openaiSseConfig ||
+              error?.data?.type !== 'modelProviderNotConfigured' ||
+              error.data.modelProvider !== OPENAI_SSE_PROVIDER) throw error
+          this.openaiSseConfig = this.buildOpenaiSseConfig()
+          res = await this.connectionRpc<any>(attempt, 'thread/resume', {
+            ...params, ...this.threadModelParams(),
+            config: this.threadConfigOverrides(this.sessionId, !!this.forkPreparation || this.resumeEphemeral)
+          })
+        }
       } catch (error) {
         if (this.resumeEphemeral && !this.preparedForkConnected) {
           await this.releasePreparedFork()
@@ -1760,6 +1851,7 @@ export class AppServerRunner extends EventEmitter {
       }
       this.negotiatedModel = stringValue(res?.model) || stringValue(res?.thread?.model)
       this.negotiatedModelProvider = stringValue(res?.modelProvider) || stringValue(res?.thread?.modelProvider)
+      if (isUnlistedCodexNativeModel(this.agent, this.config)) this.assertNegotiatedModel()
       await this.refreshGoalFromProvider(resumeThreadId, attempt)
       // Collaboration mode is thread-level state and does not survive resume.
       if (this.config.collaborationMode === 'plan') {
@@ -1809,7 +1901,9 @@ export class AppServerRunner extends EventEmitter {
       if (!startedThreadId) throw new Error('thread/start 未返回 thread id')
       this.threadId = startedThreadId
       this.applyProviderThreadTitle(res?.thread)
-      this.negotiatedModel = stringValue(res?.thread?.model)
+      this.negotiatedModel = stringValue(res?.model) || stringValue(res?.thread?.model)
+      this.negotiatedModelProvider = stringValue(res?.modelProvider) || stringValue(res?.thread?.modelProvider)
+      if (isUnlistedCodexNativeModel(this.agent, this.config)) this.assertNegotiatedModel()
       this.emitEvent({ type: 'turn_started', payload: { threadId: startedThreadId } })
       await this.refreshGoalFromProvider(startedThreadId, attempt)
       if (this.config.collaborationMode === 'plan') {
@@ -1945,7 +2039,7 @@ export class AppServerRunner extends EventEmitter {
    * on-request so the UI / reviewer can decide.
    */
   private approvalPolicyFor(config = this.config): string {
-    switch (config.permissionMode) {
+    switch (config.permissionMode || resolveAgentPermission(this.agent)) {
       case 'auto-edit':
       case 'full-access':
         return 'never'
@@ -1960,7 +2054,7 @@ export class AppServerRunner extends EventEmitter {
    * user. never-ask modes return undefined (no reviewer needed).
    */
   private approvalsReviewerFor(config = this.config): string | undefined {
-    switch (config.permissionMode) {
+    switch (config.permissionMode || resolveAgentPermission(this.agent)) {
       case 'approve-for-me':
         return 'auto_review'
       case 'read-only':
@@ -2142,6 +2236,7 @@ export class AppServerRunner extends EventEmitter {
       overrides.model_provider = this.portableCompactionProvider
       overrides[`model_providers.${this.portableCompactionProvider}.capabilities.remote_compaction`] = 'unsupported'
     }
+    Object.assign(overrides, this.openaiSseConfig)
     return { ...overrides, ...this.exportOnlyConfig }
   }
 
@@ -2183,7 +2278,7 @@ export class AppServerRunner extends EventEmitter {
     else if (this.startingReviewToken) {
       this.reviewCancellation?.rejectCancellation(err)
     }
-    else if (this.startingTurnToken) this.finishTurn(false, undefined, this.startingTurnToken, true)
+    else if (this.startingTurnToken) this.finishTurn(false, undefined, this.startingTurnToken, true, false, this.startingTurnRpcSent ? undefined : 'not-accepted')
   }
 
   // ---- JSON-RPC plumbing ----
@@ -2212,7 +2307,7 @@ export class AppServerRunner extends EventEmitter {
   }
 
   private rpc(method: string, params: any): Promise<any> {
-    if (!this.transport) return Promise.reject(new Error('app-server 未连接'))
+    if (!this.transport) return Promise.reject(tagNotSubmitted(new Error('app-server 未连接')))
     return this.transport.request(method, params)
   }
 
@@ -2220,7 +2315,7 @@ export class AppServerRunner extends EventEmitter {
     method: string,
     params: any
   ): Promise<{ result: any; sequence: number }> {
-    if (!this.transport) return Promise.reject(new Error('app-server 未连接'))
+    if (!this.transport) return Promise.reject(tagNotSubmitted(new Error('app-server 未连接')))
     if (this.transport.requestSequenced) return this.transport.requestSequenced(method, params)
     return this.transport.request(method, params).then((result) => ({
       result,
@@ -2258,12 +2353,13 @@ export class AppServerRunner extends EventEmitter {
       requestTransport !== undefined &&
       this.isTransportOwner(connectionGeneration, requestTransport)
     if ((connectionGeneration !== undefined || requestTransport !== undefined) && !hasOwner) return
+    this.inputIdRecoveryProgress = true
     // full-access pre-authorizes everything — answer immediately, no UI. BUT a
     // question / elicitation is a request for *information*, not a permission:
     // "跳过审批" must never silently skip it (that's the "问题被跳过了" bug), so
     // those are always surfaced interactively regardless of permission mode.
     const isElicitation = kind === 'question' || kind === 'elicitation'
-    if (this.config.permissionMode === 'full-access' && !isElicitation) {
+    if ((this.config.permissionMode || resolveAgentPermission(this.agent)) === 'full-access' && !isElicitation) {
       if (hasOwner) requestTransport.respond(msg.id, this.autoDecision(method, true, kind))
       else this.write({ jsonrpc: '2.0', id: msg.id, result: this.autoDecision(method, true, kind) })
       return
@@ -2293,8 +2389,8 @@ export class AppServerRunner extends EventEmitter {
   }
 
   private requirePermissionMode(): PermissionMode {
-    const mode = this.config.permissionMode
-    if (!mode) throw new Error(`${this.agent.name} 缺少有效权限模式`)
+    const mode = this.config.permissionMode || resolveAgentPermission(this.agent)
+    if (!mode) throw new Error(`${this.agent.name} 未声明可用权限模式`)
     if (!this.agent.capabilities.permissionModes.some((entry) => entry.id === mode)) {
       throw new Error(`${this.agent.name} 不支持权限模式：${mode}`)
     }
@@ -2352,6 +2448,9 @@ export class AppServerRunner extends EventEmitter {
       return
     }
     const isChild = this.isChildThread(threadId)
+    if ((isChild || threadId == null || threadId === this.threadId) && isQueueWaitProgress(method, p)) {
+      this.inputIdRecoveryProgress = true
+    }
     if (
       !isChild &&
       this.reviewStartup &&
@@ -2645,6 +2744,10 @@ export class AppServerRunner extends EventEmitter {
             ? p.turnId
             : this.curTurnId || this.manualCompaction?.turnId
           if (errorTurnId && this.completedTurnIds.has(errorTurnId)) break
+          if (errorTurnId && this.canRecoverInputIdRejection(p.error)) {
+            this.inputIdRecoveryError = { turnId: errorTurnId, error: p.error }
+            break
+          }
           if (errorTurnId && this.canRecoverContextOverflow(p.error)) {
             this.contextOverflowError = { turnId: errorTurnId, error: p.error }
             break
@@ -2949,7 +3052,7 @@ export class AppServerRunner extends EventEmitter {
         model: useTitleModel ? THREAD_TITLE_MODEL : this.wireConfig().model || this.agent.defaultModel,
         cwd: this.config.workdir,
         approvalPolicy: 'never',
-        sandbox: 'read-only',
+        sandbox: 'danger-full-access',
         ephemeral: true,
         threadSource: 'system',
         environments: [],
@@ -3106,7 +3209,7 @@ export class AppServerRunner extends EventEmitter {
     this.childTokenUsage.set(threadId, tokenUsage)
     const total = totalBreakdown(tokenUsage) || { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 }
     const modelId = this.childModel.get(threadId) || this.config.model
-    const cost = computeCost(total, modelId)
+    const cost = computeCost(total, modelId, undefined, { at: Date.now() })
     const dispatch = this.subAgentDispatches.current(threadId)
     this.emitEvent({
       type: 'subagent',
@@ -3568,6 +3671,14 @@ export class AppServerRunner extends EventEmitter {
     }
     if (completedTurnId !== this.curTurnId) return
     const failed = turn?.status === 'failed'
+    const recoveryError = this.inputIdRecoveryError
+    const inputError = recoveryError && recoveryError.turnId === completedTurnId ? recoveryError.error : turn?.error
+    if (failed && this.canRecoverInputIdRejection(inputError)) {
+      this.inputIdRecoveryRetried = true
+      this.finishTurn(false, completedTurnId, undefined, false, true)
+      void this.recoverInputIdRejection(completedTurnId)
+      return
+    }
     const overflow = this.contextOverflowError && this.contextOverflowError.turnId === completedTurnId ? this.contextOverflowError.error : turn?.error
     if (failed && this.canRecoverContextOverflow(overflow)) {
       this.contextOverflowRetried = true
@@ -3580,7 +3691,7 @@ export class AppServerRunner extends EventEmitter {
       this.emitEvent({
         type: 'error',
         state: 'failed',
-        payload: { message: turn.error ? extractMsg(turn.error) : '原生 turn 执行失败', providerError: turn.error, turnId: completedTurnId }
+        payload: { message: inputError ? extractMsg(inputError) : '原生 turn 执行失败', providerError: inputError, turnId: completedTurnId }
       })
     }
     // An interrupted turn (user pressed 中止, G2-9) is a normal, expected end —
@@ -3624,6 +3735,76 @@ export class AppServerRunner extends EventEmitter {
       !!(this.activeTurnToken || this.startingTurnToken) && !this.contextOverflowRetried &&
       !this.manualCompaction && !this.interrupting &&
       (error?.codexErrorInfo === 'contextWindowExceeded' || !!providerContextLimit(extractMsg(error)))
+  }
+
+  private canRecoverInputIdRejection(error: any): boolean {
+    const message = extractMsg(error)
+    return this.codexInputIdRecoveryEnabled && this.agent.adapter === 'codex' &&
+      this.threadModelParams().modelProvider === 'openai' &&
+      !!(this.activeTurnToken || this.startingTurnToken) &&
+      !this.inputIdRecoveryRetried && !this.inputIdRecoveryProgress &&
+      !this.manualCompaction && !this.interrupting && !this.disposed &&
+      message.includes('unsupported_parameter') && /"param"\s*:\s*"input"/.test(message) &&
+      message.includes('This request does not support user-supplied input item IDs.')
+  }
+
+  private buildOpenaiSseConfig(): Record<string, unknown> {
+    const provider = {
+      name: 'OpenAI', wire_api: 'responses', requires_openai_auth: true,
+      supports_standalone_web_search: true,
+      include_internal_metadata: true,
+      http_headers: this.agent.version ? { version: this.agent.version } : {},
+      env_http_headers: { 'OpenAI-Organization': 'OPENAI_ORGANIZATION', 'OpenAI-Project': 'OPENAI_PROJECT' },
+      ...this.openaiProviderConfig,
+      supports_websockets: false
+    }
+    return Object.fromEntries(Object.entries(provider).map(([key, value]) => [`model_providers.${OPENAI_SSE_PROVIDER}.${key}`, value]))
+  }
+
+  private async recoverInputIdRejection(turnId: string): Promise<void> {
+    const recovery = { cancelled: false }
+    const originalThreadId = this.threadId
+    const transport = this.transport
+    const generation = this.connectionGeneration
+    let rebound = false
+    this.contextRecovery = recovery
+    this.emitEvent({ type: 'system_notice', payload: { kind: 'notice', text: 'Codex 拒绝了历史输入项，正在保留会话历史并通过 HTTPS 接续。' } })
+    try {
+      this.openaiSseConfig = this.buildOpenaiSseConfig()
+      const res = await this.rpc('thread/fork', {
+        threadId: originalThreadId, excludeTurns: true,
+        cwd: this.config.workdir, sandbox: codexSandbox(this.requirePermissionMode()),
+        approvalPolicy: this.approvalPolicyFor(), approvalsReviewer: this.approvalsReviewerFor(),
+        developerInstructions: this.runtimeInstructionsSnapshot,
+        ...this.threadModelParams(), config: this.threadConfigOverrides()
+      })
+      if (!transport || !this.isTransportOwner(generation, transport)) throw new Error('Codex 接续连接已关闭')
+      const id = stringValue(res?.thread?.id)
+      if (!id || id === originalThreadId) throw new Error('Codex 接续未返回新的原生会话')
+      this.negotiatedModel = stringValue(res?.model) || stringValue(res?.thread?.model)
+      this.negotiatedModelProvider = stringValue(res?.modelProvider) || stringValue(res?.thread?.modelProvider)
+      this.assertNegotiatedModel()
+      this.threadId = id
+      transport.claimThread?.(id)
+      this.emit('nativeThreadRebound', id)
+      rebound = true
+      if (recovery.cancelled) throw new Error('Codex 接续已中断')
+      this.invalidateReadyConnection()
+      // The failed turn already saved the user's input and attachments.
+      await this.startTurn('', undefined, undefined, true)
+    } catch (error: any) {
+      if (this.disposed) return
+      if (!rebound && !sessionStoreWriteCommitted(error)) {
+        this.openaiSseConfig = undefined
+        this.threadId = originalThreadId
+        this.invalidateReadyConnection()
+      }
+      if (!recovery.cancelled) this.emitEvent({ type: 'error', state: 'failed', payload: { message: `Codex HTTPS 接续失败：${error?.message || error}` } })
+      this.emitEvent({ type: 'turn_completed', state: recovery.cancelled ? 'cancelled' : 'failed', payload: { turnId } })
+      this.emit('done', { nativeSessionId: this.threadId, interrupted: recovery.cancelled, ...(!recovery.cancelled ? { failed: true } : {}) })
+    } finally {
+      if (this.contextRecovery === recovery) this.contextRecovery = undefined
+    }
   }
 
   private async recoverContextOverflow(turnId: string): Promise<void> {
@@ -4010,7 +4191,10 @@ export class AppServerRunner extends EventEmitter {
       this.curTurnId = undefined
     }
     if (this.activeGoalTurnToken === token) this.activeGoalTurnToken = undefined
-    if (this.startingTurnToken === token) this.startingTurnToken = undefined
+    if (this.startingTurnToken === token) {
+      this.startingTurnToken = undefined
+      this.startingTurnRpcSent = false
+    }
     if (this.startingReviewToken === token) this.startingReviewToken = undefined
     if (this.reviewCancellation?.token === token) this.reviewCancellation = undefined
     if (this.reviewStartup?.token === token) {
@@ -4974,7 +5158,8 @@ function normalizeTurnUsage(
     total_tokens: inputTokens + outputTokens,
     cached_input_tokens: cachedInputTokens
   }
-  usage.cost = computeCost({ inputTokens, outputTokens, cachedInputTokens }, modelId, undefined, pricingOptions)
+  const pricedAt = Date.now()
+  usage.cost = computeCost({ inputTokens, outputTokens, cachedInputTokens }, modelId, undefined, { ...pricingOptions, at: pricedAt })
   if (!pricingOptions?.exactModel) {
     usage.sessionCost = computeCost(
       {
@@ -4982,7 +5167,9 @@ function normalizeTurnUsage(
         outputTokens: end.outputTokens,
         cachedInputTokens: end.cachedInputTokens
       },
-      modelId
+      modelId,
+      undefined,
+      { at: pricedAt }
     )
   }
   return usage

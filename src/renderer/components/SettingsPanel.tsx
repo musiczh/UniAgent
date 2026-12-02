@@ -11,14 +11,17 @@ import { FeishuBinding } from './AssistantFeishuBinding'
 import { FeishuNotificationSettings } from './FeishuNotificationSettings'
 import { FeishuRoutingSettings } from './FeishuRoutingSettings'
 import { TeamManagement } from './TeamManagement'
+import { teamAgentUnavailableReason, teamEligibilityShortLabel } from '@shared/teamEligibility'
 import type { TeamDefinition } from '@shared/teamTypes'
 import { RequirementSettings } from './RequirementSettings'
 import { RequirementTaskSettings } from './RequirementTaskSettings'
 import { CodexModelSettings } from './CodexModelSettings'
+import type { ModelSourceOpenTarget } from './ModelSourceSettings'
 
 import { DeepSeekSettings } from './DeepSeekSettings'
 import { AgentVersionWarning } from './AgentVersionWarning'
 import { MCodeSettings } from './MCodeSettings'
+import { StepCodeSettings } from './StepCodeSettings'
 import { CliAgentSettings } from './CliAgentSettings'
 
 import { isCliSetupId } from '@shared/agentSetup'
@@ -28,7 +31,8 @@ import { ZCodeSettings } from './ZCodeSettings'
 import { KimiSettings } from './KimiSettings'
 import { kimiErrorCopy } from '@shared/kimiErrors'
 import { ZCODE_MODEL_SERVICES, type ZCodeConfigurationSnapshot, type ZCodeModelService } from '@shared/zcode'
-import { useEffect, useRef, useState, type Dispatch, type SetStateAction, type MutableRefObject, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type Dispatch, type SetStateAction, type MutableRefObject, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import type {
   AgentDef,
   AgentPref,
@@ -386,12 +390,13 @@ export function SettingsPanel({
   onAgentsChanged,
   onAgentEnabledChange,
   onOpenSync,
-  onBack, initialCategory = 'general', initialTeamId, windowed = false,
+  onBack, initialCategory = 'general', initialTeamId, initialModelSource, windowed = false,
   onCategoryChange, onSidebarShortcutsChange, navigationGuard, navigationKey, onOpenSession,
   onRequirementsEnabledChange, onSidebarStyleChange, onOpenScope, e2eFixtures = false, onForkSame = () => {}, onImport = () => {}, onForkCross = () => {}
 }: {
   initialCategory?: SettingsCategory
   initialTeamId?: string
+  initialModelSource?: ModelSourceOpenTarget
   /** 全窗模式（左侧侧边栏快捷入口打开）：去掉设置内侧栏与「‹ 设置」头部，标题为分类名。 */
   windowed?: boolean
   onCategoryChange?: (category: SettingsCategory) => void
@@ -424,9 +429,19 @@ export function SettingsPanel({
   const [detailView, setDetailView] = useState<string | null>(initialCategory === 'teams' ? initialTeamId || null : null)
   const [diag, setDiag] = useState<DiagnosticEntry[]>([])
   const [teams, setTeams] = useState<TeamDefinition[]>([])
+  const [teamUnavailableReasons, setTeamUnavailableReasons] = useState<Record<string, string>>({})
+  const [teamMemberUnavailableReasons, setTeamMemberUnavailableReasons] = useState<Record<string, Record<string, string>>>({})
   const [teamError, setTeamError] = useState('')
-  const refreshTeams = () => { void window.uniagent.teamCatalog().then(c => { setTeams(c.teams); setTeamError(c.errors.join('；')) }).catch(e => setTeamError(String(e))) }
-  useEffect(() => { refreshTeams(); return window.uniagent.onTeamChanged(refreshTeams) }, [])
+  const refreshTeams = () => {
+    void window.uniagent.teamCatalog().then(c => {
+      setTeams(c.teams)
+      setTeamUnavailableReasons(c.unavailableReasons || {})
+      setTeamMemberUnavailableReasons(c.memberUnavailableReasons || {})
+      setTeamError(c.errors.join('；'))
+    }).catch(e => setTeamError(String(e)))
+  }
+  useEffect(() => window.uniagent.onTeamChanged(refreshTeams), [])
+  useEffect(() => { refreshTeams() }, [agents])
   const [roles, setRoles] = useState<AgentRoleCatalogEntry[]>([])
   const [rolesError, setRolesError] = useState('')
   useEffect(() => window.uniagent.onUniAgentManagementChanged(resource => {
@@ -505,6 +520,10 @@ export function SettingsPanel({
     })
     window.uniagent.getPrefs().then(setPrefs)
     window.uniagent.listProjects().then(setProjects)
+    // 项目归档/改名等变更可能来自侧边栏或详情页，设置页需要同步刷新。
+    const refreshProjects = (): void => { window.uniagent.listProjects().then(setProjects).catch(() => {}) }
+    const offProjects = window.uniagent.onProjectsChanged?.(refreshProjects)
+    window.addEventListener('uniagent-projects-changed', refreshProjects)
     window.uniagent.getAppVersion().then(setAppVersion)
     // 需求4 — pull the current bridge status and subscribe to install/connection
     // progress so the badge + wizard reflect the main process live.
@@ -520,6 +539,8 @@ export function SettingsPanel({
     })
     return () => {
       appUpdateRequest.current.invalidate()
+      offProjects?.()
+      window.removeEventListener('uniagent-projects-changed', refreshProjects)
       off()
       offDiagnostic()
     }
@@ -534,7 +555,20 @@ export function SettingsPanel({
 
   useEffect(() => {
     quotaMounted.current = true
-    return () => { quotaMounted.current = false }
+    const offQuota = window.uniagent.onAgentQuotaChanged?.((update) => {
+      if (!quotaMounted.current) return
+      setQuotaByAgent(current => {
+        const previous = current[update.agentId]
+        if (update.quota && previous && (previous.capturedAt ?? 0) > (update.quota.capturedAt ?? 0)) {
+          return update.quota.stale ? { ...current, [update.agentId]: { ...previous, stale: true } } : current
+        }
+        return { ...current, [update.agentId]: update.quota }
+      })
+    })
+    return () => {
+      quotaMounted.current = false
+      offQuota?.()
+    }
   }, [])
 
   // 控制台是查询失败时的回退入口，不影响支持原生额度查询的 Agent。
@@ -1035,9 +1069,9 @@ export function SettingsPanel({
               onOpenRouter={() => setCategory('requirement-tasks')}
             />}
           </div>}
-          {category === 'codex-sources' && <div className="set-page"><CodexModelSettings navigationGuard={sourceNavigationGuard} onModelsChanged={async () => onAgentsChanged(await window.uniagent.getLifecycleSnapshot())} /></div>}
+          {category === 'codex-sources' && <div className="set-page"><CodexModelSettings hideTitle={windowed} navigationGuard={sourceNavigationGuard} initialTarget={initialModelSource} onModelsChanged={async () => onAgentsChanged(await window.uniagent.getLifecycleSnapshot())} /></div>}
           
-          {category === 'teams' && <div className="set-page">{teamError && <p className="team-error">{teamError}</p>}<TeamManagement kind="teams" initialTeamId={detailView || undefined} teams={teams} agents={agents} spaces={projects} onChanged={refreshTeams} /></div>}
+          {category === 'teams' && <div className="set-page">{teamError && <p className="team-error">{teamError}</p>}<TeamManagement kind="teams" initialTeamId={detailView || undefined} teams={teams} teamUnavailableReasons={teamUnavailableReasons} teamMemberUnavailableReasons={teamMemberUnavailableReasons} agents={agents} spaces={projects} onChanged={refreshTeams} onOpenSession={onOpenSession} /></div>}
           {category === 'requirements'  && <div className="set-page"><RequirementSettings
             enabled={appConfig?.requirementsEnabled === true}
             onBrowse={id => onOpenScope?.({ kind: 'requirement', id })}
@@ -1061,7 +1095,7 @@ export function SettingsPanel({
                 const progress = agentDetectionProgress(a)
                 const detectionError = !retrying && a.lifecycle?.detectionStatus === 'failed' ? a.lifecycle.detectionError || '检测失败，请重试。' : ''
                 const detectionCopy = kimiErrorCopy(detectionError)
-                const detectionText = detectionError ? detectionCopy?.hint || detectionError : ''
+                const detectionText = detectionError ? a.lifecycle?.detectionErrorSummary || detectionCopy?.hint || detectionError : ''
                 const runtimeStatus = retrying ? { label: progress.label, tone: 'off' } : detectionError ? { label: '检测失败', tone: 'warn' } : agentRuntimeStatus(a)
                 const updateAvailable = a.lifecycle?.updateStatus === 'available' && a.lifecycle.selfUpdateSupported !== false
                 const updating = busyAgent === a.id || a.lifecycle?.updateStatus === 'updating'
@@ -1174,11 +1208,21 @@ export function SettingsPanel({
                     { isCliSetupId(a.id) ? <CliAgentSettings key={a.id} agent={a} onRedetect={() => handleDetectAgent(a.id)} installation={installation} defaultParameters={defaultParameters} onOpenModels={() => setCategory('codex-sources')} /> : a.adapter === 'deepseek' ? <DeepSeekSettings agent={a} onRedetect={() => handleDetectAgent(a.id)} installation={installation} defaultParameters={defaultParameters} /> : a.adapter === 'mcode' ? <MCodeSettings agent={a} onRedetect={() => handleDetectAgent(a.id)} installation={installation} defaultParameters={defaultParameters} /> : a.adapter === 'zcode' ?
                       <ZCodeSettings agent={a} onRedetect={() => handleDetectAgent(a.id)}>
                         {(present, ready) => <>{installation}{!ready && <ZCodeConfigurationGroup onRedetect={() => window.uniagent.getLifecycleSnapshot().then(onAgentsChanged)} disabled={!present} />}{ready && defaultParameters}</>}
-                      </ZCodeSettings> : a.adapter === 'kimi' ? <KimiSettings agent={a} installation={installation} defaultParameters={defaultParameters} /> : <>
+                      </ZCodeSettings> : a.adapter === 'stepcode' ? <StepCodeSettings agent={a} onRedetect={() => handleDetectAgent(a.id)} installation={installation} defaultParameters={defaultParameters} /> : a.adapter === 'kimi' ? <KimiSettings agent={a} installation={installation} defaultParameters={defaultParameters} /> : <>
                       {installation}
                       {defaultParameters}
                     </>}
                     {a.adapter === 'codex' && (a.lifecycle?.availability === 'available' || a.lifecycle?.lastReadyAt) && <CodexQuotaGroup />}
+                    {a.adapter === 'antigravity' && (a.lifecycle?.availability === 'available' || a.lifecycle?.lastReadyAt) && <SetGroup title="用量额度" action={<button className="set-mini-btn" onClick={() => void window.uniagent.getAgentQuota(a.id, true).then(quota => setQuotaByAgent(previous => ({ ...previous, [a.id]: quota }))).catch(() => {})}>刷新额度</button>}>
+                      {quotaByAgent[a.id]?.windows?.length ? quotaByAgent[a.id]!.windows!.map((win, index) => {
+                        const remaining = Math.max(0, Math.min(100, 100 - win.usedPercent))
+                        const cls = remaining <= 5 ? ' danger' : remaining <= 20 ? ' warn' : ''
+                        return <div className={`row set-quota-row${cls}`} key={`${win.label}-${index}`}>
+                          <div className="r-main"><div className="r-label">{win.label}</div><div className="r-sub">{quotaByAgent[a.id]?.stale ? '刷新失败，显示上次结果' : 'Antigravity 原生账户额度'}</div></div>
+                          <div className="r-control set-quota-ctl"><span className={`set-remain${cls}`}>剩余 {remaining.toFixed(1)}%</span><span className="set-bar"><i style={{ width: `${win.usedPercent}%` }} /></span><span className="set-sub-r">{win.resetsAt ? new Date(win.resetsAt).toLocaleString() + ' 重置' : '未提供重置时间'}</span></div>
+                        </div>
+                      }) : <SetRow label="暂无可用额度" sub="点击刷新读取 Antigravity 原生模型组和窗口；查询失败不会显示为零额度。" />}
+                    </SetGroup>}
                     </div>
                     {!retrying && prefsError[a.id] && <div className="settings-cli-error">{prefsError[a.id]}</div>}
                     {!retrying && lifecycleError[a.id] && <div className="settings-cli-error">{lifecycleError[a.id]}</div>}
@@ -1263,7 +1307,7 @@ export function SettingsPanel({
                         const enabled = configuredAgentIds.includes(a.id)
                         // Managed CLIs ship their own installer; their detail view
                         // is the only place the full setup flow lives.
-                        const managedSetup = isCliSetupId(a.id) || ['deepseek', 'kimi', 'zcode', 'mcode', 'nika'].includes(a.adapter)
+                        const managedSetup = isCliSetupId(a.id) || ['deepseek', 'kimi', 'zcode', 'mcode', 'stepcode', 'nika'].includes(a.adapter)
                         return (
                           <SetRow
                             key={a.id}
@@ -1308,7 +1352,7 @@ export function SettingsPanel({
                   : roles.find((item) => item.role.id === roleDetailId) || null
                 if (roleDetailId === 'new' || entry) {
                   const defaultAgent = installed[0] || agents[0]
-                  const defaultPermission = defaultAgent?.capabilities.permissionModes[0]?.id || 'read-only'
+                  const defaultPermission = resolveAgentPermission(defaultAgent) || 'full-access'
                   return (
                     <RoleDetail
                       key={detailView}
@@ -1542,7 +1586,11 @@ function FeishuSection({
           label="默认项目"
           sub="用于手动归属；自动路由不受默认项目限制"
           control={<SetSelect className="agent-default-select" ariaLabel="默认项目" value={config?.defaultProjectId || projects.find((project) => project.isDefault)?.id || 'default'} onChange={(value) => onPatch({ defaultProjectId: value })}>
-            {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+            {projects.filter((project) => !project.archived).map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+            {(() => {
+              const current = config?.defaultProjectId ? projects.find((project) => project.id === config.defaultProjectId) : undefined
+              return current?.archived ? <option value={current.id}>{current.name}（已归档）</option> : null
+            })()}
           </SetSelect>}
         />
       </SetGroup>
@@ -1626,11 +1674,12 @@ function supportsClaudeRoleRestrictions(version: string | undefined): boolean {
   return !!parts && (parts[0] > 2 || (parts[0] === 2 && (parts[1] > 1 || (parts[1] === 1 && parts[2] >= 296))))
 }
 
-export function RoleDetail({ agents, projects, entry, role, onBack, onSave, onDelete, teamScope = false, saveGlobal, inline = false, onClose }: {
+export function RoleDetail({ agents, projects, entry, role, memberUnavailableReason, onBack, onSave, onDelete, teamScope = false, saveGlobal, inline = false, onClose }: {
   agents: AgentDef[]
   projects: Project[]
   entry: AgentRoleCatalogEntry | null
   role: AgentRole
+  memberUnavailableReason?: string
   onBack: () => void
   onSave: (role: AgentRole) => void | Promise<void>
   onDelete?: () => void | Promise<void>
@@ -1657,6 +1706,12 @@ export function RoleDetail({ agents, projects, entry, role, onBack, onSave, onDe
   const [toolsText, setToolsText] = useState((role.toolPolicy?.tools || []).join('\n'))
   const [busy, setBusy] = useState(false)
   const [saveError, setSaveError] = useState('')
+  const [agentMenuOpen, setAgentMenuOpen] = useState(false)
+  const [hoveredAgentId, setHoveredAgentId] = useState('')
+  const agentMenuRef = useRef<HTMLDivElement | null>(null)
+  const agentTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const agentMenuPanelRef = useRef<HTMLDivElement | null>(null)
+  const [agentMenuStyle, setAgentMenuStyle] = useState<CSSProperties | null>(null)
 
   const agent = agents.find((item) => item.id === agentId)
   const models = agent?.models ?? []
@@ -1670,7 +1725,8 @@ export function RoleDetail({ agents, projects, entry, role, onBack, onSave, onDe
   const selectedPermission = resolveAgentPermission(agent, permissionMode)
   const thinkingOptions = nativeThinking ? selectedModel?.thinkingOptions || [] : []
   const claudeRestrictions = agent?.adapter === 'claude' && supportsClaudeRoleRestrictions(agent.version)
-  const stableACP = !!agent && ['deepseek', 'grok', 'kimi', 'mcode', 'zcode', 'nika'].includes(agent.adapter)
+  const deepseek = agent?.adapter === 'deepseek'
+  const stableACP = !!agent && !deepseek && (['grok', 'kimi', 'mcode', 'zcode', 'nika'].includes(agent.adapter) || agent.adapter === 'antigravity' && !agent.capabilities.startupSystemPrompt)
   const skillsSupported = claudeRestrictions
   const toolsSupported = !!agent && (claudeRestrictions || (agent.adapter === 'traex' && !agent.capabilities.streaming))
   const skillsSupportNote = agent?.adapter === 'kimi' || agent?.adapter === 'grok'
@@ -1682,12 +1738,12 @@ export function RoleDetail({ agents, projects, entry, role, onBack, onSave, onDe
   const permissionModes = agent?.capabilities.permissionModes ?? []
   const skills = parseRoleList(skillsText)
   const tools = parseRoleList(toolsText)
-  const policyUnavailable = (skillsMode !== 'all' && !skillsSupported) || (toolMode !== 'inherit' && !toolsSupported)
-  const valid = !!prefs && !!name.trim() && !!agent && agent.adapter !== 'generic' && !!selectedPermission && !policyUnavailable && (!stableACP || !instructions.trim()) &&
+  const policyUnavailable = !teamScope && ((skillsMode !== 'all' && !skillsSupported) || (toolMode !== 'inherit' && !toolsSupported))
+  const valid = !!prefs && !!name.trim() && !!agent && agent.adapter !== 'generic' && !!selectedPermission && !policyUnavailable && (!stableACP || deepseek || !instructions.trim()) &&
     (projectMode === 'follow' || !!projectId) &&
     (!kimiThinking || !nativeThinking || thinkingOptions.includes(kimiThinking)) &&
-    (skillsMode !== 'allowlist' || skills.length > 0) &&
-    (toolMode === 'inherit' || toolMode === 'allow-only' || tools.length > 0)
+    (teamScope || skillsMode !== 'allowlist' || skills.length > 0) &&
+    (teamScope || toolMode === 'inherit' || toolMode === 'allow-only' || tools.length > 0)
   const dirty = name !== role.name || instructions !== (role.instructions || '') ||
     agentId !== role.agentId || model !== (role.model || '') || effort !== (role.effort || '') || kimiThinking !== (role.kimiThinking || role.zcodeThinking || '') ||
     permissionMode !== role.permissionMode || projectMode !== (role.projectId ? 'fixed' : 'follow') ||
@@ -1701,9 +1757,99 @@ export function RoleDetail({ agents, projects, entry, role, onBack, onSave, onDe
     if (effort && !efforts.includes(effort as ReasoningEffort)) setEffort('')
     if (kimiThinking && !thinkingOptions.includes(kimiThinking)) setKimiThinking('')
     if (permissionMode && !permissionModes.some((item) => item.id === permissionMode)) {
-      setPermissionMode(permissionModes[0]?.id || '')
+      setPermissionMode(resolveAgentPermission(agent) || '')
     }
   }, [effort, efforts, kimiThinking, thinkingOptions, model, models, permissionMode, permissionModes])
+
+  useEffect(() => {
+    if (busy) setAgentMenuOpen(false)
+  }, [busy])
+
+  // The team Agent picker is a custom listbox: macOS native <select> disables
+  // options without a hover tooltip, which would hide the eligibility reason.
+  useEffect(() => {
+    if (!agentMenuOpen) return
+    const onPointerDown = (event: MouseEvent): void => {
+      const target = event.target as Node
+      if (!agentMenuRef.current?.contains(target) && !agentMenuPanelRef.current?.contains(target)) {
+        setAgentMenuOpen(false)
+      }
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      setAgentMenuOpen(false)
+      agentTriggerRef.current?.focus()
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [agentMenuOpen])
+
+  useLayoutEffect(() => {
+    if (!agentMenuOpen) {
+      setAgentMenuStyle(null)
+      setHoveredAgentId('')
+      return
+    }
+    const place = (): void => {
+      const anchor = agentTriggerRef.current?.getBoundingClientRect()
+      const menu = agentMenuPanelRef.current
+      if (!anchor || !menu || (anchor.width === 0 && anchor.height === 0)) return
+      const margin = 12
+      const gap = 6
+      const width = Math.min(Math.max(anchor.width, 280), Math.max(0, window.innerWidth - margin * 2))
+      const left = Math.max(margin, Math.min(anchor.left, window.innerWidth - width - margin))
+      const spaceBelow = Math.max(0, window.innerHeight - anchor.bottom - margin - gap)
+      const spaceAbove = Math.max(0, anchor.top - margin - gap)
+      const desiredHeight = Math.min(320, menu.scrollHeight + 48)
+      const openAbove = spaceBelow < desiredHeight && spaceAbove > spaceBelow
+      const sideSpace = openAbove ? spaceAbove : spaceBelow
+      const next: CSSProperties = sideSpace >= 120
+        ? openAbove
+          ? { left, bottom: Math.max(margin, window.innerHeight - anchor.top + gap), top: 'auto', width, maxHeight: Math.min(320, sideSpace) }
+          : { left, top: anchor.bottom + gap, bottom: 'auto', width, maxHeight: Math.min(320, sideSpace) }
+        : { left, top: margin, bottom: 'auto', width, maxHeight: Math.min(320, Math.max(80, window.innerHeight - margin * 2)) }
+      setAgentMenuStyle((previous) => {
+        if (
+          previous &&
+          previous.left === next.left &&
+          previous.top === next.top &&
+          previous.bottom === next.bottom &&
+          previous.width === next.width &&
+          previous.maxHeight === next.maxHeight
+        ) {
+          return previous
+        }
+        return next
+      })
+    }
+    const onScroll = (event: Event): void => {
+      if (agentMenuPanelRef.current?.contains(event.target as Node)) return
+      place()
+    }
+    place()
+    const observer = typeof ResizeObserver !== 'undefined' && agentTriggerRef.current ? new ResizeObserver(place) : null
+    if (observer && agentTriggerRef.current) observer.observe(agentTriggerRef.current)
+    window.addEventListener('resize', place)
+    window.addEventListener('scroll', onScroll, true)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('resize', place)
+      window.removeEventListener('scroll', onScroll, true)
+    }
+  }, [agentMenuOpen])
+
+  function chooseAgent(nextId: string): void {
+    const next = agents.find((item) => item.id === nextId)
+    if (!next || teamAgentUnavailableReason(next)) return
+    setAgentId(nextId); setModel(''); setEffort(''); setKimiThinking(''); setPermissionMode(resolveAgentPermission(next) || '')
+    setAgentMenuOpen(false)
+  }
 
   async function submit(): Promise<void> {
     if (!valid || busy) return
@@ -1718,8 +1864,8 @@ export function RoleDetail({ agents, projects, entry, role, onBack, onSave, onDe
         ...(zcode && selectedThinking ? { zcodeThinking: selectedThinking } : {}),
         ...(projectMode === 'fixed' ? { projectId } : {}),
         ...(instructions.trim() ? { instructions: instructions.trim() } : {}),
-        ...(skillsMode === 'none' ? { skills: [] } : skillsMode === 'allowlist' ? { skills } : {}),
-        ...(toolMode === 'inherit' ? {} : { toolPolicy: { mode: toolMode, tools } })
+        ...(teamScope ? {} : { ...(skillsMode === 'none' ? { skills: [] } : skillsMode === 'allowlist' ? { skills } : {}),
+          ...(toolMode === 'inherit' ? {} : { toolPolicy: { mode: toolMode, tools } }) })
       })
     } catch (error) {
       setSaveError(error instanceof Error ? error.message : '角色保存失败，请检查配置后重试')
@@ -1746,7 +1892,7 @@ export function RoleDetail({ agents, projects, entry, role, onBack, onSave, onDe
       <div className="set-detail-top role-detail-top">
         {teamScope ? <button className="team-back-icon" aria-label={inline ? '返回成员列表' : '返回团队'} disabled={busy} onClick={onBack}><UiIcon name="chevron-right" size={20} /></button> : <button className="set-back" onClick={onBack}><span className="set-caret"><UiIcon name="chevron-right" size={15} /></span>返回角色</button>}
         <div className="set-detail-title">
-          <div className="sdt-main"><h2>{inline ? '创建团队专属角色' : role.id ? name || '角色' : '新建角色'}</h2><div className="set-detail-sub">{teamScope ? '角色在团队项目绑定的目录中运行' : '保存后立即出现在 MCP 角色列表中'}</div></div>
+          <div className="sdt-main"><h2>{inline ? '创建团队专属角色' : role.id ? name || '角色' : '新建角色'}</h2><div className="set-detail-sub">{teamScope ? '角色在团队项目绑定的目录中运行；Skills 与工具沿用 Agent 默认设置' : '保存后立即出现在 MCP 角色列表中'}</div></div>
           {role.id && <span className="auto-badge paused">自定义</span>}
           {!inline && saveGlobal && <span className="team-switch-label">同时保存到角色列表<ToggleSwitch checked={saveGlobal.checked} label="同时保存到角色列表" disabled={busy} onChange={saveGlobal.onChange} /></span>}
           {!inline && <button className="set-save-btn" disabled={!valid || !dirty || busy} onClick={() => void submit()}><UiIcon name="check" size={13} />{busy ? '保存中…' : dirty ? '保存' : '已保存'}</button>}
@@ -1758,6 +1904,14 @@ export function RoleDetail({ agents, projects, entry, role, onBack, onSave, onDe
         <span className="update-alert-ic"><UiIcon name={entry.executable ? 'check' : 'warn'} size={16} /></span>
         <div className="update-alert-body"><div className="update-alert-title">{entry.executable ? '当前可通过 MCP 调用' : '当前不可调用'}</div>{entry.unavailableReason && <div className="update-alert-sub">{entry.unavailableReason}</div>}</div>
       </div>}
+      {!entry && memberUnavailableReason && <div className="team-alert-error" role="alert" style={{ marginBottom: 22 }}>
+        <span className="team-alert-ic"><UiIcon name="warn" size={16} /></span>
+        <div className="team-alert-body">
+          <div className="team-alert-title">当前成员配置不可用</div>
+          <div className="team-alert-reason">{memberUnavailableReason}</div>
+          <div className="team-alert-hint">请修改下方配置后点击右上角「保存」</div>
+        </div>
+      </div>}
 
       <SetGroup title="基本信息" pad>
         <div className="set-fld"><label>角色名称</label><input className="set-fld-inp" value={name} autoFocus placeholder="例如：代码审查员" onChange={(event) => setName(event.target.value)} /></div>
@@ -1766,7 +1920,29 @@ export function RoleDetail({ agents, projects, entry, role, onBack, onSave, onDe
 
       <SetGroup title="运行配置" pad>
         <div className="set-fld-row">
-          <div className="set-fld"><label>Agent</label><SetSelect ariaLabel="角色 Agent" value={agentId} onChange={(value) => { const next = agents.find((item) => item.id === value); setAgentId(value); setModel(''); setEffort(''); setKimiThinking(''); setPermissionMode(next?.capabilities.permissionModes[0]?.id || '') }}><option value="">选择 Agent</option>{agents.filter((item) => item.adapter !== 'generic').map((item) => <option key={item.id} value={item.id}>{item.name}{item.incompatible ? '（不兼容）' : item.lifecycle?.availability === 'available' ? '' : '（不可用）'}</option>)}</SetSelect></div>
+          <div className="set-fld"><label>Agent</label>{teamScope ? <div className="team-agent-picker" ref={agentMenuRef}>
+            <button ref={agentTriggerRef} type="button" className={'team-agent-trigger' + (agentMenuOpen ? ' is-open' : '')} aria-label="角色 Agent" aria-haspopup="listbox" aria-expanded={agentMenuOpen} disabled={busy} onClick={() => setAgentMenuOpen(open => !open)}>
+              <span>{agent?.name || '选择 Agent'}</span><UiIcon name="chevron-down" size={12} />
+            </button>
+            {agent && teamAgentUnavailableReason(agent) && <div className="set-detail-sub team-agent-current-warn" role="status">当前 Agent 不可加入团队：{teamAgentUnavailableReason(agent)}</div>}
+            {agentMenuOpen && typeof document !== 'undefined' && createPortal(<div ref={agentMenuPanelRef} className="team-agent-menu" role="listbox" aria-label="角色 Agent"
+              style={agentMenuStyle ?? { visibility: 'hidden', left: 0, top: 0 }} onClick={(event) => event.stopPropagation()}>
+              {agents.filter((item) => item.adapter !== 'generic').map((item) => {
+                const reason = teamAgentUnavailableReason(item)
+                const selected = item.id === agentId
+                const common = { key: item.id, className: 'team-agent-option' + (selected ? ' is-selected' : '') + (reason ? ' is-unavailable' : ''), 'data-agent-id': item.id, title: reason }
+                return reason
+                  ? <div {...common} role="option" aria-selected={selected} aria-disabled="true" data-reason={reason}
+                    onMouseEnter={() => setHoveredAgentId(item.id)} onMouseLeave={() => setHoveredAgentId(current => current === item.id ? '' : current)}>
+                    <span className="team-agent-dot" /><span className="team-agent-name">{item.name}</span><span className="team-agent-meta warn">{teamEligibilityShortLabel(reason)}</span>
+                    <span className={'team-agent-tip' + (hoveredAgentId === item.id ? ' is-shown' : '')} role="tooltip">{reason}</span>
+                  </div>
+                  : <button {...common} type="button" role="option" aria-selected={selected} onClick={() => chooseAgent(item.id)}>
+                    <span className="team-agent-dot available" /><span className="team-agent-name">{item.name}</span><span className="team-agent-meta">{selected ? '已选择' : '可用'}</span>
+                  </button>
+              })}
+            </div>, document.body)}
+          </div> : <SetSelect ariaLabel="角色 Agent" value={agentId} onChange={(value) => { const next = agents.find((item) => item.id === value); setAgentId(value); setModel(''); setEffort(''); setKimiThinking(''); setPermissionMode(resolveAgentPermission(next) || '') }}><option value="">选择 Agent</option>{agents.filter((item) => item.adapter !== 'generic').map((item) => <option key={item.id} value={item.id}>{item.name}{item.incompatible ? '（不兼容）' : item.lifecycle?.availability === 'available' ? '' : '（不可用）'}</option>)}</SetSelect>}</div>
           <div className="set-fld"><label>模型</label><SetSelect ariaLabel="角色模型" value={selectedModel?.id || ''} disabled={!agent || models.length === 0} onChange={(value) => { setModel(value); setEffort(''); setKimiThinking('') }}>{models.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}</SetSelect></div>
         </div>
         <div className="set-fld-row">
@@ -1802,11 +1978,14 @@ export function RoleDetail({ agents, projects, entry, role, onBack, onSave, onDe
             </label>
           </div>
         </div>}
-        {!teamScope && projectMode === 'fixed' && <div className="set-fld"><label>固定项目</label><SetSelect ariaLabel="角色固定项目" value={projectId} onChange={setProjectId}><option value="">选择项目</option>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</SetSelect></div>}
+        {!teamScope && projectMode === 'fixed' && <div className="set-fld"><label>固定项目</label><SetSelect ariaLabel="角色固定项目" value={projectId} onChange={setProjectId}><option value="">选择项目</option>{projects.filter((project) => !project.archived).map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}{(() => {
+          const current = projects.find((project) => project.id === projectId)
+          return current?.archived ? <option value={current.id}>{current.name}（已归档）</option> : null
+        })()}</SetSelect></div>}
       </SetGroup>
 
-      <SetGroup title="Skills 与工具" pad>
-        {agent && <div className="set-detail-sub">{stableACP ? `${agent.name}：${zcode ? '支持模型、思考深度、权限与项目预设' :  '稳定 ACP 仅支持模型、权限与项目预设'}；角色系统指令、Skills 筛选与工具限制暂不开放。` : <>{agent.name}：支持角色指令；Skills {skillsSupported ? '支持全部、禁用及精确指定' : '仅支持全部'}；工具{toolsSupported ? '支持继承、仅允许及禁止指定' : '仅支持继承 Agent 默认工具'}。</>}</div>}
+      {!teamScope && <SetGroup title="Skills 与工具" pad>
+        {agent && <div className="set-detail-sub">{deepseek ? `${agent.name}：支持角色描述；Skills 筛选与工具限制暂不开放。` : stableACP ? `${agent.name}：${zcode ? '支持模型、思考深度、权限与项目预设' :  '稳定 ACP 仅支持模型、权限与项目预设'}；角色系统指令、Skills 筛选与工具限制暂不开放。` : <>{agent.name}：支持角色指令；Skills {skillsSupported ? '支持全部、禁用及精确指定' : '仅支持全部'}；工具{toolsSupported ? '支持继承、仅允许及禁止指定' : '仅支持继承 Agent 默认工具'}。</>}</div>}
         <div className="set-fld-row">
           <div className="set-fld"><label>Skills</label><SetSelect ariaLabel="角色 Skills 策略" value={skillsMode} onChange={(value) => setSkillsMode(value as 'all' | 'none' | 'allowlist')}><option value="all">全部 Skills（默认）</option><option value="none" disabled={!skillsSupported}>禁用全部 Skills{!skillsSupported ? '（暂不支持）' : ''}</option><option value="allowlist" disabled={!skillsSupported}>仅指定 Skills{!skillsSupported ? '（暂不支持）' : ''}</option></SetSelect>{skillsSupportNote && <div className="set-detail-sub">{skillsSupportNote}</div>}</div>
           <div className="set-fld"><label>工具策略</label><SetSelect ariaLabel="角色工具策略" value={toolMode} onChange={(value) => setToolMode(value as 'inherit' | 'allow-only' | 'deny-only')}><option value="inherit">继承 Agent 默认工具</option><option value="allow-only" disabled={!toolsSupported}>仅允许指定工具{!toolsSupported ? '（暂不支持）' : ''}</option><option value="deny-only" disabled={!toolsSupported}>禁止指定工具{!toolsSupported ? '（暂不支持）' : ''}</option></SetSelect>{!toolsSupported && <div className="set-detail-sub">当前 Agent 不支持此角色工具限制；请继承默认工具。</div>}</div>
@@ -1814,7 +1993,7 @@ export function RoleDetail({ agents, projects, entry, role, onBack, onSave, onDe
         {skillsMode === 'allowlist' && <div className="set-fld"><label>允许的 Skills（每行或逗号分隔）</label><textarea className="set-fld-inp mono" rows={4} value={skillsText} placeholder="例如：bits-code-guard" onChange={(event) => setSkillsText(event.target.value)} /></div>}
         {toolMode !== 'inherit' && <div className="set-fld"><label>{toolMode === 'allow-only' ? '允许的工具' : '禁止的工具'}（每行或逗号分隔）</label><textarea className="set-fld-inp mono" rows={4} value={toolsText} placeholder={kimi || agent?.adapter === 'claude' ? '例如：Read, Grep, Glob' : agent?.adapter === 'grok' ? '例如：read_file, grep, list_dir' : '例如：read_file, search, git_diff'} onChange={(event) => setToolsText(event.target.value)} /><div className="set-detail-sub">{toolMode === 'allow-only' ? '留空表示禁用全部工具；请填写当前 Agent 的原生工具名称，不支持的名称会显示具体原因。' : '请填写当前 Agent 的原生工具名称；不支持的名称会显示具体原因。'}</div></div>}
         {policyUnavailable && <div className="set-detail-sub" role="alert">当前配置包含不支持的策略；请将 Skills 改为全部，或将工具策略改为继承后保存。</div>}
-      </SetGroup>
+      </SetGroup>}
 
       {stableACP && instructions.trim() && <div className="set-detail-sub" role="alert">当前 Agent 不支持角色系统指令，原文已保留。清空角色描述后可保存基础参数预设，或切换到支持角色指令的 Agent。</div>}
       {inline ? <div className="team-role-modal-actions">{saveGlobal && <span className="team-switch-label">同时保存到角色列表<ToggleSwitch checked={saveGlobal.checked} label="同时保存到角色列表" disabled={busy} onChange={saveGlobal.onChange} /></span>}{saveError && <span className="dirty unsaved">{saveError}</span>}<button className="set-mini-btn" disabled={busy} onClick={onClose}>取消</button><button className="set-save-btn" disabled={!valid || !dirty || busy} onClick={() => void submit()}><UiIcon name="check" size={13} />{busy ? '保存中…' : dirty ? '保存' : '已保存'}</button></div> : <div className="set-detail-bar">{onDelete && <button className="set-mini-btn ghost danger" disabled={busy} onClick={() => void remove()}><UiIcon name="trash" size={13} />删除角色</button>}{saveError && <span className="dirty unsaved">{saveError}</span>}</div>}

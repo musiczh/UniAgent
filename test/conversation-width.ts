@@ -111,9 +111,12 @@ for (const entry of result.measurements) {
   for (const name of names) {
     assert.ok(entry.items.some(item => item.name.split(' ').includes(name)), `${entry.label}: missing ${name} coverage`)
   }
+  const anchor = entry.items.find((item: any) => item.name.split(' ').includes('composer-wrap'))
+  assert.ok(anchor, `${entry.label}: missing composer-wrap anchor`)
   for (const item of entry.items) {
     assert.ok(Math.abs(item.width - entry.expected) <= 1, `${entry.label}/${item.name}: expected ${entry.expected}px, got ${item.width}px`)
-    assert.ok(Math.abs(item.left - (item.right - item.scrollbar)) <= 1, `${entry.label}/${item.name}: gutters within the scroll viewport must remain symmetric; ${JSON.stringify(item)}`)
+    assert.ok(Math.abs(item.left - item.right) <= 1, `${entry.label}/${item.name}: gutters within the session view must remain symmetric; ${JSON.stringify(item)}`)
+    assert.ok(Math.abs(item.left - anchor.left) <= 1 && Math.abs(item.right - anchor.right) <= 1, `${entry.label}/${item.name}: edges must align with composer-wrap (${JSON.stringify({ item, anchor })})`)
     assert.ok(item.left >= 19 && item.left <= 121, `${entry.label}/${item.name}: gutter must stay within 20–120px`)
   }
   if (entry.side) {

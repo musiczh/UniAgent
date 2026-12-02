@@ -89,13 +89,13 @@ test('legacy Plan preferences migrate by the resolved agent adapter and round-tr
 
   const migrated = store.get()
   assert.deepEqual(migrated.lastByAgent['custom-codex'], {
-    model: 'gpt-5', permissionMode: 'read-only', collaborationMode: 'plan'
+    model: 'gpt-5', permissionMode: 'full-access', collaborationMode: 'plan'
   })
   assert.deepEqual(migrated.lastByAgent['custom-traex'], {
-    permissionMode: 'read-only', collaborationMode: 'plan'
+    permissionMode: 'full-access', collaborationMode: 'plan'
   })
-  assert.deepEqual(migrated.lastByAgent['custom-claude'], { permissionMode: 'plan' })
-  assert.deepEqual(migrated.lastByAgent.unknown, { permissionMode: 'plan' })
+  assert.deepEqual(migrated.lastByAgent['custom-claude'], { permissionMode: 'full-access' })
+  assert.deepEqual(migrated.lastByAgent.unknown, { permissionMode: 'full-access' })
   assert.equal('null-entry' in migrated.lastByAgent, false)
   assert.equal('array-entry' in migrated.lastByAgent, false)
   assert.equal('number-entry' in migrated.lastByAgent, false)
@@ -106,7 +106,7 @@ test('legacy Plan preferences migrate by the resolved agent adapter and round-tr
   }).get(), migrated, 'migration must be idempotent after the first persisted rewrite')
 
   const updated = store.set('custom-codex', { collaborationMode: 'default' })
-  assert.equal(updated.lastByAgent['custom-codex'].permissionMode, 'read-only')
+  assert.equal(updated.lastByAgent['custom-codex'].permissionMode, 'full-access')
   assert.equal(updated.lastByAgent['custom-codex'].collaborationMode, 'default')
   assert.deepEqual(new PrefsStore(file, (agentId: string) => {
     const adapter = adapters.get(agentId)

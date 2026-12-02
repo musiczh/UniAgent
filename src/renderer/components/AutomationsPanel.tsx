@@ -191,7 +191,9 @@ export function AutomationsPanel({ onOpenSession, embedded = false, requirements
       void window.uniagent.listProjects().then(setProjects).catch(() => setProjects([]))
     }
     load()
-    return window.uniagent.onLifecycleProgress(load)
+    const offLifecycle = window.uniagent.onLifecycleProgress(load)
+    const offProjects = window.uniagent.onProjectsChanged?.(load)
+    return () => { offLifecycle(); offProjects?.() }
   }, [])
   useEffect(() => () => detailRequest.current.invalidate(), [])
 
@@ -605,7 +607,7 @@ function AutomationEditor({
     name: task.name, prompt: task.prompt ?? '', schedule: task.schedule ?? '', model: task.model ?? '',
     effort: detail?.reasoningEffort ?? '', agentId: task.agentId,
     taskScope: detail?.taskScope ?? task.taskScope ?? { kind: 'space', projectId: detail?.projectId ?? task.projectId ?? projects.find(project => project.isDefault)?.id ?? '' },
-    permissionMode: detail?.permissionMode ?? agents.find(agent => agent.id === task.agentId)?.capabilities.permissionModes[0]?.id ?? ''
+    permissionMode: resolveAgentPermission(agents.find(agent => agent.id === task.agentId), detail?.permissionMode) ?? ''
   }
   const [saved, setSaved] = useState(first)
   const [values, setValues] = useState(first)
@@ -636,10 +638,13 @@ function AutomationEditor({
   const requirementId = values.taskScope.kind === 'requirement' ? values.taskScope.requirementId : undefined
   const requirement = requirements.find(item => item.id === requirementId)
   const projectId = values.taskScope.kind === 'space' ? values.taskScope.projectId : requirement?.projectId ?? ''
+  const ownerArchived = !!projects.find(project => project.id === projectId)?.archived
   const scopeError = requirementId ? !requirementsEnabled ? '需求功能已停用，请改选项目后保存' : requirementsLoading ? '正在读取需求…' : requirementsError ? '需求读取失败，请重试或改选项目' :
     !requirement || requirement.status === 'archived' ? '所选需求已不可用，请重新选择' :
-    !projects.some(project => project.id === projectId) ? '需求未绑定有效主项目，请先编辑需求' : '' :
-    !projects.some(project => project.id === projectId) ? '请选择有效项目' : ''
+    !projects.some(project => project.id === projectId) ? '需求未绑定有效主项目，请先编辑需求' :
+    ownerArchived ? '需求主项目已归档，请先编辑需求或恢复项目' : '' :
+    !projects.some(project => project.id === projectId) ? '请选择有效项目' :
+    ownerArchived ? '所选项目已归档，请先恢复项目或重新选择' : ''
   const valid = !!prefs && values.name.trim() && schedule.ok && !scheduleError && (native || schedule.freq !== 'once') &&
     (!native || (values.prompt.trim() && available && !scopeError &&
       !!permissionMode && (!agent?.capabilities.modelSelect || !!model)))
@@ -648,7 +653,7 @@ function AutomationEditor({
   function change(patch: Partial<EditorValues>): void { setValues(current => ({ ...current, ...patch })) }
   function changeAgent(agentId: string): void {
     const next = agents.find(agent => agent.id === agentId)
-    change({ agentId, model: '', effort: '', permissionMode: next?.capabilities.permissionModes[0]?.id ?? '' })
+    change({ agentId, model: '', effort: '', permissionMode: resolveAgentPermission(next) ?? '' })
   }
   async function submit(): Promise<void> {
     if (!valid) return

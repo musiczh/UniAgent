@@ -9,6 +9,7 @@ import { generateDeepSeekTitle } from '../src/main/taskTitleDeepSeek'
 import { DEFAULT_ROUTER_CONFIG } from '../src/shared/router'
 import { configureCodexAppServerArgsProvider } from '../src/main/appServerAdapter'
 import { parseCodexConfig } from '../src/main/codexSourceConfig'
+import { codexModelKey } from '../src/shared/codexModelIdentity'
 import type { AgentDef } from '../src/shared/types'
 
 const root = await mkdtemp(join(tmpdir(), 'task-title-runtime-'))
@@ -28,8 +29,10 @@ const requests: any[] = []
 class Rpc extends EventEmitter {
   async start() {
     const cfg = parseCodexConfig(await readFile(join(options.env.CODEX_HOME, 'config.toml'), 'utf8'))
-    assert.equal(cfg.model_provider, 'fixture')
-    assert.equal(cfg.model_providers.fixture.base_url, 'https://fixture.invalid')
+    const supplemental = options.args.some((arg: string) => arg.startsWith('model_provider="uniagent-'))
+    assert.equal(cfg.model_provider, supplemental ? undefined : 'fixture')
+    if (supplemental) assert.equal(cfg.model_providers, undefined, 'supplemental sources use their selected runtime definition')
+    else assert.equal(cfg.model_providers.fixture.base_url, 'https://fixture.invalid')
     assert.equal(cfg.openai_base_url, 'http://127.0.0.1:8790/v1', 'the isolated title runtime preserves the native Ferry endpoint')
     assert.equal(cfg.chatgpt_base_url, 'https://chatgpt.fixture.invalid')
     assert.equal(cfg.mcp_servers, undefined, 'native tools are not copied into title runtime')
@@ -43,14 +46,14 @@ class Rpc extends EventEmitter {
     requests.push({ method, params })
     if (method === 'thread/start') {
       if (mode === 'wrong-model') return { thread: { id: 'title', model: 'large' } }
-      return { thread: { id: 'title', model: 'small' } }
+      return { thread: { id: 'title', model: 'small', modelProvider: mode === 'wrong-provider' ? 'another-provider' : params.modelProvider } }
     }
     if (method === 'turn/start') {
       if (mode === 'hang') return {}
       if (mode === 'tool') this.emit('notification', 'item/started', { threadId: 'title', item: { type: 'commandExecution' } })
       else {
         this.emit('notification', 'thread/tokenUsage/updated', { threadId: 'title', tokenUsage: { last: { inputTokens: 8, outputTokens: 4 } } })
-        this.emit('notification', 'item/completed', { threadId: 'title', item: { type: 'agentMessage', text: '{"title":"修复图片漏显","description":"任务描述夹具","needsClarification":false}' } })
+        this.emit('notification', 'item/completed', { threadId: 'title', item: { type: 'agentMessage', text: '{"title":"修复图片漏显","description":"任务描述夹具"}' } })
         this.emit('notification', 'turn/completed', { threadId: 'title', turn: { status: 'completed' } })
       }
     }
@@ -66,8 +69,8 @@ class Sdk extends EventEmitter {
       sent = params
       this.emit('message', { type: 'system', subtype: 'init', tools: mode === 'sdk-tool' ? ['Bash'] : [], model: mode === 'alias-wrong' ? 'opus' : mode === 'alias-correct' ? 'claude-haiku-4-5-20251001' : 'small' })
       if (mode !== 'hang') {
-        this.emit('message', { type: 'assistant', message: { content: [{ type: 'text', text: '{"title":"修复图片漏显","description":"任务描述夹具","needsClarification":false}' }] } })
-        this.emit('message', { type: 'result', subtype: 'success', is_error: false, result: '{"title":"修复图片漏显","description":"任务描述夹具","needsClarification":false}', usage: { input_tokens: 10, output_tokens: 5 } })
+        this.emit('message', { type: 'assistant', message: { content: [{ type: 'text', text: '{"title":"修复图片漏显","description":"任务描述夹具"}' }] } })
+        this.emit('message', { type: 'result', subtype: 'success', is_error: false, result: '{"title":"修复图片漏显","description":"任务描述夹具"}', usage: { input_tokens: 10, output_tokens: 5 } })
       }
     }
     return {}
@@ -111,6 +114,28 @@ try {
   assert.equal(requests.find(request => request.method === 'thread/start').params.model, 'small', 'Router context generation uses the selected native model')
   assert.equal(requests.find(request => request.method === 'turn/start').params.outputSchema, undefined, 'Router JSON is not constrained to a task title result')
   assert.deepEqual(requests.find(request => request.method === 'thread/start').params.dynamicTools, [])
+  for (const sourceId of ['trae', 'ferry']) {
+    const modelSource = { kind: 'third-party', sourceId } as const
+    const model = codexModelKey('small', modelSource)
+    const providerAgent = { ...agent('codex'), models: [{ id: model, label: 'Small', efforts: ['high'], imageInput: true, modelSource }] } as AgentDef
+    configureCodexAppServerArgsProvider(() => ['-c', 'model_catalog_json=' + JSON.stringify(catalog),
+      '-c', 'model_provider=' + JSON.stringify('uniagent-' + sourceId),
+      '-c', 'model_providers.' + 'uniagent-' + sourceId + '.name="Fixture"',
+      '-c', 'model_providers.' + 'uniagent-' + sourceId + '.base_url="https://fixture.invalid"',
+      '-c', 'model_providers.' + 'uniagent-' + sourceId + '.wire_api="responses"'])
+    requests.length = 0
+    await generateRouterContext([providerAgent], { ...DEFAULT_ROUTER_CONFIG, agentId: 'codex', model, modelSource, effort: 'high' },
+      'router source fixture', new AbortController().signal, true, deps)
+    const selected = requests.find(request => request.method === 'thread/start')!.params
+    assert.equal(selected.model, 'small')
+    assert.equal(selected.modelProvider, 'uniagent-' + sourceId)
+    assert.equal(requests.find(request => request.method === 'turn/start')!.params.effort, 'high')
+    mode = 'wrong-provider'
+    await assert.rejects(generateRouterContext([providerAgent], { ...DEFAULT_ROUTER_CONFIG, agentId: 'codex', model, modelSource, effort: 'high' },
+      'reject wrong source', new AbortController().signal, true, deps), /来源不一致/)
+    mode = 'success'
+  }
+  configureCodexAppServerArgsProvider(() => ['-c', 'model_catalog_json=' + JSON.stringify(catalog)])
   await assert.rejects(generateRouterContext([], { ...DEFAULT_ROUTER_CONFIG, ...config }, 'fixture', new AbortController().signal), /router_context_agent_unavailable/)
   const deepseekModel = JSON.stringify(['fixture', 'small'])
   const deepseekAgent = { ...agent('deepseek'), capabilities: { startupSystemPrompt: true, protocol: 'web' }, models: [{ id: deepseekModel, label: 'Small', efforts: ['high'] }] } as AgentDef

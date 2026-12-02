@@ -35,6 +35,16 @@ assert.equal(deepseekModelId('["deepseek-official","deepseek-flash"]'), 'deepsee
 assert.equal(deepseekModelId('["deepseek-account","deepseek-v4-pro"]'), 'deepseek-v4-pro')
 assert.equal(deepseekModelId('deepseek-v4-flash'), 'deepseek-flash')
 assert.equal(deepseekModelId('deepseek-v4-flash-vision-exp'), 'deepseek-flash')
+assert.equal(deepseekModelId('deepseek-v4.1-flash'), 'deepseek-flash')
+assert.equal(deepseekModelId('deepseek-v4.1-flash-economy'), 'deepseek-flash')
+assert.equal(deepseekModelId('ferry-deepseek-v4-1-flash-max'), 'deepseek-flash')
+assert.equal(deepseekModelId('uniagent-model:third-party:ferry:ferry-deepseek-v4-1-flash-max'), 'deepseek-flash')
+assert.equal(deepseekModelId('uniagent-model:third-party:ferry:claude-deepseek-v4-1-flash-max%5B1m%5D'), 'deepseek-flash')
+assert.equal(deepseekModelId('uniagent-model:third-party:deepseek:deepseek-v4-pro'), 'deepseek-v4-pro')
+assert.equal(deepseekModelId('zcode:["personal:uniagent-abc","DeepSeek-V4.1-Flash"]'), 'deepseek-flash')
+assert.equal(deepseekModelId('m:deepseek:deepseek-v4.1-flash:v:thinking'), 'deepseek-flash')
+assert.equal(deepseekModelId('uniagent-model:local:ollama:deepseek-flash'), undefined)
+assert.equal(deepseekModelId('claude-deepseek-v4-pro-max[1m]'), 'deepseek-v4-pro')
 assert.equal(deepseekModelId('openai/gpt-5'), 'gpt-5')
 assert.equal(deepseekModelId(undefined), undefined)
 assert.equal(deepseekModelId('[]'), undefined)
@@ -58,12 +68,15 @@ near(deepseekCost(million({ uncachedInputTokens: 1_000_000 }), 'deepseek-v4-pro'
 near(deepseekCost(million({ cacheReadTokens: 1_000_000 }), 'deepseek-v4-pro', offPeak), 0.022, 'pro hit off-peak')
 near(deepseekCost(million({ outputTokens: 1_000_000 }), 'deepseek-v4-pro', peak), 3.96, 'pro output peak')
 
-// Mixed buckets, route JSON and legacy aliases.
+// Mixed buckets, route JSON, UniAgent envelopes and legacy aliases.
 near(deepseekCost(million({ uncachedInputTokens: 1_000_000 }), '["deepseek-official","deepseek-flash"]', peak), 0.3, 'route JSON')
 near(deepseekCost(million({ uncachedInputTokens: 1_000_000 }), 'deepseek-v4-flash', peak), 0.3, 'legacy alias')
+near(deepseekCost(million({ uncachedInputTokens: 1_000_000 }), 'uniagent-model:third-party:ferry:ferry-deepseek-v4-1-flash-max', peak), 0.3, 'wrapped ferry flash peak')
+near(deepseekCost(million({ uncachedInputTokens: 1_000_000 }), 'uniagent-model:third-party:ferry:ferry-deepseek-v4-1-flash-max', offPeak), 0.15, 'wrapped ferry flash off-peak')
 near(deepseekCost({ uncachedInputTokens: 10, cacheReadTokens: 20, cacheWriteTokens: 3, outputTokens: 7 }, 'deepseek-flash', offPeak), 0.00000621, 'mixed sample')
 
-// Unknown or missing routes stay unpriceable instead of silently showing zero.
+// Unknown, local or missing routes stay unpriceable instead of silently showing zero.
+assert.equal(deepseekCost(million({ uncachedInputTokens: 1_000_000 }), 'uniagent-model:local:ollama:deepseek-flash', peak), null)
 assert.equal(deepseekCost(million({ uncachedInputTokens: 1_000_000 }), 'deepseek-chat', peak), null)
 assert.equal(deepseekCost(million({ uncachedInputTokens: 1_000_000 }), undefined, peak), null)
 assert.equal(deepseekCost(million(), 'deepseek-flash', peak), 0)

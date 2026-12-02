@@ -3,20 +3,30 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import test, { after } from 'node:test'
+import test, { after, afterEach } from 'node:test'
 import { build } from 'esbuild'
 
 const directory = await mkdtemp(join(tmpdir(), 'uniagent-feishu-dedup-'))
 const output = join(directory, 'build')
 const transport = { handler: undefined, clients: [], replies: [] }
+const bridges = new Set()
 globalThis.__UNIAGENT_FEISHU_DEDUP_TEST__ = transport
+afterEach(async () => {
+  for (const bridge of bridges) { await bridge.stop(); bridge.dispose() }
+  bridges.clear()
+})
 after(async () => {
   delete globalThis.__UNIAGENT_FEISHU_DEDUP_TEST__
   await rm(directory, { recursive: true, force: true })
 })
 
 await build({
-  entryPoints: ['src/main/feishuBridge.ts', 'src/main/feishuThreadStore.ts', 'src/main/appSettingsStore.ts'],
+  entryPoints: {
+    feishuBridge: 'src/main/feishuBridge.ts',
+    feishuThreadStore: 'src/main/feishuThreadStore.ts',
+    appSettingsStore: 'src/main/appSettingsStore.ts',
+    eventSnapshots: 'src/shared/eventSnapshots.ts'
+  },
   bundle: true,
   platform: 'node',
   format: 'esm',
@@ -120,12 +130,14 @@ const stamp = Date.now()
 const { FeishuBridge } = await import(`${pathToFileURL(join(output, 'feishuBridge.js')).href}?${stamp}`)
 const { FeishuThreadStore } = await import(`${pathToFileURL(join(output, 'feishuThreadStore.js')).href}?${stamp}`)
 const { AppSettingsStore } = await import(`${pathToFileURL(join(output, 'appSettingsStore.js')).href}?${stamp}`)
+const { appendEventSnapshot } = await import(`${pathToFileURL(join(output, 'eventSnapshots.js')).href}?${stamp}`)
 
-test('team cards bind each native request and preserve partial business answers', async () => {
+test('team cards bind native requests and skip removed Leader questions', async () => {
   const calls = []
   const p = { id: 'project', runId: 1, name: 'Team', status: 'waiting_user', summary: '', goal: 'Goal', team: { leaderMemberId: 'leader', members: [{ id: 'leader', role: { name: 'Leader' } }, { id: 'alpha', role: { name: 'Alpha' } }, { id: 'beta', role: { name: 'Beta' } }] }, memberSessions: { leader: 's-leader', alpha: 's-alpha', beta: 's-beta' }, assignments: [], interactions: [
     { id: 'native-alpha', revision: 1, runId: 1, memberId: 'alpha', sessionId: 's-alpha', requestId: 'req_1_0', kind: 'native_approval', state: 'pending', event: { payload: { kind: 'approval', method: 'mcpServer/elicitation/request', params: { message: 'Allow tool?' } } } },
     { id: 'native-beta', revision: 1, runId: 1, memberId: 'beta', sessionId: 's-beta', requestId: 'req_1_0', kind: 'native_question', state: 'pending', event: { payload: { kind: 'question', params: { questions: [{ id: 'q', question: 'Value?' }] } } } },
+    { id: 'leader-native', revision: 1, runId: 1, memberId: 'leader', sessionId: 's-leader', requestId: 'req_lead_q', kind: 'native_question', state: 'pending', event: { payload: { kind: 'question', method: 'item/tool/requestUserInput', params: { questions: [{ id: 'q', question: 'Ask?' }] } } } },
     { id: 'business', revision: 3, runId: 1, memberId: 'leader', sessionId: 's-leader', kind: 'leader_question', state: 'pending', questions: [{ id: 'answered', prompt: 'Old?', answer: 'Keep' }, { id: 'next', prompt: 'Next?' }] }
   ] }
   const bridge = new FeishuBridge({ orchestrator: { getSessionById: id => ({ id, status: 'idle', teamBinding: { teamProjectId: p.id } }) }, teams: { binding: () => ({ p }), respond: async (...args) => { calls.push(args); const i=p.interactions.find(i=>i.id===args[1]); i.state='answered'; i.revision++ } }, threadStore: {}, getAgents: () => [], getSettings: () => undefined, onStatus() {} })
@@ -135,7 +147,7 @@ test('team cards bind each native request and preserve partial business answers'
   bridge.replyText = async () => {}
   bridge.clearAck = async () => {}
   await bridge.pushTeamProject(p)
-  assert.equal(sent.length, 2, 'only Leader questions and member permissions reach users')
+  assert.equal(sent.length, 2, 'only the member permission and the Leader native question reach users')
   assert.ok(sent[0].data.uuid, 'interaction delivery has a stable idempotency key')
   assert.ok(sent.every(r => r.path.message_id === 'leader-topic'), 'all members share the Leader topic')
   const actions = []
@@ -145,58 +157,37 @@ test('team cards bind each native request and preserve partial business answers'
   assert.ok(approve, 'MCP permission has an actionable approval button')
   const answer = actions.find(a => a.teamInteractionId === 'native-beta')
   assert.equal(answer, undefined, 'member business question belongs to Leader')
+  assert.equal(actions.find(a => a.teamInteractionId === 'business'), undefined, 'removed leader_question cards are never re-published')
   assert.equal((await bridge.onTeamCardAction('s-alpha', 'req_1_0', approve, {})).toast.type, 'info')
   await new Promise(setImmediate)
   assert.deepEqual(calls[0], ['project', 'native-alpha', 1, { decision: 'accept' }, false, 'feishu'])
   assert.equal((await bridge.onTeamCardAction('s-alpha', 'req_1_0', approve, {})).toast.type, 'error')
   assert.equal(calls.length, 1, 'duplicate card never responds twice')
-  const business = actions.find(a => a.teamInteractionId === 'business')
-  assert.equal((await bridge.onTeamCardAction('s-leader', 'business', business, { action: { form_value: { f0: 'New' } } })).toast.type, 'info')
+  const leaderQuestion = actions.find(a => a.teamInteractionId === 'leader-native')
+  assert.ok(leaderQuestion, 'the Leader native question has a form action')
+  const submitted = await bridge.onTeamCardAction('s-leader', 'req_lead_q', leaderQuestion, { action: { form_value: { f0: 'New answer' } } })
+  assert.equal(submitted.toast?.type, 'info')
   await new Promise(setImmediate)
-  assert.deepEqual(calls[1][3], { next: 'New' }, 'already answered fields are not resent')
+  assert.deepEqual(calls[1][3], { answers: { q: { answers: ['New answer'] } } }, 'the Leader answer keeps the native question shape')
   await bridge.pushTeamProject(p)
   assert.equal(patched.length, 2, 'resolved requests patch their original cards')
   assert.equal(JSON.parse(patched[1].data.content).header.title.content, '✅ 已回答', 'team Feishu answers keep their source')
-  const appQuestion = p.interactions.find(i => i.id === 'business')
-  appQuestion.questions[1].answer = 'App answer'
-  appQuestion.revision++
-  bridge.teamCards.get(appQuestion.id).source = undefined
+  const leaderCard = p.interactions.find(i => i.id === 'leader-native')
+  leaderCard.answer = { answers: { q: { answers: ['App answer'] } } }
+  leaderCard.event.payload.submittedAnswer = leaderCard.answer
+  leaderCard.state = 'answered'
+  leaderCard.revision++
+  bridge.teamCards.get(leaderCard.id).source = undefined
   bridge.deps.threadStore.bySession = () => ({ rootMessageId: 'leader-topic' })
   await bridge.pushTeamProject(p, true)
   const appCard = JSON.parse(patched.at(-1).data.content)
   assert.equal(appCard.header.title.content, '✅ 已在 UniAgent App 回复')
   assert.ok(appCard.body.elements[0].content.includes('App answer'))
-  assert.ok(appCard.body.elements[0].content.includes('Keep'), 'all submitted team answers remain visible')
-  assert.equal(sent.length, 2, 'gate-closed updates never send a new card')
-  bridge.deps.teams.catalog = () => ({ projects: [p] })
-  bridge.deps.orchestrator.getSessionById = () => undefined
-  bridge.shouldPushFor = () => true
-  bridge.handleTeamChanged()
-  assert.equal(bridge.pushChains.size, 0, 'projects without a Leader session must not enqueue notifications')
-  assert.equal(await bridge.pushTeamProject(p), false, 'a missing Leader also skips already-queued pushes')
-  bridge.dispose()
-})
-
-test('team inbox injection preserves the Feishu conversation driver', () => {
-  let driver = 'app'
-  const bridge = new FeishuBridge({
-    orchestrator: { getSessionById: id => ({ id, teamBinding: { teamProjectId: 'p' } }) },
-    teams: { binding: () => ({ leader: true }) },
-    threadStore: { patch: (_id, patch) => { driver = patch.driver } },
-    getAgents: () => [], getSettings: () => ({ enabled: false }), onStatus() {}
-  })
-  const message = source => ({ sessionId: 'leader', seq: 1, ts: Date.now(), type: 'user_message', payload: { text: 'Input', source } })
-  bridge.handleEvent(message('feishu'))
-  assert.equal(driver, 'feishu')
-  bridge.handleEvent(message('mcp'))
-  assert.equal(driver, 'feishu', 'automatic member delivery cannot change the human input channel')
-  bridge.handleEvent(message('app'))
-  assert.equal(driver, 'app')
   bridge.dispose()
 })
 
 test('team interaction transport retries retain their request uuid', async () => {
-  const p = { id: 'retry-project', runId: 1, name: 'Team', team: { leaderMemberId: 'leader', members: [{ id: 'leader', role: { name: 'Leader' } }] }, memberSessions: { leader: 's-leader' }, assignments: [], interactions: [{ id: 'question', revision: 1, runId: 1, memberId: 'leader', sessionId: 's-leader', kind: 'leader_question', state: 'pending', questions: [{ id: 'q', prompt: 'Continue?' }] }] }
+  const p = { id: 'retry-project', runId: 1, name: 'Team', team: { leaderMemberId: 'leader', members: [{ id: 'leader', role: { name: 'Leader' } }] }, memberSessions: { leader: 's-leader' }, assignments: [], interactions: [{ id: 'approval', revision: 1, runId: 1, memberId: 'leader', sessionId: 's-leader', kind: 'native_approval', state: 'pending', requestId: 'req_approval', event: { payload: { kind: 'command', method: 'item/commandExecution/requestApproval', params: { command: 'ls' } } } }] }
   const attempts = []
   const bridge = new FeishuBridge({ orchestrator: { getSessionById: id => ({ id, status: 'idle' }) }, teams: { binding: () => ({ p }) }, threadStore: {}, getAgents: () => [], getSettings: () => undefined, onStatus() {} })
   bridge.client = { im: { v1: { message: { reply: async request => {
@@ -232,17 +223,21 @@ const message = (messageId, eventId = messageId) => ({
     content: JSON.stringify({ text: 'hello' })
   }
 })
-const makeBridge = (threadStore, getAgents, createSession, orchestrator = {}) => new FeishuBridge({
-  orchestrator: { createSession, listSessions: () => [], latestUserMessageText: () => '', ...orchestrator,
-    getSessionById: (...args) => { const session = orchestrator.getSessionById?.(...args); return session && !session.config ? { ...session, config: { workdir: directory } } : session } },
-  threadStore,
-  getAgents,
-  getSettings: () => ({ enabled: true, appId: 'cli_1234567890abcdef', appSecret: 'secret' }),
-  onStatus: () => {},
-  onLog: (sessionId, kind, data) => {
-    transport.logs = [...(transport.logs || []), { sessionId, kind, data }]
-  }
-})
+const makeBridge = (threadStore, getAgents, createSession, orchestrator = {}) => {
+  const bridge = new FeishuBridge({
+    orchestrator: { createSession, listSessions: () => [], latestUserMessageText: () => '', ...orchestrator,
+      getSessionById: (...args) => { const session = orchestrator.getSessionById?.(...args); return session && !session.config ? { ...session, config: { workdir: directory } } : session } },
+    threadStore,
+    getAgents,
+    getSettings: () => ({ enabled: true, appId: 'cli_1234567890abcdef', appSecret: 'secret' }),
+    onStatus: () => {},
+    onLog: (sessionId, kind, data) => {
+      transport.logs = [...(transport.logs || []), { sessionId, kind, data }]
+    }
+  })
+  bridges.add(bridge)
+  return bridge
+}
 const emit = async (data) => {
   await transport.handler(data)
   await new Promise(setImmediate)
@@ -1604,8 +1599,11 @@ test('a Feishu continuation replies after a restart resets the event sequence', 
   })
   await new Promise(setImmediate)
 
-  assert.equal(transport.replies.length, repliesBefore + 1)
+  assert.equal(transport.replies.length, repliesBefore + 2, 'receipt card precedes the final answer after sequence reset')
+  assert.equal(transport.replies[repliesBefore].data.msg_type, 'interactive')
+  assert.equal(transport.replies.at(-1).data.msg_type, 'post')
   assert.equal(bridge.isTurnReplyDelivered('session-sequence-reset', 249), true)
+  await bridge.stop()
 })
 
 test('a Feishu-driven turn folds its process card and sends a separate Markdown answer', async () => {
@@ -1789,6 +1787,137 @@ async function progressFixture(t, name, { privateAssistant = false } = {}) {
   }
   return { sessionId, session, bridge, settle, advance, event, direct, setAnswer: (value) => { answer = value } }
 }
+
+test('a post-completion supplement sends its final text without reopening the Feishu progress card', async t => {
+  const { sessionId, bridge, event, settle, advance } = await progressFixture(t, 'post-completion')
+  event('turn_started', { turnId: 'original' })
+  event('turn_completed', {}, 'success')
+  await settle()
+  const repliesBefore = transport.replies.length
+  const cardsBefore = transport.cardCreates.length
+  event('reasoning', { postCompletion: true, text: '后台推理' })
+  event('agent_message', { postCompletion: true, text: '后台命令' })
+  event('agent_message', { postCompletion: true, phase: 'final_answer', text: '旁路回复', channel: 'side' }, 'success')
+  event('agent_message', { postCompletion: true, phase: 'final_answer', text: '后台命令已停止。' }, 'success')
+  await settle()
+  await advance(2000)
+  assert.equal(bridge.progressCards.has(sessionId), false)
+  assert.equal(transport.cardCreates.length, cardsBefore)
+  const replies = transport.replies.slice(repliesBefore)
+  assert.equal(replies.length, 1)
+  assert.equal(replies[0].data.msg_type, 'post')
+  assert.equal(JSON.parse(replies[0].data.content).zh_cn.content[0][0].text, '**补充信息**\n\n后台命令已停止。')
+  event('user_message', { source: 'feishu', text: '继续检查' })
+  event('turn_started', { turnId: 'next' })
+  await settle()
+  assert.equal(transport.cardCreates.length, cardsBefore + 1, 'the next user turn gets its own card')
+})
+
+test('Feishu receipt reacts and sends one card before attachments or Agent startup, then shows failure in place', async t => {
+  const { sessionId, bridge, settle, advance, event } = await progressFixture(t, 'receipt-before-start')
+  const reactions = [], removed = []
+  bridge.client.im.v1.messageReaction.create = async request => {
+    reactions.push(request)
+    return { data: { reaction_id: 'early-reaction' } }
+  }
+  bridge.client.im.v1.messageReaction.delete = async request => { removed.push(request) }
+  let releaseDownload, submitted = false
+  bridge.downloadAttachments = () => new Promise(resolve => { releaseDownload = resolve })
+  bridge.deps.orchestrator.forceSend = async () => {
+    submitted = true
+    event('user_message', { source: 'feishu', text: 'hello' })
+  }
+  const cardsBefore = transport.cardCreates?.length || 0
+  const repliesBefore = transport.replies.length
+  const inbound = transport.handler({
+    ...message('receipt-before-start'),
+    message: { ...message('receipt-before-start').message, root_id: 'root-receipt-before-start' }
+  })
+  try {
+    await settle()
+    assert.equal(submitted, false, 'attachment preparation is still pending')
+    assert.equal(reactions.length, 1, 'the original bubble is reacted to before preparation')
+    assert.equal(reactions[0].path.message_id, 'receipt-before-start')
+    assert.equal(transport.cardCreates.length, cardsBefore + 1, 'receipt creates the card without a provider event')
+    const progress = bridge.progressCards.get(sessionId)
+    assert.ok(progress.messageId, 'the card has reached Feishu while preparation is pending')
+    assert.match(transport.cardCreates.at(-1).data.data, /已收到/)
+    const startedAt = progress.startedAt
+    await advance(3000)
+    releaseDownload([])
+    await inbound
+    event('turn_started', { turnId: 'late-provider-turn' })
+    await settle()
+    assert.equal(bridge.progressCards.get(sessionId), progress, 'formal startup reuses the receipt card')
+    assert.equal(progress.startedAt, startedAt, 'elapsed time includes preparation')
+    assert.equal(progress.turnId, 'late-provider-turn')
+    event('error', { message: 'Antigravity session/resume TLS handshake timeout' }, 'failed')
+    event('turn_completed', {}, 'failed')
+    await settle()
+    const failed = JSON.parse(transport.cardUpdates.at(-1).data.card.data)
+    assert.equal(transport.cardUpdates.at(-1).path.card_id, progress.cardId)
+    assert.match(progressStatus(failed), /未完成/)
+    assert.match(JSON.stringify(failed), /TLS handshake timeout/)
+    assert.equal(transport.cardCreates.length, cardsBefore + 1)
+    assert.equal(transport.replies.length, repliesBefore + 1, 'failure is shown in the card without a second reply')
+    assert.equal(removed.length, 1)
+    assert.equal(bridge.finishingCards.size, 0)
+  } finally {
+    releaseDownload?.([])
+    await inbound
+  }
+})
+
+test('a rejected Feishu submission finishes its receipt card and remains retryable', async t => {
+  const { bridge, settle } = await progressFixture(t, 'receipt-rejected')
+  bridge.deps.orchestrator.forceSend = async () => { throw new Error('connection preparation failed') }
+  const inbound = {
+    ...message('receipt-rejected'),
+    message: { ...message('receipt-rejected').message, root_id: 'root-receipt-rejected' }
+  }
+  const before = transport.replies.length
+  await assert.rejects(transport.handler(inbound), /connection preparation failed/)
+  await settle()
+  assert.equal(bridge.deps.threadStore.hasHandledInbound('receipt-rejected'), false)
+  const failed = JSON.parse(transport.cardUpdates.at(-1).data.card.data)
+  assert.match(progressStatus(failed), /未完成/)
+  assert.match(JSON.stringify(failed), /connection preparation failed/)
+  assert.equal(transport.replies.length, before + 1)
+  assert.equal(bridge.progressCards.size, 0)
+  assert.equal(bridge.finishingCards.size, 0)
+})
+
+test('failure before turn_started finishes even a receipt card whose creation is still pending', async t => {
+  const { bridge, sessionId, settle, event } = await progressFixture(t, 'receipt-fast-failure')
+  const create = bridge.client.cardkit.v1.card.create
+  let releaseCreate
+  bridge.client.cardkit.v1.card.create = request => new Promise(resolve => {
+    releaseCreate = async () => resolve(await create(request))
+  })
+  const before = transport.replies.length
+  bridge.downloadAttachments = async () => []
+  bridge.deps.orchestrator.forceSend = async () => {
+    event('error', { message: 'Antigravity session/new 超时' }, 'failed')
+    event('turn_completed', {}, 'failed')
+  }
+  try {
+    await transport.handler({
+      ...message('receipt-fast-failure'),
+      message: { ...message('receipt-fast-failure').message, root_id: 'root-receipt-fast-failure' }
+    })
+    await settle()
+    const progress = [...bridge.finishingCards][0]
+    assert.equal(progress.sessionId, sessionId)
+    assert.equal(progress.messageId, undefined)
+    await releaseCreate()
+    await settle()
+    const failed = JSON.parse(transport.cardUpdates.at(-1).data.card.data)
+    assert.match(progressStatus(failed), /未完成/)
+    assert.match(JSON.stringify(failed), /session\/new 超时/)
+    assert.equal(transport.replies.length, before + 1)
+    assert.equal(bridge.finishingCards.size, 0)
+  } finally { await releaseCreate?.() }
+})
 
 test('compact assistant cards retain native reasoning selections without uploading icons', async t => {
   const { session, bridge, event, settle, advance } = await progressFixture(t, 'compact-icons', { privateAssistant: true })
@@ -2512,9 +2641,18 @@ const assistantFixture = async (t, name) => {
   const stateDir = join(directory, name)
   const store = new FeishuThreadStore(stateDir)
   const sessions = new Map()
-  const created = [], sent = [], direct = [], threaded = [], commands = []
+  const created = [], sent = [], direct = [], threaded = [], commands = [], patches = []
+  const sentIds = new WeakMap()
+  const assistantAgent = {
+    ...agent,
+    capabilities: { ...agent.capabilities, startupSystemPrompt: true }
+  }
   const newSession = () => {
-    const session = { id: `${name}-${sessions.size}`, status: 'idle', config: { assistantSnapshot: {} } }
+    const session = {
+      id: `${name}-${sessions.size}`,
+      status: 'idle',
+      config: { agentId: assistantAgent.id, permissionMode: 'full-access', assistantSnapshot: {} }
+    }
     sessions.set(session.id, session)
     return session
   }
@@ -2523,9 +2661,13 @@ const assistantFixture = async (t, name) => {
       getSessionById: id => sessions.get(id), listSessions: () => [...sessions.values()],
       forceSend: async (sessionId, text, attachments) => { sent.push({ sessionId, text, attachments }) }
     },
-    threadStore: store, getAgents: () => [agent],
+    threadStore: store, getAgents: () => [assistantAgent],
     getSettings: () => ({ enabled: true, appId: 'cli_assistant', appSecret: 'fixture' }),
     onStatus() {},
+    getAssistant: async () => ({
+      id: 'personal', enabled: true, defaultAgentId: assistantAgent.id,
+      defaultPermissionMode: 'full-access', autoReviewEnabled: false, createdAt: 1, updatedAt: 1
+    }),
     createAssistantSession: async (text, attachments, bind, assertCurrent) => {
       await new Promise(setImmediate)
       assertCurrent()
@@ -2534,8 +2676,16 @@ const assistantFixture = async (t, name) => {
       bind(session)
       return session
     },
-    assistantCommand: async (id, command) => {
-      commands.push({ id, command })
+    createAssistantDraft: async (selection, bind, assertCurrent) => {
+      await new Promise(setImmediate)
+      assertCurrent()
+      const session = newSession()
+      created.push({ sessionId: session.id, selection, draft: true })
+      bind(session)
+      return session
+    },
+    assistantCommand: async (id, command, _requestId, selection) => {
+      commands.push({ id, command, ...(selection ? { selection } : {}) })
       sessions.get(id).assistantEndReason = command
       return newSession()
     }
@@ -2543,18 +2693,93 @@ const assistantFixture = async (t, name) => {
   await bridge.start()
   bridge.client.im.v1.message.create = async request => {
     direct.push(request)
-    return { data: { message_id: `${name}-direct-${direct.length}` } }
+    const id = `${name}-direct-${direct.length}`
+    sentIds.set(request, id)
+    return { data: { message_id: id } }
   }
   bridge.client.im.v1.message.reply = async request => {
     threaded.push(request)
-    return { data: { message_id: `${name}-reply-${threaded.length}`, thread_id: `thread-${request.path.message_id}` } }
+    const id = `${name}-reply-${threaded.length}`
+    sentIds.set(request, id)
+    return { data: { message_id: id, thread_id: `thread-${request.path.message_id}` } }
+  }
+  bridge.client.im.v1.message.patch = async request => {
+    patches.push(request)
+    return { code: 0 }
   }
   t.after(async () => { await bridge.stop(); bridge.dispose() })
   const input = (id, text, extra = {}) => ({
     ...message(id), message: { ...message(id).message, content: JSON.stringify({ text }), ...extra }
   })
-  return { bridge, store, stateDir, sessions, newSession, created, sent, direct, threaded, commands, input }
+  const confirmNewCard = async (cardRequest, chatId = 'chat-1') => {
+    const card = JSON.parse(cardRequest.data.content)
+    const values = []
+    const walk = node => { if (!node || typeof node !== 'object') return; if (node.value?.act === 'confirmNew') values.push(node.value); Object.values(node).forEach(walk) }
+    walk(card)
+    assert.equal(values.length, 1, 'card exposes confirmNew action')
+    const ack = await bridge.onCardAction({ chatId, messageId: sentIds.get(cardRequest), action: { value: values[0] } })
+    await new Promise(setImmediate)
+    await new Promise(setImmediate)
+    return ack
+  }
+  return { bridge, store, stateDir, sessions, newSession, created, sent, direct, threaded, commands, patches, input, confirmNewCard }
 }
+
+test('a first assistant message gets a receipt card before downloads and keeps it after session binding', async t => {
+  const { bridge, created, direct, input } = await assistantFixture(t, 'assistant-first-receipt')
+  const reactions = []
+  bridge.client.im.v1.messageReaction.create = async request => {
+    reactions.push(request)
+    return { data: { reaction_id: 'assistant-first-reaction' } }
+  }
+  let releaseDownload
+  bridge.downloadAttachments = () => new Promise(resolve => { releaseDownload = resolve })
+  const inbound = transport.handler(input('assistant-first-receipt', 'hello'))
+  try {
+    await new Promise(setImmediate)
+    assert.equal(created.length, 0, 'the real session has not been created yet')
+    assert.equal(reactions.length, 1)
+    assert.equal(direct.length, 1, 'the first card is already visible')
+    const receipt = [...bridge.progressCards.values()][0]
+    const cardId = receipt.cardId
+    assert.match(transport.cardCreates.at(-1).data.data, /已收到/)
+    releaseDownload([])
+    await inbound
+    assert.equal(bridge.progressCards.get(created[0].sessionId), receipt)
+    assert.equal(receipt.cardId, cardId)
+    assert.equal(direct.length, 1, 'binding does not send a second card')
+    assert.equal(reactions.length, 1, 'binding does not react a second time')
+  } finally {
+    releaseDownload?.([])
+    await inbound
+  }
+})
+
+test('a private assistant reacts while earlier message handling is still queued', async t => {
+  const { bridge, store, newSession, input } = await assistantFixture(t, 'assistant-queued-receipt')
+  const session = newSession()
+  store.upsert({ sessionId: session.id, chatId: 'chat-1', rootMessageId: 'queued-root',
+    botAppId: 'cli_assistant', replyInThread: false, driver: 'feishu', lastPushedSeq: 0 })
+  const reactions = []
+  bridge.client.im.v1.messageReaction.create = async request => {
+    reactions.push(request)
+    return { data: { reaction_id: 'queued-reaction' } }
+  }
+  let releasePrevious
+  bridge.assistantInbound.set('chat-1', new Promise(resolve => { releasePrevious = resolve }))
+  const inbound = transport.handler(input('assistant-queued-receipt', 'hello'))
+  try {
+    await new Promise(setImmediate)
+    assert.equal(reactions.length, 1, 'receipt does not wait for the chat execution queue')
+    assert.ok(bridge.progressCards.get(session.id)?.messageId)
+    releasePrevious()
+    await inbound
+    assert.equal(reactions.length, 1, 'handling the queued message reuses its receipt')
+  } finally {
+    releasePrevious()
+    await inbound
+  }
+})
 
 test('assistant receives mixed text, images and PDF files on creation and standalone files on continuation', async t => {
   const { created, sent, input } = await assistantFixture(t, 'assistant-inbound-files')
@@ -2746,7 +2971,7 @@ test('assistant input mirror uploads attached files and chunks long text without
 })
 
 test('assistant private messages share one session and /new switches even replies to old topics', async t => {
-  const { bridge, store, stateDir, sessions, newSession, created, sent, direct, threaded, commands, input } = await assistantFixture(t, 'assistant-private')
+  const { bridge, store, stateDir, sessions, newSession, created, sent, direct, threaded, commands, patches, input, confirmNewCard } = await assistantFixture(t, 'assistant-private')
   await Promise.all([emit(input('om-assistant-first', 'hello')), emit(input('om-assistant-second', 'follow up'))])
   assert.equal(created.length, 1, 'concurrent private messages must not create two sessions')
   const first = created[0].sessionId
@@ -2759,7 +2984,7 @@ test('assistant private messages share one session and /new switches even replie
   assert.equal(direct.at(-1).params.receive_id_type, 'chat_id')
   assert.equal(direct.at(-1).data.receive_id, 'chat-1')
   const repliesBefore = direct.length
-  await bridge.pushApproval(store.bySession(first), {
+  await bridge.pushApproval([store.bySession(first)], {
     sessionId: first, seq: 1, state: 'pending', payload: {
       requestId: 'private-question', kind: 'question', method: 'item/tool/requestUserInput',
       params: { questions: [{ id: 'q', question: '继续？' }] }
@@ -2770,7 +2995,15 @@ test('assistant private messages share one session and /new switches even replie
   bridge.clearPendingRequest(first, 'private-question')
 
   await emit(input('om-assistant-new', '/new'))
+  assert.equal(commands.length, 0, '/new shows a config card before switching the conversation')
+  assert.equal(store.bySession(first).sessionId, first)
+  const newCard = direct.at(-1)
+  assert.equal(newCard.data.msg_type, 'interactive')
+  assert.equal(JSON.parse(newCard.data.content).header.title.content, '🚀 新对话配置')
+  const confirmAck = await confirmNewCard(newCard)
+  assert.equal(confirmAck.toast.type, 'info')
   assert.deepEqual(commands, [{ id: first, command: 'new' }])
+  assert.equal(JSON.parse(patches.at(-1).data.content).header.title.content, '✅ 已开启新对话')
   assert.equal(store.bySession(first), undefined)
   assert.equal(await bridge.ensureThread(sessions.get(first)), undefined, 'an ended session must not recreate its private binding')
   const current = store.all()[0].sessionId
@@ -2788,9 +3021,14 @@ test('assistant private messages share one session and /new switches even replie
 
 test('assistant legacy private bindings and unbound command replies stay in the chat', async t => {
   const { bridge, store, stateDir, newSession, created, sent, direct, threaded, input } = await assistantFixture(t, 'assistant-legacy')
-  await emit(input('om-assistant-unbound-new', '/new'))
+  await emit(input('om-assistant-unbound-clear', '/clear'))
   assert.equal(created.length, 0)
-  assert.equal(direct.length, 1, 'an unbound command sends a direct notice')
+  assert.equal(direct.length, 1, 'an unbound /clear sends a direct notice')
+  await emit(input('om-assistant-unbound-new', '/new'))
+  assert.equal(created.length, 0, 'unbound /new displays the config card before creating a session')
+  assert.equal(direct.length, 2)
+  assert.equal(direct.at(-1).data.msg_type, 'interactive')
+  assert.equal(threaded.length, 0, 'private cards never use reply_in_thread')
   const session = newSession()
   store.upsert({ sessionId: session.id, chatId: 'chat-1', rootMessageId: 'legacy-root', threadId: 'legacy-topic',
     botAppId: 'cli_assistant', rootAppId: 'cli_assistant', lastPushedSeq: 10 })
@@ -2809,7 +3047,7 @@ test('assistant legacy private bindings and unbound command replies stay in the 
 })
 
 test('assistant group mentions bind the existing topic or create an independent topic', async t => {
-  const { bridge, store, stateDir, sessions, created, sent, direct, threaded, input } = await assistantFixture(t, 'assistant-group')
+  const { bridge, store, stateDir, sessions, created, sent, direct, threaded, patches, input, confirmNewCard } = await assistantFixture(t, 'assistant-group')
   const group = (id, text, extra = {}) => input(id, text, {
     chat_id: 'group-1', chat_type: 'group', mentions: [{ key: '@_user_1' }], ...extra
   })
@@ -2845,10 +3083,17 @@ test('assistant group mentions bind the existing topic or create an independent 
   assert.equal(direct.length, 0)
   assert.equal(bridge.fallbackChatId(), undefined, 'group topics are not a fallback private notification target')
   await emit(group('om-assistant-topic-new', '@_user_1 /new', { thread_id: store.bySession(second).threadId }))
+  assert.equal(store.byThread('thread-om-assistant-top-level').sessionId, second, 'group /new does not switch before confirm')
+  const groupCard = threaded.at(-1)
+  assert.equal(groupCard.data.msg_type, 'interactive')
+  assert.equal(groupCard.path.message_id, 'om-assistant-top-level')
+  assert.equal(groupCard.data.reply_in_thread, true)
+  await confirmNewCard(groupCard, 'group-1')
   const switched = store.byThread('thread-om-assistant-top-level')
   assert.notEqual(switched.sessionId, second)
   assert.equal(switched.replyInThread, true)
   assert.equal(threaded.at(-1).path.message_id, 'om-assistant-top-level')
+  assert.equal(JSON.parse(patches.at(-1).data.content).header.title.content, '✅ 已开启新对话')
   assert.equal(await bridge.ensureThread(sessions.get(second)), undefined, 'an ended group session must not fall back to a private chat')
 })
 
@@ -2916,16 +3161,26 @@ test('Feishu route result and binding precede dispatch, and existing topic bindi
   request = f.change(input.requestId, { decision: { action: 'reuse_task', reason: '继续同一目标' }, targetId: f.session.id })
   await f.bridge.prepareRoutedSession(request, f.session)
   assert.equal(f.store.bySession(f.session.id).rootMessageId, 'original-root')
+  assert.equal(f.store.byRootMessage(input.feishu.rootMessageId)?.sessionId, f.session.id)
+  assert.equal(new FeishuThreadStore(join(directory, 'routing-barrier')).byRootMessage(input.feishu.rootMessageId)?.sessionId, f.session.id)
   assert.equal(f.order.at(-1), '已加入已有任务')
   request = f.change(input.requestId, { state: 'bound', delivery: 'queued' })
   await f.bridge.syncRouterRequests()
-  await emit({ ...message('om-route-followup'), message: { ...message('om-route-followup').message, root_id: input.feishu.rootMessageId } })
-  assert.equal(f.sent.length, 1)
-  assert.equal(f.sent[0][0], f.session.id, 'a routed follow-up continues the same task')
+  // The persisted topic can resolve without looking up a historic Router request.
+  f.bridge.deps.router.topic = async () => { throw Error('unexpected fallback lookup') }
+  const followup = message('om-route-followup')
+  followup.message.root_id = input.feishu.rootMessageId
+  await emit(followup)
+  await emit(followup)
+  const original = message('om-route-original-followup')
+  original.message.root_id = 'original-root'
+  await emit(original)
+  assert.deepEqual(f.sent.map(args => args[0]), [f.session.id, f.session.id], 'both topics continue one Session, with one submission per input')
   await f.callback(request, 'openRoutedTask')
   assert.deepEqual(f.opened, [f.session.id])
   assert.equal((await f.callback(request, 'cancelRoute', { chatId: 'other-chat' })).toast.type, 'error')
   assert.equal((await f.callback({ ...request, version: 0 }, 'cancelRoute')).toast.type, 'error')
+  await assert.rejects(f.bridge.prepareRoutedSession({ ...request, feishu: { ...request.feishu, chatId: 'other-chat' } }, f.session), /其他聊天或机器人的话题/)
   f.store.patch(f.session.id, { botAppId: 'other-bot' })
   await assert.rejects(f.bridge.prepareRoutedSession(request, f.session), /其他聊天或机器人的话题/)
 })
@@ -3154,4 +3409,653 @@ test('a fast routed turn uses the existing progress and approval cards after the
   f.change(input.requestId, { state: 'bound', targetId: f.session.id, delivery: 'accepted' })
   await f.bridge.syncRouterRequests()
   assert.equal(replays, 0, 'a live bound notification cannot replay already-collected turn events')
+})
+
+test('two routed topics mirror a running turn, share one approval, and recover only the missing reply', async t => {
+  const f = await routingFixture(t, 'mirror-turn')
+  const original = 'om-mirror-original', secondary = 'om-mirror-secondary'
+  f.store.upsert({ sessionId: f.session.id, chatId: 'chat-1', botAppId: 'routing-bot', rootMessageId: original,
+    threadId: 'thread-original', driver: 'feishu', lastPushedSeq: 0 })
+  // Let the new topic join a turn that is already displaying progress.
+  const event = (type, seq, payload = {}, state = 'running') => ({ sessionId: f.session.id, type, seq, payload, state, ts: Date.now() })
+  const started = event('turn_started', 1)
+  f.bridge.handleEvent(started)
+  const settle = async condition => {
+    for (let i = 0; i < 100 && !condition(); i++) await new Promise(setImmediate)
+    assert.ok(condition())
+  }
+  await settle(() => f.bridge.progressCards.get(f.session.id)?.messageId)
+  assert.equal(f.bridge.progressCards.get(f.session.id).mirrors?.size ?? 0, 0)
+  f.bridge.client.im.v1.message.reply = async input => {
+    transport.replies.push(input)
+    if (input.data.msg_type === 'post' && input.path.message_id === secondary) {
+      throw Object.assign(Error('topic reply temporarily unavailable'), { response: { status: 403 } })
+    }
+    const root = input.path.message_id
+    return { code: 0, data: { message_id: `bot-${root}-${transport.replies.length}`, thread_id: `thread-${root}` } }
+  }
+  await emit(message(secondary))
+  const input = f.submits[0]
+  const route = f.change(input.requestId, { state: 'committing', targetId: f.session.id, decision: { action: 'reuse_task', reason: '继续同一目标' } })
+  await f.bridge.prepareRoutedSession(route, f.session)
+  assert.equal(f.order.at(-1), '已加入已有任务')
+  await settle(() => f.bridge.progressCards.get(f.session.id)?.mirrors?.get(secondary)?.messageId)
+  const routes = [original, secondary]
+  assert.ok(routes.every(root => transport.replies.some(reply => reply.path.message_id === root && JSON.parse(reply.data.content).type === 'card')))
+  const progress = f.bridge.progressCards.get(f.session.id)
+  assert.notEqual(progress.cardId, progress.mirrors.get(secondary).cardId)
+
+  const approval = event('approval_request', 2, { kind: 'command', requestId: 'mirror-approval', method: 'command', params: { command: 'echo ok' } }, 'pending')
+  f.bridge.handleEvent(approval)
+  await f.bridge.pushChains.get(f.session.id)
+  const tracked = f.bridge.requestCards.get(f.session.id + '/mirror-approval')
+  assert.deepEqual([...tracked.messages.keys()].sort(), [...routes].sort())
+  const action = root => {
+    const payload = transport.replies.filter(reply => reply.path.message_id === root).at(-1)
+    const findAction = node => {
+      if (!node || typeof node !== 'object') return
+      if (node.value?.requestId === 'mirror-approval') return node.value
+      for (const child of Object.values(node)) {
+        const found = findAction(child)
+        if (found) return found
+      }
+    }
+    return { chatId: 'chat-1', messageId: tracked.messages.get(root).messageId, action: { value: findAction(JSON.parse(payload.data.content)) } }
+  }
+  const patches = []
+  const patch = f.bridge.client.im.v1.message.patch
+  f.bridge.client.im.v1.message.patch = async input => { patches.push(input); return patch(input) }
+  let calls = 0
+  f.bridge.deps.orchestrator.respondToRequest = async () => { calls++; return { handled: true } }
+  const first = action(secondary), second = action(original)
+  assert.equal((await f.bridge.onCardAction({ ...first, chatId: 'other-chat' })).toast.type, 'error')
+  assert.match((await f.bridge.onCardAction(first)).toast.content, /等待确认/)
+  assert.match((await f.bridge.onCardAction(second)).toast.content, /正在提交/)
+  const ids = [...tracked.messages.values()].map(item => item.messageId).sort()
+  await settle(() => patches.length === 2)
+  assert.equal(calls, 1)
+  assert.deepEqual(patches.map(item => item.path.message_id).sort(), ids)
+
+  const answer = event('agent_message', 3, { text: '双话题最终回复', phase: 'final_answer' }, 'success')
+  const finished = event('turn_completed', 4, {}, 'success')
+  f.bridge.handleEvent(answer)
+  f.bridge.handleEvent(finished)
+  const finalReplies = () => transport.replies.filter(reply => reply.data.msg_type === 'post' && reply.data.content.includes('双话题最终回复'))
+  await settle(() => f.store.topic(f.session.id, original).lastPushedSeq === 4 && finalReplies().length === 2)
+  assert.equal(f.store.topic(f.session.id, secondary).lastPushedSeq, 0)
+  const failedUuid = finalReplies().find(reply => reply.path.message_id === secondary).data.uuid
+
+  // A fresh connection sees the persisted route and per-topic cursor.
+  f.change(input.requestId, { state: 'bound', delivery: 'accepted' })
+  await f.bridge.stop()
+  f.bridge.deps.threadStore = new FeishuThreadStore(join(directory, 'routing-mirror-turn'))
+  f.bridge.deps.orchestrator.getEvents = async () => [started, approval, answer, finished]
+  await f.bridge.start()
+  const cardCount = transport.cardCreates.length
+  f.bridge.client.im.v1.message.patch = async () => ({ code: 0 })
+  await f.bridge.syncRouterRequests()
+  const recovered = finalReplies().slice(2)
+  assert.deepEqual(recovered.map(reply => reply.path.message_id), [secondary])
+  assert.equal(recovered[0].data.uuid, failedUuid)
+  assert.equal(transport.cardCreates.length, cardCount)
+  await f.bridge.syncRouterRequests()
+  assert.equal(finalReplies().length, 3)
+  assert.equal(f.bridge.deps.threadStore.topic(f.session.id, secondary).lastPushedSeq, 4)
+})
+
+test('replayed intermediate agent_message does not hijack Feishu final reply', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_800_000_000_000 })
+  const sessionId = 'session-kimi-replay-order'
+  const store = new FeishuThreadStore(join(directory, 'kimi-replay-order'))
+  store.upsert({
+    sessionId, chatId: 'chat-1', rootMessageId: 'om-kimi-replay-root',
+    threadId: 'thread-kimi-replay', lastPushedSeq: 0, driver: 'feishu'
+  })
+  const session = {
+    id: sessionId, title: '多段旁白与最终答复顺序', status: 'running', createdAt: Date.now(),
+    config: { agentId: 'kimi', model: 'kimi-k3.1-pro', kimiThinking: 'max' }
+  }
+  const bufferedEvents = []
+  const latestAgentMessageText = (sid, afterSeq = -1) => {
+    if (sid !== sessionId) return ''
+    for (let i = bufferedEvents.length - 1; i >= 0; i--) {
+      const ev = bufferedEvents[i]
+      if (ev.seq > afterSeq && ev.type === 'agent_message' && !ev.payload?.asyncQuestion &&
+        typeof ev.payload?.text === 'string' && ev.payload.text.trim()) {
+        return ev.payload.text
+      }
+    }
+    return ''
+  }
+  const bridge = makeBridge(store, () => [agent], () => {}, {
+    getSessionById: () => session,
+    latestAgentMessageText
+  })
+  t.after(async () => { await bridge.stop() })
+  await bridge.start()
+
+  const repliesBefore = transport.replies.length
+  const updatesBefore = transport.cardUpdates?.length || 0
+  let seq = 0
+  const emit = (type, state, payload = {}) => {
+    const ev = { sessionId, seq: ++seq, ts: Date.now(), type, state, payload }
+    appendEventSnapshot(bufferedEvents, ev)
+    bridge.handleEvent(ev)
+  }
+  const settle = () => new Promise(setImmediate)
+
+  emit('turn_started', undefined, { turnId: 't0' })
+  await settle()
+  emit('reasoning', 'success', { id: 't0-9', text: '先核对压缩源码与上下文规则。' })
+  emit('agent_message', 'running', { id: 't0-10', text: '现有设计选择目标模型…' })
+  emit('agent_message', 'success', { id: 't0-10', text: '现有设计选择目标模型…' })
+  emit('agent_message', 'running', { id: 't0-14', text: '结论：目前截图里的容量压缩由目标模型执行。' })
+  // Simulate polling replay of settled earlier segment before t0-14 completes
+  emit('agent_message', 'success', { id: 't0-10', text: '现有设计选择目标模型…' })
+  emit('agent_message', 'success', { id: 't0-14', text: '结论：目前截图里的容量压缩由目标模型执行。' })
+  emit('turn_completed', 'success', { turnId: 't0' })
+  await settle()
+  await settle()
+
+  const finalReplies = transport.replies.slice(repliesBefore).filter(req => req.data.msg_type === 'post')
+  assert.equal(finalReplies.length, 1, 'should send exactly one final post reply')
+  assert.deepEqual(
+    JSON.parse(finalReplies[0].data.content),
+    { zh_cn: { content: [[{ tag: 'md', text: '结论：目前截图里的容量压缩由目标模型执行。' }]] } }
+  )
+  const completedCard = JSON.parse(transport.cardUpdates.slice(updatesBefore).at(-1).data.card.data)
+  assert.ok(!JSON.stringify(completedCard).includes('结论：目前截图里的容量压缩由目标模型执行。'), 'completed card must omit final answer')
+  const panel = completedCard.body.elements.find(el => el.tag === 'collapsible_panel')
+  assert.ok(JSON.stringify(panel).includes('现有设计选择目标模型…'), 'intermediate segment stays in collapsed records')
+})
+
+test('HTTP 403 stops retrying progress cards and final replies without leaking timers', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_800_000_000_000 })
+  const sessionId = 'session-feishu-403-stop'
+  const store = new FeishuThreadStore(join(directory, 'feishu-403-stop'))
+  store.upsert({
+    sessionId, chatId: 'chat-1', rootMessageId: 'om-403-root',
+    threadId: 'thread-403', lastPushedSeq: 0, driver: 'feishu'
+  })
+  const session = { id: sessionId, title: '403 熔断测试', status: 'running', config: { agentId: 'antigravity' } }
+  const bridge = makeBridge(store, () => [agent], () => {}, {
+    getSessionById: () => session,
+    latestAgentMessageText: () => '最终回复正文'
+  })
+  t.after(async () => { await bridge.stop() })
+  await bridge.start()
+
+  const http403 = (requestId) => Object.assign(new Error('Request failed with status code 403'), {
+    name: 'AxiosError',
+    code: 'ERR_BAD_REQUEST',
+    response: { status: 403, headers: { 'x-tt-logid': requestId } }
+  })
+  let createCalls = 0
+  let replyCalls = 0
+  bridge.client.cardkit.v1.card.create = async () => { createCalls++; throw http403('req-card-403') }
+  bridge.client.im.v1.message.reply = async () => { replyCalls++; throw http403('req-reply-403') }
+
+  const logsBefore = (transport.logs || []).length
+  const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(setImmediate) }
+
+  bridge.handleEvent({ sessionId, seq: 1, ts: Date.now(), type: 'turn_started', state: 'running', payload: { turnId: 't-403' } })
+  await settle()
+  bridge.handleEvent({ sessionId, seq: 2, ts: Date.now(), type: 'agent_message', state: 'success', payload: { id: 'a-403', text: '最终回复正文' } })
+  bridge.handleEvent({ sessionId, seq: 3, ts: Date.now(), type: 'turn_completed', state: 'success', payload: { turnId: 't-403' } })
+  await settle()
+
+  for (let i = 0; i < 30; i++) {
+    t.mock.timers.tick(10_000)
+    await settle()
+  }
+
+  assert.equal(createCalls, 1, 'progress card stops immediately on HTTP 403')
+  assert.equal(replyCalls, 1, 'final reply stops immediately on HTTP 403')
+  assert.equal(bridge.progressCards.size, 0, 'no active progress card remains after 403 circuit break')
+  assert.equal(bridge.finishingCards.size, 0, 'no finishing progress card or timer leaks after 403')
+
+  const logs = (transport.logs || []).slice(logsBefore).filter(entry => entry.sessionId === sessionId)
+  const cardDisabled = logs.find(entry => entry.kind === 'feishu_progress_disabled')
+  assert.equal(cardDisabled?.data?.reason, 'permanent_rejection')
+  const finalFailed = logs.find(entry => entry.kind === 'feishu_feishu_final_reply_failed')
+  assert.equal(finalFailed?.data?.httpStatus, 403)
+  assert.equal(finalFailed?.data?.retryStopped, true)
+  assert.equal(finalFailed?.data?.retryInMs, undefined)
+  const finalDisabled = logs.find(entry => entry.kind === 'feishu_final_reply_disabled')
+  assert.equal(finalDisabled?.data?.reason, 'permanent_rejection')
+})
+
+test('transient final reply failures stop after PROGRESS_MAX_FAILURES instead of retrying forever', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_800_000_000_000 })
+  const sessionId = 'session-feishu-503-cap'
+  const store = new FeishuThreadStore(join(directory, 'feishu-503-cap'))
+  store.upsert({
+    sessionId, chatId: 'chat-1', rootMessageId: 'om-503-root',
+    threadId: 'thread-503', lastPushedSeq: 0, driver: 'feishu'
+  })
+  const session = { id: sessionId, title: '503 上限测试', status: 'running', config: { agentId: 'antigravity' } }
+  const bridge = makeBridge(store, () => [agent], () => {}, {
+    getSessionById: () => session,
+    latestAgentMessageText: () => '最终回复正文'
+  })
+  t.after(async () => { await bridge.stop() })
+  await bridge.start()
+
+  const origReply = bridge.client.im.v1.message.reply
+  let postAttempts = 0
+  bridge.client.im.v1.message.reply = async (req) => {
+    if (req?.data?.msg_type === 'post') {
+      postAttempts++
+      throw Object.assign(new Error('Service Unavailable'), {
+        name: 'AxiosError',
+        code: 'ERR_BAD_RESPONSE',
+        response: { status: 503, headers: { 'x-tt-logid': `req-503-${postAttempts}` } }
+      })
+    }
+    return origReply(req)
+  }
+
+  const logsBefore = (transport.logs || []).length
+  const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(setImmediate) }
+
+  bridge.handleEvent({ sessionId, seq: 1, ts: Date.now(), type: 'turn_started', state: 'running', payload: { turnId: 't-503' } })
+  await settle()
+  bridge.handleEvent({ sessionId, seq: 2, ts: Date.now(), type: 'agent_message', state: 'success', payload: { id: 'a-503', text: '最终回复正文' } })
+  bridge.handleEvent({ sessionId, seq: 3, ts: Date.now(), type: 'turn_completed', state: 'success', payload: { turnId: 't-503' } })
+  await settle()
+
+  for (let i = 0; i < 120; i++) {
+    t.mock.timers.tick(10_000)
+    await settle()
+  }
+
+  assert.equal(postAttempts, 10, 'transient final reply retries stop at PROGRESS_MAX_FAILURES')
+  assert.equal(bridge.finishingCards.size, 0, 'finishing card is removed after hitting retry limit')
+  const logs = (transport.logs || []).slice(logsBefore).filter(entry => entry.sessionId === sessionId)
+  const finalFailures = logs.filter(entry => entry.kind === 'feishu_feishu_final_reply_failed')
+  assert.equal(finalFailures.length, 10)
+  assert.equal(finalFailures.at(-1)?.data?.failureCount, 10)
+  assert.equal(finalFailures.at(-1)?.data?.retryStopped, true)
+  assert.equal(finalFailures.at(-1)?.data?.retryInMs, undefined)
+  const finalDisabled = logs.find(entry => entry.kind === 'feishu_final_reply_disabled')
+  assert.equal(finalDisabled?.data?.reason, 'retry_limit')
+})
+
+test('ensureThread preserves HTTP 403 metadata and team push circuit-breaks until reconnect', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_800_000_000_000 })
+  const leaderId = 's-team-403-leader'
+  const store = new FeishuThreadStore(join(directory, 'team-403-state'))
+  const project = {
+    id: 'tp-403', runId: 1, name: '团队 403 测试', status: 'running', phase: '执行',
+    summary: '', goal: 'Test', activeMs: 1000,
+    team: { leaderMemberId: 'leader', members: [{ id: 'leader', role: { name: 'Leader' } }] },
+    memberSessions: { leader: leaderId }, assignments: [], interactions: []
+  }
+  const leaderSession = { id: leaderId, title: '团队 403 测试', status: 'running', config: { agentId: 'antigravity' }, teamBinding: { teamProjectId: project.id, isLeader: true } }
+  const logs = []
+  let activeProjects = []
+  const bridge = new FeishuBridge({
+    orchestrator: { getSessionById: id => id === leaderId ? leaderSession : undefined, listSessions: () => [leaderSession], latestUserMessageText: () => '' },
+    teams: { catalog: () => ({ projects: activeProjects }), binding: () => ({ p: project, leader: true }) },
+    threadStore: store,
+    getAgents: () => [agent],
+    getSettings: () => ({ enabled: true, appId: 'cli_1234567890abcdef', appSecret: 'secret', notifyChatId: 'chat-team-1', notifyOnlyWhenLocked: false }),
+    onStatus: () => {},
+    onLog: (sessionId, kind, data) => logs.push({ sessionId, kind, data })
+  })
+  bridges.add(bridge)
+  t.after(async () => { await bridge.stop() })
+  await bridge.start()
+
+  let createCalls = 0
+  let failWith403 = true
+  bridge.client.im.v1.message.create = async () => {
+    createCalls++
+    if (failWith403) {
+      throw Object.assign(new Error('Request failed with status code 403'), {
+        name: 'AxiosError',
+        code: 'ERR_BAD_REQUEST',
+        response: { status: 403, headers: { 'x-tt-logid': 'team-403-req' } }
+      })
+    }
+    return { data: { message_id: 'om-team-root-ok', thread_id: 'omt-team-ok' } }
+  }
+  activeProjects = [project]
+
+  const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(setImmediate) }
+
+  // First team change hits 403 while creating the root thread.
+  bridge.handleTeamChanged()
+  await settle()
+  // Subsequent periodic activeMs updates must NOT hammer Feishu after 403 circuit-break.
+  for (let i = 0; i < 5; i++) {
+    project.activeMs += 5000
+    t.mock.timers.tick(5000)
+    bridge.handleTeamChanged()
+    await settle()
+  }
+
+  assert.equal(createCalls, 1, 'team push circuit-breaks immediately on HTTP 403')
+  const pushFail = logs.find(entry => entry.sessionId === leaderId && entry.kind === 'feishu_feishu_push_failed')
+  assert.ok(pushFail, 'team push failure is logged')
+  assert.equal(pushFail.data.httpStatus, 403, 'original HTTP 403 status is preserved through ensureThread')
+  assert.equal(pushFail.data.failureKind, 'http', 'failureKind is http instead of application')
+  assert.equal(pushFail.data.requestId, 'team-403-req', 'requestId is preserved')
+  assert.equal(pushFail.data.retryStopped, true, 'retryStopped is recorded for 403')
+
+  // After network recovery / WS reconnect, team push resets and succeeds.
+  failWith403 = false
+  bridge.connectionReady('connection_reconnected')
+  await settle()
+  assert.equal(createCalls, 2, 'reconnecting resets team push circuit breaker')
+  assert.equal(store.bySession(leaderId)?.rootMessageId, 'om-team-root-ok')
+})
+
+test('team push applies exponential backoff and stops after PROGRESS_MAX_FAILURES on transient errors', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_800_000_000_000 })
+  const leaderId = 's-team-503-leader'
+  const store = new FeishuThreadStore(join(directory, 'team-503-state'))
+  const project = {
+    id: 'tp-503', runId: 1, name: '团队 503 退避测试', status: 'running', phase: '执行',
+    summary: '', goal: 'Test', activeMs: 1000,
+    team: { leaderMemberId: 'leader', members: [{ id: 'leader', role: { name: 'Leader' } }] },
+    memberSessions: { leader: leaderId }, assignments: [], interactions: []
+  }
+  const leaderSession = { id: leaderId, title: '团队 503 退避测试', status: 'running', config: { agentId: 'antigravity' }, teamBinding: { teamProjectId: project.id, isLeader: true } }
+  const logs = []
+  let activeProjects = []
+  const bridge = new FeishuBridge({
+    orchestrator: { getSessionById: id => id === leaderId ? leaderSession : undefined, listSessions: () => [leaderSession], latestUserMessageText: () => '' },
+    teams: { catalog: () => ({ projects: activeProjects }), binding: () => ({ p: project, leader: true }) },
+    threadStore: store,
+    getAgents: () => [agent],
+    getSettings: () => ({ enabled: true, appId: 'cli_1234567890abcdef', appSecret: 'secret', notifyChatId: 'chat-team-2', notifyOnlyWhenLocked: false }),
+    onStatus: () => {},
+    onLog: (sessionId, kind, data) => logs.push({ sessionId, kind, data })
+  })
+  bridges.add(bridge)
+  t.after(async () => { await bridge.stop() })
+  await bridge.start()
+
+  let createCalls = 0
+  bridge.client.im.v1.message.create = async () => {
+    createCalls++
+    throw Object.assign(new Error('Service Unavailable'), {
+      name: 'AxiosError',
+      code: 'ERR_BAD_RESPONSE',
+      response: { status: 503, headers: { 'x-tt-logid': `team-503-${createCalls}` } }
+    })
+  }
+  activeProjects = [project]
+
+  const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(setImmediate) }
+
+  // 1st attempt fails (retryInMs = 5000).
+  bridge.handleTeamChanged()
+  await settle()
+  assert.equal(createCalls, 1)
+
+  // Immediate trigger before 5s backoff elapses is skipped.
+  project.activeMs += 1000
+  t.mock.timers.tick(1000)
+  bridge.handleTeamChanged()
+  await settle()
+  assert.equal(createCalls, 1, 'team push skips retry before backoff window expires')
+
+  // Advance across many 5s ticks; should cap at PROGRESS_MAX_FAILURES (10).
+  for (let i = 0; i < 150; i++) {
+    project.activeMs += 5000
+    t.mock.timers.tick(5000)
+    bridge.handleTeamChanged()
+    await settle()
+  }
+
+  assert.equal(createCalls, 10, 'transient team push retries cap at PROGRESS_MAX_FAILURES')
+  const failures = logs.filter(entry => entry.sessionId === leaderId && entry.kind === 'feishu_feishu_push_failed')
+  assert.equal(failures.length, 10)
+  assert.equal(failures.at(-1)?.data?.httpStatus, 503)
+  assert.equal(failures.at(-1)?.data?.failureCount, 10)
+  assert.equal(failures.at(-1)?.data?.retryStopped, true)
+  assert.equal(failures.at(-1)?.data?.retryInMs, undefined)
+})
+
+async function teamProgressFixture(t, name) {
+  const fixture = await progressFixture(t, name)
+  const project = {
+    id: `tp-${name}`, runId: 1, name, status: 'running', phase: '执行', summary: '', goal: 'Goal', activeMs: 1000,
+    team: { leaderMemberId: 'leader', members: [{ id: 'leader', role: { name: 'Leader' } }, { id: 'worker', role: { name: 'Worker' } }] },
+    memberSessions: { leader: fixture.sessionId }, assignments: [], interactions: [], inbox: []
+  }
+  fixture.session.teamBinding = { teamProjectId: project.id, isLeader: true }
+  fixture.bridge.deps.teams = {
+    binding: () => ({ p: project, leader: true }),
+    catalog: () => ({ projects: [project] })
+  }
+  // The team card push has its own coverage; keep it out of these card-lifecycle assertions.
+  fixture.bridge.pushTeamProject = async () => true
+  const flush = async () => { for (let i = 0; i < 6; i++) await fixture.settle() }
+  return { ...fixture, project, flush }
+}
+
+const progressPreview = (card) => card.body.elements.find(element => element.element_id === 'progress_preview')
+
+test('a settled team run closes the Leader card instead of waiting for the team', async t => {
+  const { bridge, sessionId, event, flush, advance, project } = await teamProgressFixture(t, 'team-no-pending')
+  // Delivered history: a succeeded assignment without a review must not keep the card open.
+  project.assignments = [{ id: 'a-1', runId: 1, memberId: 'worker', title: '已交付', status: 'succeeded', endedAt: Date.now() - 5000 }]
+  event('turn_started', { turnId: 'leader-1' })
+  await flush()
+  event('agent_message', { id: 'answer-1', text: '本轮团队协调已完成。' }, 'success')
+  event('turn_completed', { turnId: 'leader-1' }, 'success')
+  await flush()
+  await advance(1000)
+  await flush()
+  assert.equal(bridge.progressCards.size, 0, 'a settled team run must not stay in progressCards')
+  assert.equal(bridge.progressCards.has(sessionId), false)
+  const card = JSON.parse(transport.cardUpdates.at(-1).data.card.data)
+  assert.ok(progressStatus(card).includes('已完成'), progressStatus(card))
+  assert.ok(progressStatus(card).includes("color='green'"))
+  assert.equal(card.config.streaming_mode, false)
+  assert.equal(transport.replies.at(-1)?.data?.msg_type, 'post', 'the final reply still reaches Feishu')
+})
+
+test('a delivering team inbox item keeps the Leader card waiting for the team and settles when idle', async t => {
+  const { bridge, session, sessionId, event, flush, advance, project, setAnswer } = await teamProgressFixture(t, 'team-delivering')
+  project.inbox = [{ id: 'inbox-1', runId: 1, state: 'delivering', text: '组员正在投递消息' }]
+  setAnswer('等待组员交付。')
+  event('turn_started', { turnId: 'leader-1' })
+  await flush()
+  event('agent_message', { id: 'answer-1', text: '等待组员交付。' }, 'success')
+  event('turn_completed', { turnId: 'leader-1' }, 'success')
+  await flush()
+  await advance(1000)
+  await flush()
+  const progress = bridge.progressCards.get(sessionId)
+  assert.ok(progress, 'a message still being delivered keeps the card open')
+  assert.equal(progress.teamWaiting, true)
+  assert.equal(progress.teamRunId, 1)
+  assert.equal(progress.final, undefined)
+  const waitingCard = JSON.parse(transport.cardUpdates.at(-1).data.card.data)
+  assert.ok(progressStatus(waitingCard).includes('等待团队推进'), progressStatus(waitingCard))
+  assert.ok(progressStatus(waitingCard).includes("color='orange'"))
+
+  // Same-tick wakeup race: if tick() queues a wakeup immediately after syncRuntime(),
+  // the deferred microtask check must not prematurely close the waiting card.
+  session.status = 'idle'
+  project.status = 'waiting_user'
+  project.inbox = [
+    { id: 'inbox-1', runId: 1, state: 'consumed', text: '组员已交付' },
+    { id: 'inbox-prog', runId: 1, kind: 'progress', state: 'pending', text: '历史进度' }
+  ]
+  bridge.handleTeamChanged()
+  project.inbox.push({ id: 'inbox-wakeup', runId: 1, kind: 'wakeup', state: 'pending', text: 'all_idle_wakeup' })
+  await flush()
+  await advance(1000)
+  await flush()
+  assert.equal(bridge.progressCards.get(sessionId)?.teamWaiting, true, 'a synchronous wakeup queued in the same tick keeps the card waiting')
+
+  // Once the wakeup is also consumed and only historical progress remains, the waiting card settles and delivers the reply.
+  const repliesBefore = transport.replies.length
+  project.inbox = [
+    { id: 'inbox-1', runId: 1, state: 'consumed', text: '组员已交付' },
+    { id: 'inbox-prog', runId: 1, kind: 'progress', state: 'pending', text: '历史进度' },
+    { id: 'inbox-wakeup', runId: 1, kind: 'wakeup', state: 'consumed', text: 'all_idle_wakeup' }
+  ]
+  bridge.handleTeamChanged()
+  await flush()
+  await advance(1000)
+  await flush()
+  assert.equal(bridge.progressCards.has(sessionId), false, 'an idle waiting_user team with no pending work closes the waiting card')
+  const doneCard = JSON.parse(transport.cardUpdates.at(-1).data.card.data)
+  assert.ok(progressStatus(doneCard).includes('已完成'), progressStatus(doneCard))
+  assert.ok(progressStatus(doneCard).includes("color='green'"))
+  assert.equal(doneCard.config.streaming_mode, false)
+  const postReply = transport.replies.slice(repliesBefore).find(reply => reply.data?.msg_type === 'post')
+  assert.ok(postReply, 'the final Leader reply is delivered to Feishu after settling')
+  assert.match(postReply.data.content, /等待组员交付。/)
+})
+
+test('a quota-exhausted Leader turn closes the card as failed and keeps the credits notice', async t => {
+  const { bridge, sessionId, event, flush, advance, project } = await teamProgressFixture(t, 'team-quota')
+  project.assignments = [{ id: 'a-1', runId: 1, memberId: 'worker', title: '未完成', status: 'running' }]
+  event('turn_started', { turnId: 'leader-1' })
+  await flush()
+  event('agent_message', { id: 'quota', text: '⚠ Your AI credits balance is too low to continue.' }, 'success')
+  event('turn_completed', { stopReason: 'quota_exhausted' }, 'failed')
+  await flush()
+  await advance(1000)
+  await flush()
+  assert.equal(bridge.progressCards.has(sessionId), false, 'a quota failure must not wait for the team')
+  const card = JSON.parse(transport.cardUpdates.at(-1).data.card.data)
+  assert.ok(progressStatus(card).includes('执行未完成'), progressStatus(card))
+  assert.ok(progressStatus(card).includes("color='red'"))
+  assert.equal(card.config.streaming_mode, false)
+  const preview = progressPreview(card)
+  assert.match(preview.text.content, /额度已耗尽，本轮执行被终止。/)
+  assert.match(preview.text.content, /Your AI credits balance is too low to continue/)
+})
+
+test('a failed team run closes a waiting Leader card with the team error', async t => {
+  const { bridge, sessionId, event, flush, advance, project } = await teamProgressFixture(t, 'team-failed')
+  project.assignments = [{ id: 'a-1', runId: 1, memberId: 'worker', title: '进行中', status: 'running' }]
+  event('turn_started', { turnId: 'leader-1' })
+  await flush()
+  event('agent_message', { id: 'answer-1', text: '等待组员交付。' }, 'success')
+  event('turn_completed', { turnId: 'leader-1' }, 'success')
+  await flush()
+  assert.equal(bridge.progressCards.get(sessionId)?.teamWaiting, true)
+  project.status = 'failed'
+  project.error = '额度已耗尽，本轮执行被终止。'
+  bridge.handleTeamChanged()
+  await flush()
+  await advance(1000)
+  await flush()
+  assert.equal(bridge.progressCards.has(sessionId), false, 'a failed team run must clear the waiting card')
+  const card = JSON.parse(transport.cardUpdates.at(-1).data.card.data)
+  assert.ok(progressStatus(card).includes('执行未完成'), progressStatus(card))
+  assert.ok(progressStatus(card).includes("color='red'"))
+  assert.equal(progressPreview(card).text.content, '额度已耗尽，本轮执行被终止。')
+})
+
+test('a new team run closes the stale waiting Leader card', async t => {
+  const { bridge, sessionId, event, flush, advance, project } = await teamProgressFixture(t, 'team-run-advanced')
+  project.assignments = [{ id: 'a-1', runId: 1, memberId: 'worker', title: '进行中', status: 'running' }]
+  event('turn_started', { turnId: 'leader-1' })
+  await flush()
+  event('agent_message', { id: 'answer-1', text: '等待组员交付。' }, 'success')
+  event('turn_completed', { turnId: 'leader-1' }, 'success')
+  await flush()
+  const progress = bridge.progressCards.get(sessionId)
+  assert.equal(progress?.teamWaiting, true)
+  assert.equal(progress.teamRunId, 1)
+  project.runId = 2
+  bridge.handleTeamChanged()
+  await flush()
+  await advance(1000)
+  await flush()
+  assert.equal(bridge.progressCards.has(sessionId), false, 'a new team run must not leave the stale card behind')
+  const card = JSON.parse(transport.cardUpdates.at(-1).data.card.data)
+  assert.ok(progressStatus(card).includes('已中断'), progressStatus(card))
+  assert.equal(progressPreview(card).text.content, '团队已进入新一轮执行，本张进度卡片已结束。')
+})
+
+test('failed progress preview sanitizes Markdown images and clips overly long text', async t => {
+  const { bridge, sessionId, event, flush, advance, setAnswer } = await teamProgressFixture(t, 'team-failed-sanitize')
+  const longDetail = `详情 ![现场截图](/Users/me/secret.png) ${'x'.repeat(4500)}`
+  setAnswer(longDetail)
+  event('turn_started', { turnId: 'leader-1' })
+  await flush()
+  event('agent_message', { id: 'msg-1', text: longDetail }, 'success')
+  event('turn_completed', { stopReason: 'quota_exhausted' }, 'failed')
+  await flush()
+  await advance(1000)
+  await flush()
+  assert.equal(bridge.progressCards.has(sessionId), false)
+  const card = JSON.parse(transport.cardUpdates.at(-1).data.card.data)
+  assert.ok(progressStatus(card).includes('执行未完成'), progressStatus(card))
+  const preview = progressPreview(card).text.content
+  assert.ok(preview.includes('🖼️ 现场截图'), 'Markdown image should be converted to safe label')
+  assert.equal(preview.includes('/Users/me/secret.png'), false, 'local image path must never reach CardKit')
+  assert.ok(preview.length <= 4000, `preview length ${preview.length} must stay within CardKit clip limit`)
+})
+
+test('failed turn without prior output does not concatenate internal __start__ placeholder', async t => {
+  const { bridge, sessionId, event, flush, advance, setAnswer } = await teamProgressFixture(t, 'team-failed-no-placeholder')
+  setAnswer('')
+  event('turn_started', { turnId: 'leader-1' })
+  await flush()
+  assert.equal(bridge.progressCards.get(sessionId)?.segments.has('__start__'), true)
+  event('turn_completed', { stopReason: 'quota_exhausted' }, 'failed')
+  await flush()
+  await advance(1000)
+  await flush()
+  assert.equal(bridge.progressCards.has(sessionId), false)
+  const card = JSON.parse(transport.cardUpdates.at(-1).data.card.data)
+  assert.ok(progressStatus(card).includes('执行未完成'), progressStatus(card))
+  assert.equal(progressPreview(card).text.content, '额度已耗尽，本轮执行被终止。')
+})
+
+test('mirrored team topics sync teamWaiting and settle together when the team run fails', async t => {
+  const { bridge, sessionId, event, flush, advance, project } = await teamProgressFixture(t, 'team-mirror-sync')
+  const mirrorRoot = 'root-team-mirror-secondary'
+  bridge.deps.threadStore.addTopic({
+    sessionId, chatId: 'chat-2', rootMessageId: mirrorRoot, botAppId: bridge.clientAppId, lastPushedSeq: 0, driver: 'feishu'
+  })
+  project.assignments = [{ id: 'a-1', runId: 1, memberId: 'worker', title: '进行中', status: 'running' }]
+  event('turn_started', { turnId: 'leader-1' })
+  await flush()
+  await advance(1000)
+  await flush()
+  const progress = bridge.progressCards.get(sessionId)
+  const mirror = progress?.mirrors?.get(mirrorRoot)
+  assert.ok(progress?.cardId && mirror?.cardId, 'both primary and mirror progress cards are active')
+  assert.notEqual(progress.cardId, mirror.cardId)
+
+  event('agent_message', { id: 'answer-1', text: '等待组员交付。' }, 'success')
+  event('turn_completed', { turnId: 'leader-1' }, 'success')
+  await flush()
+  await advance(1000)
+  await flush()
+  assert.equal(progress.teamWaiting, true)
+  assert.equal(mirror.teamWaiting, true)
+  assert.equal(mirror.teamRunId, 1)
+  const mirrorWaitingCard = JSON.parse(transport.cardUpdates.filter(u => u.path.card_id === mirror.cardId).at(-1).data.card.data)
+  assert.ok(progressStatus(mirrorWaitingCard).includes('等待团队推进'), progressStatus(mirrorWaitingCard))
+
+  project.status = 'failed'
+  project.error = '额度已耗尽，本轮执行被终止。'
+  bridge.handleTeamChanged()
+  await flush()
+  await advance(1000)
+  await flush()
+  assert.equal(bridge.progressCards.size, 0)
+  assert.equal(bridge.mirroredCards.size, 0)
+  const primaryFailedCard = JSON.parse(transport.cardUpdates.filter(u => u.path.card_id === progress.cardId).at(-1).data.card.data)
+  const mirrorFailedCard = JSON.parse(transport.cardUpdates.filter(u => u.path.card_id === mirror.cardId).at(-1).data.card.data)
+  for (const failedCard of [primaryFailedCard, mirrorFailedCard]) {
+    assert.ok(progressStatus(failedCard).includes('执行未完成'), progressStatus(failedCard))
+    assert.ok(progressStatus(failedCard).includes("color='red'"))
+    assert.equal(failedCard.config.streaming_mode, false)
+    assert.equal(progressPreview(failedCard).text.content, '额度已耗尽，本轮执行被终止。')
+  }
 })

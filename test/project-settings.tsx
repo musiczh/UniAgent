@@ -5,6 +5,7 @@ import { ProjectSettings } from '../src/renderer/components/ProjectSettings'
 import { ProjectEditorDialog, ProjectEditorForm } from '../src/renderer/components/ProjectEditorDialog'
 import { ProjectWorktrees } from '../src/renderer/components/ProjectWorktrees'
 import { SettingsPanel } from '../src/renderer/components/SettingsPanel'
+import { SetGroup } from '../src/renderer/components/SettingsPrimitives'
 
 // Exercise the real components and handlers without loading user data or Agent runtimes.
 const dispatcher = (React as any).__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher
@@ -108,9 +109,17 @@ const opened: string[] = [], events: string[] = [], deleted: string[] = []
 let confirm = true, deleteError = '', picked: string | null = null
 const savedInputs: { id?: string; input: ProjectInput }[] = []
 let saveError = '', pendingSave: Promise<Project> | undefined
+const archiveCalls: { id: string; archived: boolean }[] = []
+const archiveConfirmations: string[] = []
+let archiveFailure = ''
+const archiveProjects: Project[] = [
+  project('default', true),
+  { ...project('space-a'), name: '进行中项目' },
+  { ...project('space-z'), name: '已归档项目', archived: true }
+]
 const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
 Object.defineProperty(globalThis, 'window', { configurable: true, value: {
-  confirm: () => confirm,
+  confirm: (message?: string) => { if (message !== undefined) archiveConfirmations.push(String(message)); return confirm },
   dispatchEvent: (event: Event) => { events.push(event.type) },
   uniagent: {
     pickDirectory: async () => picked,
@@ -119,7 +128,18 @@ Object.defineProperty(globalThis, 'window', { configurable: true, value: {
       savedInputs.push({ id, input }); if (saveError) throw new Error(saveError)
       return pendingSave || { ...projects[1], ...input }
     },
-    createProject: async (input: ProjectInput) => { savedInputs.push({ input }); return { ...project('new'), ...input } }
+    createProject: async (input: ProjectInput) => { savedInputs.push({ input }); return { ...project('new'), ...input } },
+    listRequirements: async () => [
+      { id: 'r-active', name: '需求一', projectId: 'space-a', status: 'active' },
+      { id: 'r-done', name: '需求二', projectId: 'space-a', status: 'done' },
+      { id: 'r-archived', name: '需求三', projectId: 'space-a', status: 'archived' }
+    ],
+    setProjectArchived: async (id: string, archived: boolean) => {
+      archiveCalls.push({ id, archived })
+      if (archiveFailure) throw new Error(archiveFailure)
+      const base = archiveProjects.find(item => item.id === id)!
+      return { ...base, archived }
+    }
   }
 } })
 
@@ -145,7 +165,7 @@ try {
   assert.match(text(render()), /未归档6已归档1/)
   assert.match(text(render()), /工具会话/)
   assert.match(text(render()), /导入只读/)
-  assert.match(text(render()), /专家团/)
+  assert.match(text(render()), /agent团队/)
   assert.match(text(render()), /工作树 · feature/)
   rows()[0].props.onClick()
   assert.deepEqual(opened, ['worktree'])
@@ -276,6 +296,65 @@ try {
   button(renderCreate(), '创建项目').props.onClick(); await tick()
   assert.deepEqual(savedInputs.at(-1), { input: { name: 'new space', primaryDirectory: '/new/repo', additionalDirectories: [] } }, 'the existing modal creation flow still submits')
   console.log('project editor: directory reuse, save/cancel/failure, validation, pending-save guard, default read-only and creation passed')
+
+  // 项目归档 — 与需求归档同语义：分栏、确认提醒、恢复无二次确认、详情状态与默认项目不可归档。
+  const archiveSessions = [session('active-session', 'space-a'), session('archived-project-session', 'space-z')]
+  let archiveProps = { projects: archiveProjects, sessions: archiveSessions, agents, navigationGuard: guard, onProjectsChange: (next: Project[]) => { archiveProps = { ...archiveProps, projects: next } } }
+  const archivePanel = harness(ProjectSettings)
+  const renderArchive = () => archivePanel.render(archiveProps)
+  const labelled = (label: string) => elements(renderArchive()).find(element => element.type === 'button' && element.props['aria-label'] === label)
+  const buttonText = (label: string) => elements(renderArchive()).find(element => element.type === 'button' && text(element.props.children).trim() === label)
+  const groupTitles = () => elements(renderArchive()).filter(element => element.type === SetGroup).map(element => element.props.title)
+  assert.equal(classes(renderArchive(), 'project-settings-link').length, 3, 'active and archived projects both stay enterable')
+  assert.ok(groupTitles().includes('项目 · 共 2 个'))
+  assert.ok(groupTitles().includes('已归档项目 · 共 1 个'))
+  assert.equal(labelled('归档项目 default'), undefined, 'the default project has no archive control')
+  assert.ok(labelled('归档项目 进行中项目'))
+  assert.ok(labelled('恢复项目 已归档项目'))
+  assert.match(text(renderArchive()), /归档项目会同时归档其关联的需求，但不会归档或删除会话/)
+
+  labelled('进入项目 已归档项目')!.props.onClick()
+  assert.ok(elements(renderArchive()).some(element => element.props.className === 'auto-badge paused'), 'archived detail shows its badge')
+  assert.ok(buttonText('恢复'), 'archived detail offers a direct restore action')
+  button(renderArchive(), '全部项目').props.onClick()
+
+  confirm = false
+  labelled('归档项目 进行中项目')!.props.onClick(); await tick()
+  assert.deepEqual(archiveCalls, [], 'cancelling the confirmation keeps the project active')
+  assert.match(archiveConfirmations.at(-1)!, /确定归档项目「进行中项目」/)
+  assert.match(archiveConfirmations.at(-1)!, /归档该项目将同时归档其关联的 2 个未归档需求/, 'confirmation counts only active requirements of that project')
+  assert.match(archiveConfirmations.at(-1)!, /不会归档或删除其下会话或磁盘文件/)
+  const unknownArchiveApi = (window.uniagent as any).listRequirements
+  delete (window.uniagent as any).listRequirements
+  labelled('归档项目 进行中项目')!.props.onClick(); await tick()
+  assert.match(archiveConfirmations.at(-1)!, /归档该项目将同时归档其关联的所有未归档需求/, 'missing requirement data falls back to the generic warning')
+  ;(window.uniagent as any).listRequirements = unknownArchiveApi
+
+  confirm = true
+  labelled('归档项目 进行中项目')!.props.onClick(); await tick()
+  assert.deepEqual(archiveCalls, [{ id: 'space-a', archived: true }])
+  assert.ok(groupTitles().includes('项目 · 共 1 个'))
+  assert.ok(groupTitles().includes('已归档项目 · 共 2 个'))
+  assert.equal(events.at(-1), 'uniagent-projects-changed', 'archiving refreshes every project consumer')
+
+  const confirmationsBeforeRestore = archiveConfirmations.length
+  labelled('恢复项目 已归档项目')!.props.onClick(); await tick()
+  assert.deepEqual(archiveCalls.at(-1), { id: 'space-z', archived: false })
+  assert.equal(archiveConfirmations.length, confirmationsBeforeRestore, 'restoring a project never asks twice')
+  assert.ok(groupTitles().includes('项目 · 共 2 个'))
+  assert.ok(groupTitles().includes('已归档项目 · 共 1 个'))
+
+  archiveFailure = '写入失败样例'
+  labelled('归档项目 已归档项目')!.props.onClick(); await tick()
+  assert.match(text(renderArchive()), /写入失败样例/)
+  assert.ok(groupTitles().includes('已归档项目 · 共 1 个'), 'failed archiving leaves the project state unchanged')
+  archiveFailure = ''
+
+  labelled('进入项目 default')!.props.onClick()
+  assert.ok(!elements(renderArchive()).some(element => element.type === 'button' && text(element.props.children).trim() === '归档'), 'default project detail cannot be archived')
+  button(renderArchive(), '全部项目').props.onClick()
+  archivePanel.dispose()
+  console.log('project archive: sections, cascade confirmation, restore without confirmation, failure and default protection passed')
 
   const requests: { projectId: string; resolve: (rows: any[]) => void; reject: (error: Error) => void }[] = []
   const api = window.uniagent as any

@@ -1,12 +1,11 @@
 import type { Session, UAEvent } from '@shared/types'
 import type { TeamProject, TeamAssignment } from '@shared/teamTypes'
-import { pendingTeamQuestion, teamInteractionForUser, teamQuestionParams, teamRequestId } from '@shared/teamQuestions'
+import { teamInteractionForUser, teamRequestId } from '@shared/teamQuestions'
 import { parseTeamEventPrompt, type ParsedTeamEventPrompt } from '@shared/teamEventPrompt'
 
 /** Add domain metadata to the ordinary transcript; never manufacture tool calls. */
 export function teamSessionEvents(project: TeamProject, sessionId: string, events: UAEvent[]): UAEvent[] {
   const leader = sessionId === project.memberSessions[project.team.leaderMemberId]
-  const question = leader ? pendingTeamQuestion(project) : undefined
   const wakeups = new Map<UAEvent, Exclude<ParsedTeamEventPrompt, { kind: 'not-event' }>>()
   for (const event of events) {
     if (event.type !== 'user_message') continue
@@ -39,7 +38,7 @@ export function teamSessionEvents(project: TeamProject, sessionId: string, event
         id: `team-dispatch:${a.id}:${attempt.attempt}`, kind: 'team_dispatch', assignmentId: a.id, attempt: attempt.attempt, teamRunId: a.runId, taskTitle: attempt.title || a.title,
         memberSessionId: project.memberSessions[a.memberId], memberName: project.team.members.find(m => m.id === a.memberId)?.role.name || '成员',
       } })
-      if (attempt.endedAt && (!question || attempt.endedAt < question.createdAt)) result.push({ sessionId, seq: seq++, ts: attempt.endedAt, type: 'system_notice', payload: {
+      if (attempt.endedAt) result.push({ sessionId, seq: seq++, ts: attempt.endedAt, type: 'system_notice', payload: {
         id: `team-delivery:${a.id}:${attempt.attempt}`, kind: 'team_delivery_notice', assignmentId: a.id, attempt: attempt.attempt, teamRunId: a.runId,
         summary: project.inbox.find(e => e.assignmentId === a.id && e.attempt === attempt.attempt && ['result', 'blocked'].includes(e.kind))?.summary || '',
       } })
@@ -68,7 +67,12 @@ export function teamSessionEvents(project: TeamProject, sessionId: string, event
     const index = result.findIndex(e => e.type === 'approval_request' && (e.payload.teamInteractionId === i.id || e.payload.requestId === i.requestId && (!i.event || e.seq === i.event.seq && e.ts === i.event.ts)))
     const ev: UAEvent = { ...(i.event || {}), sessionId, seq: index >= 0 ? result[index].seq : seq++, ts: i.createdAt, type: 'approval_request', state, payload: {
       ...(index >= 0 ? result[index].payload : i.event?.payload || {}), requestId: leader ? teamRequestId(i) : i.requestId || i.id,
-      ...(i.kind === 'leader_question' ? { kind: 'question', params: teamQuestionParams(i), method: 'team/askUser', teamQuestion: true, delivery: 'blocking' } : {}),
+      // Historical leader_question records are no longer answerable but still render read-only.
+      ...(i.kind === 'leader_question' ? { kind: 'question', method: 'team/askUser', teamQuestion: true,
+        params: { questions: (i.decision?.questions || i.questions || []).map((question: any) => ({
+          ...question, id: question.id, question: question.question || question.prompt || '',
+          multiSelect: question.type === 'multi', allowOther: question.type !== 'text',
+        })) } } : {}),
       teamInteractionId: i.id, teamRevision: i.revision, teamSource: project.team.members.find(m => m.id === i.memberId)?.role.name,
       submittedAnswer: i.answer ?? i.event?.payload.submittedAnswer ?? (i.state !== 'pending' && i.questions?.some(q => q.answer) ? { answers: Object.fromEntries(i.questions.map(q => [q.id, { answers: q.answer ? [q.answer] : [] }])) } : undefined)
     } }

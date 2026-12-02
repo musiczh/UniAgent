@@ -30,22 +30,18 @@ let selectedModel: string | undefined
 const query = {
   initializationResult: async () => { initializationCalls.push('initialize'); return { capabilities: ['goal_v1'] } },
   setModel: async (model: string) => { initializationCalls.push(['setModel', model]); selectedModel = model },
-  mcpServerStatus: async () => [
-    { name: 'external', status: 'connected', config: { command: 'native-server' } },
-    { name: 'disabled', status: 'disabled', config: { command: 'disabled-server' } },
-    { name: 'sdk', status: 'connected', config: { type: 'sdk', name: 'embedded' } }
-  ],
-  setMcpServers: async (servers: unknown) => { initializationCalls.push(['mcp', servers]) }
+  mcpServerStatus: async () => { throw new Error('initialization must not inspect or reconnect native MCP servers') },
+  setMcpServers: async () => { throw new Error('initialization must not call setMcpServers') }
 } as any
-assert.deepEqual(await initializeQoderQuery(query, 'qfmodel', { uniagent: { command: 'host-server' } }), { capabilities: ['goal_v1'] })
+assert.deepEqual(await initializeQoderQuery(query, 'qfmodel'), { capabilities: ['goal_v1'] })
 assert.equal(selectedModel, 'qfmodel', 'native model must be applied before SDK readiness is published')
-assert.deepEqual(initializationCalls, ['initialize', ['setModel', 'qfmodel'], ['mcp', {
-  external: { command: 'native-server' }, uniagent: { command: 'host-server' }
-}]], 'initialization reconnects native and injected MCP services after applying the model without enabling disabled or embedded services')
-const strictCalls: unknown[] = []
-await initializeQoderQuery({ ...query, mcpServerStatus: async () => { throw new Error('strict initialization must not import native MCP connections') }, setMcpServers: async servers => { strictCalls.push(servers) } }, undefined, { router: { command: 'router-server' } }, true)
-assert.deepEqual(strictCalls, [{ router: { command: 'router-server' } }])
-await assert.rejects(initializeQoderQuery({ ...query, setMcpServers: undefined }, 'qfmodel'), /初始化后连接/, 'a missing SDK initialization method stops readiness instead of silently losing MCP questions')
+assert.deepEqual(initializationCalls, ['initialize', ['setModel', 'qfmodel']],
+  'initialization applies the requested model without blocking on setMcpServers')
+initializationCalls.length = 0
+selectedModel = undefined
+assert.deepEqual(await initializeQoderQuery(query), { capabilities: ['goal_v1'] })
+assert.equal(selectedModel, undefined)
+assert.deepEqual(initializationCalls, ['initialize'], 'initialization without a model skips setModel and setMcpServers')
 assert.deepEqual(qoderToolCall('mcp_call', { toolName: 'mcp__fixture__form_elicit' }), { name: 'mcp__fixture__form_elicit', input: {} }, 'native MCP arguments may be omitted for parameterless tools')
 const authSdk = { DEFAULT_ACCESS_TOKEN_ENV_VAR: 'CN_PAT', accessToken: (token: string) => ({ token }), qodercliAuth: () => ({ native: true }) } as any
 assert.deepEqual(qoderAuth(authSdk, { CN_PAT: 'fixture-only' }), { token: 'fixture-only' }, 'explicit worker credentials must be used')
@@ -64,7 +60,7 @@ assert.equal(qoderPermission('ask'), 'default')
 assert.equal(qoderPermission('auto-edit'), 'acceptEdits')
 assert.equal(qoderPermission('full-access'), 'bypassPermissions')
 assert.throws(() => qoderPermission('read-only'), /OS/)
-assert.throws(() => qoderPermission(undefined), /OS/)
+assert.equal(qoderPermission(undefined), 'bypassPermissions')
 const models = projectQoderModels([{ value: 'vision', displayName: 'Vision', description: '', isVl: true,
   thinking_config: { disabled: {}, enabled: { efforts: { low: {}, high: { is_default: true } } } },
   context_config: { '200K': { token_count: 200000, is_default: true }, '1M': { token_count: 1000000 } } },
@@ -75,6 +71,11 @@ assert.equal(models[0].contextWindow, 200000)
 assert.equal(models[0].supportsFast, undefined)
 assert.equal(models[0].supportsMax, undefined)
 assert.deepEqual(models[0].qoderContextWindows, [200000, 1000000])
+const pricedQoderModel = (extra: Record<string, unknown>) => [{ value: 'priced', displayName: 'Priced', description: '', ...extra }] as any
+assert.deepEqual(projectQoderModels(pricedQoderModel({ priceFactor: 0.4 }))[0].pricing, { kind: 'credits-multiplier', multiplier: 0.4 })
+assert.deepEqual(projectQoderModels(pricedQoderModel({ isFree: true }))[0].pricing, { kind: 'credits-multiplier', multiplier: 0 })
+assert.equal(projectQoderModels(pricedQoderModel({}))[0].pricing, undefined, 'BYOK models without a native rate stay unpriced')
+assert.equal(projectQoderModels(pricedQoderModel({ priceFactor: -1 }))[0].pricing, undefined, 'invalid native rates are not displayed')
 const config: SessionConfig = { agentId: 'qoder', workdir: '/repo', permissionMode: 'ask', collaborationMode: 'plan',
   roleSnapshot: { id: 'r', name: 'r', agentId: 'qoder', instructions: 'review', skills: [], toolPolicy: { mode: 'allow-only', tools: ['Read'] } } }
 const launch = qoderLaunch('/home/.local/bin/qoderclicn', config, 'instructions', { uniagent: { command: 'host-server' } }, 'resume')

@@ -151,19 +151,85 @@ test('saving during a routing turn returns immediately and applies the latest sa
 test('queued inputs use new model and effort even when the Agent does not change', async () => {
   const f = await fixture()
   try {
-    f.agents[0].models.push({ id: 'next-model', label: 'Next', efforts: ['high'] })
-    await f.controller.submit({ requestId: randomUUID(), prompt: '当前分配' })
+    const source = { kind: 'third-party', sourceId: 'trae' } as const
+    f.agents[0].models.push({ id: f.config.model, label: 'Trae Next', efforts: ['high'], imageInput: true, modelSource: source })
+    const current = await f.controller.submit({ requestId: randomUUID(), prompt: '当前分配' })
     await wait(() => f.sent.length === 1)
     const queued = await f.controller.submit({ requestId: randomUUID(), prompt: '排队时切换模型' })
     const native = structuredClone(f.initial.config)
-    await f.controller.saveConfig({ ...f.config, model: 'next-model', effort: 'high' }, f.config.version)
+    await f.controller.saveConfig({ ...f.config, modelSource: source, effort: 'high' }, f.config.version)
     assert.deepEqual(f.initial.config, native)
     await f.end(f.initial.id)
     await wait(() => f.sent.length === 2)
     assert.equal(f.sent[1].sessionId, f.initial.id)
-    assert.equal(f.initial.config.model, 'next-model'); assert.equal(f.initial.config.effort, 'high')
+    assert.equal(f.initial.config.model, f.config.model); assert.equal(f.initial.config.effort, 'high')
+    assert.deepEqual(f.initial.config.modelSource, source)
+    assert.equal(f.db.request(current.requestId)!.config.modelSource, undefined, 'the active allocation retains its original source')
     assert.deepEqual(f.db.request(queued.requestId)!.config, f.config)
+    const reopened = new RouterDatabase(join(f.root, 'router.sqlite'))
+    try { assert.deepEqual(reopened.request(queued.requestId)!.config.modelSource, source) } finally { reopened.close() }
     assert.deepEqual(f.db.conversationSessions(), [])
+  } finally { await f.controller.close() }
+})
+
+test('manual retry uses the latest Router configuration when its queued turn starts', async () => {
+  const f = await fixture()
+  let releaseReview!: () => void
+  try {
+    const modelSource = { kind: 'third-party', sourceId: 'mimo' } as const
+    f.agents[1].models.push({ id: 'vision', label: 'Vision', efforts: ['high'], imageInput: true, modelSource })
+    const attachments = [{ kind: 'image' as const, name: 'original.png', path: join(f.root, 'original.png') }]
+    const execution = { agentId: 'codex', model: 'business-model', workdir: f.root }
+    const input = f.db.register({ requestId: randomUUID(), prompt: '重新分配原任务', attachments, execution }, f.config)
+    const failed = f.db.update(input.requestId, input.version, { state: 'failed' })
+    const switched = await f.controller.saveConfig({ ...f.config, agentId: 'other-deepseek' }, f.config.version)
+    await f.controller.submit({ requestId: randomUUID(), prompt: '先处理当前分配' })
+    await wait(() => f.sent.length === 1)
+
+    const queued = await f.controller.resolve({ requestId: input.requestId, expectedVersion: failed.version, action: 'retry', answer: '补充背景' })
+    assert.equal(queued.state, 'queued')
+    await f.controller.saveConfig({ ...f.config, model: 'vision', modelSource, effort: 'high' }, f.config.version)
+
+    let preparing = false
+    f.controls.beforeReview = async () => { preparing = true; await new Promise<void>(resolve => { releaseReview = resolve }) }
+    await f.end(switched.sessionId!)
+    await wait(() => preparing)
+    const opened = await f.controller.open()
+    assert.equal(opened?.id, switched.sessionId, 'opening the Router while a manual retry is queued must use the saved Agent')
+    f.controls.beforeReview = async () => {}
+    releaseReview()
+    await wait(() => f.sent.length === 2)
+
+    const resent = f.sent[1], request = f.db.request(input.requestId)!
+    assert.equal(resent.sessionId, switched.sessionId)
+    assert.equal(f.sessions.get(resent.sessionId)?.config.model, 'vision')
+    assert.deepEqual(request.config, f.config)
+    assert.equal(resent.bubble.routedInputId, input.requestId)
+    assert.deepEqual(resent.attachments, attachments)
+    assert.deepEqual(request.execution, execution)
+    assert.equal(request.prompt, input.prompt)
+    assert.equal(request.resolution, '补充背景')
+  } finally { releaseReview?.(); await f.controller.close() }
+})
+
+test('automatic recovery from retry preparation retains the newly selected Router configuration', async () => {
+  const f = await fixture()
+  try {
+    const input = f.db.register({ requestId: randomUUID(), prompt: '重新分配原任务' }, f.config)
+    const failed = f.db.update(input.requestId, input.version, { state: 'failed' })
+    const switched = await f.controller.saveConfig({ ...f.config, agentId: 'other-deepseek' }, f.config.version)
+    const getEvents = f.dependencies.orchestrator.getEvents
+    f.dependencies.orchestrator.getEvents = async () => {
+      f.dependencies.orchestrator.getEvents = getEvents
+      throw Object.assign(new Error('fixture history read timed out'), { code: 'ETIMEDOUT' })
+    }
+
+    await f.controller.retry(input.requestId, failed.version)
+    await wait(() => f.db.request(input.requestId)?.autoRecovery?.attempts === 1)
+    assert.deepEqual(f.db.request(input.requestId)?.config, switched.config)
+    await wait(() => f.sent.length === 1)
+    assert.equal(f.sent[0].sessionId, switched.sessionId)
+    assert.equal(f.sent[0].bubble.routedInputId, input.requestId)
   } finally { await f.controller.close() }
 })
 

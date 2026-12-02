@@ -97,6 +97,15 @@ assert.ok(readyRow)
 assert.doesNotMatch(renderToStaticMarkup(readyRow), /is-spinning|恢复中|检测中/)
 assert.match(renderToStaticMarkup(renderAgentPage(false, false, failedAgent)), /old connection error|检测失败/)
 
+const antigravityFailure: AgentDef = { ...agent, id: 'antigravity', name: 'Antigravity', adapter: 'antigravity', incompatible: true,
+  lifecycle: { ...agent.lifecycle!, availability: 'unhealthy', detectionStatus: 'failed', lastReadyAt: 1,
+    detectionErrorSummary: '创建会话失败', detectionError: 'Antigravity ACP session/new 被远端拒绝（code=-32603）：ECONNRESET' } }
+const antigravityDetail = renderToStaticMarkup(renderAgentPage(true, false, antigravityFailure))
+assert.match(antigravityDetail, /运行状态[\s\S]*?创建会话失败/)
+assert.match(antigravityDetail, /class="antigravity-detection-error"[\s\S]*?code=-32603[\s\S]*?ECONNRESET/)
+assert.equal((antigravityDetail.match(/Antigravity ACP session\/new/g) || []).length, 1, 'installation summary does not duplicate the detailed error')
+assert.doesNotMatch(antigravityDetail, /一键安装|一键登录/)
+
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve!: (value: T) => void
   const promise = new Promise<T>((done) => { resolve = done })

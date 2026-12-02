@@ -126,13 +126,13 @@ class RecordingTransport extends EventEmitter implements AppServerRpc {
     if (method === 'config/read') return { result: { config: {} } as T, sequence: responseSequence }
     if (method === 'thread/start') {
       return {
-        result: { thread: { id: this.startedThreadId, ...(this.threadModel ? { model: this.threadModel } : {}) } } as T,
+        result: { thread: { id: this.startedThreadId, ...(this.threadModel ? { model: this.threadModel } : {}) }, model: params.model ?? this.threadModel, modelProvider: params.modelProvider } as T,
         sequence: responseSequence
       }
     }
     if (method === 'thread/resume') {
       return {
-        result: { thread: { id: params.threadId, ...(this.threadModel ? { model: this.threadModel } : {}) } } as T,
+        result: { thread: { id: params.threadId, ...(this.threadModel ? { model: this.threadModel } : {}) }, model: params.model ?? this.threadModel, modelProvider: params.modelProvider } as T,
         sequence: responseSequence
       }
     }

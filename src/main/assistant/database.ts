@@ -11,6 +11,7 @@ import {
 import { applyMemoryOperations, checkContent } from './memory'
 import { compileSearch, searchTime, searchTokens, validateSearch } from './search'
 import { PERMISSION_MODE_IDS } from '../../shared/types'
+import { defaultPermissionForAgent } from '../../shared/agentChoices'
 
 type JsonRow = { data: string }
 const decode = <T>(row: unknown): T => JSON.parse((row as JsonRow).data)
@@ -42,12 +43,16 @@ export class AssistantDatabase {
     this.db.transaction(() => {
       if (!this.db.prepare('SELECT id FROM personal_assistant').get()) {
         const now = Date.now()
-        const assistant: PersonalAssistant = { id: 'personal', enabled: false, autoReviewEnabled: true, defaultAgentId: 'codex', createdAt: now, updatedAt: now }
+        const assistant: PersonalAssistant = { id: 'personal', enabled: false, autoReviewEnabled: true, defaultAgentId: 'codex', defaultPermissionMode: 'full-access', permissionDefaultsVersion: 1, createdAt: now, updatedAt: now }
         this.db.prepare('INSERT INTO personal_assistant(id,data) VALUES (?,?)').run('personal', JSON.stringify(assistant))
         for (const type of ASSISTANT_DOCUMENTS) {
           const doc: AssistantDocument = { assistantId: 'personal', type, content: '', revision: 1, updatedAt: now, updatedBy: 'user' }
           this.writeDocument(doc, { writer: 'user' })
         }
+      }
+      const assistant = this.assistant()
+      if (!Number.isSafeInteger(assistant.permissionDefaultsVersion) || (assistant.permissionDefaultsVersion ?? 0) < 1) {
+        this.db.prepare('UPDATE personal_assistant SET data=?').run(JSON.stringify({ ...assistant, defaultPermissionMode: defaultPermissionForAgent(assistant.defaultAgentId), permissionDefaultsVersion: 1 }))
       }
       this.db.prepare('DELETE FROM assistant_review_stages').run()
       for (const job of this.jobs()) if (job.state === 'running') this.setReviewState(job.id, 'queued', job.attempt, '上次运行已中断')
@@ -98,7 +103,7 @@ export class AssistantDatabase {
         doc.content = edit.content
       }
       const old = this.assistant()
-      const updated = { ...input, id: 'personal', createdAt: old.createdAt, updatedAt: Date.now() }
+      const updated = { ...input, id: 'personal', permissionDefaultsVersion: old.permissionDefaultsVersion, createdAt: old.createdAt, updatedAt: Date.now() }
       this.db.prepare('UPDATE personal_assistant SET data=?').run(JSON.stringify(updated))
       const changed = this.writeChanges(next, { writer: 'user' })
       if (changed && edits.some(edit => ['user','memory'].includes(edit.type))) this.invalidateAndForgetPast()
@@ -117,7 +122,7 @@ export class AssistantDatabase {
     this.save(this.config(), [{ type, content: decode<AssistantDocument>(row).content, expectedRevision }])
     return this.documents().find(d => d.type === type)!
   }
-  private config(): AssistantInput { const { id, createdAt, updatedAt, ...config } = this.assistant(); return config }
+  private config(): AssistantInput { const { id, createdAt, updatedAt, permissionDefaultsVersion, ...config } = this.assistant(); return config }
   memory(request: MemoryRequest, source: DocumentSource): MemoryResult {
     return this.db.transaction(() => {
       if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('invalid_memory_request')

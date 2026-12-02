@@ -31,7 +31,7 @@ const fs=require('node:fs');const args=process.argv.slice(2), index=args.indexOf
 const session=index<0?(args.find(arg=>arg.startsWith('--resume='))||'').slice(9)||'unexpected-new':args[index+1];
 const send=v=>process.stdout.write(JSON.stringify(v)+'\\n');
 require('node:readline').createInterface({input:process.stdin}).on('line',line=>{const v=JSON.parse(line);
-if(v.type==='control_request')send({type:'control_response',response:{subtype:'success',request_id:v.request_id,response:{commands:[],models:[]}}});
+if(v.type==='control_request')send({type:'control_response',response:{subtype:'success',request_id:v.request_id,response:{commands:[],models:[],mcp_servers_applied:true}}});
 if(v.type==='user'){
  fs.appendFileSync(${JSON.stringify(log)},JSON.stringify({session,content:v.message.content})+'\\n');
  send({type:'system',subtype:'init',session_id:session});

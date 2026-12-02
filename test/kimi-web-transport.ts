@@ -2,14 +2,23 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { WebSocketServer } from 'ws'
 import { KimiWebTransport, KimiWebError } from '../src/main/kimiWebTransport.ts'
+import { kimiErrorCopy } from '../src/shared/kimiErrors.ts'
 
-const seen: { method?: string; url?: string; body: any }[] = []
+const seen: { method?: string; url?: string; contentType?: string; body: any }[] = []
+let openApiPaths: Record<string, any> = { '/api/v1/files': { post: {} } }
 const server = createServer(async (req, res) => {
   assert.equal(req.headers.authorization, 'Bearer fixture-secret')
-  let body = ''
-  for await (const chunk of req) body += chunk
-  seen.push({ method: req.method, url: req.url, body: body ? JSON.parse(body) : undefined })
+  const chunks: Buffer[] = []
+  for await (const chunk of req) chunks.push(Buffer.from(chunk))
+  const raw = Buffer.concat(chunks)
+  const contentType = req.headers['content-type'] || ''
+  const text = raw.toString('utf8')
+  seen.push({ method: req.method, url: req.url, contentType, body: contentType.includes('application/json') && text ? JSON.parse(text) : text || undefined })
   res.setHeader('content-type', 'application/json')
+  if (req.url === '/openapi.json') return res.end(JSON.stringify({ paths: openApiPaths }))
+  if (req.url === '/api/v1/files' && req.method === 'POST') return res.end(JSON.stringify({ code: 0, data: { id: 'f_uploaded_1', name: 'shot.png', media_type: 'image/png', size: 3 } }))
+  if (req.url === '/api/v1/files/f_uploaded_1' && req.method === 'DELETE') return res.end(JSON.stringify({ code: 0, data: { deleted: true } }))
+  if (req.url === '/api/v1/too-large') return res.end(JSON.stringify({ code: 50001, msg: 'Request body is too large', data: null }))
   if (req.url === '/api/v1/conflict') return res.end(JSON.stringify({ code: 40902, msg: 'secret provider key', data: { resolved: false } }))
   if (req.url === '/api/v1/malformed') return res.end('{"data":{"ok":true}}')
   if (req.url?.endsWith('/snapshot')) return res.end(JSON.stringify({ code: 0, data: { as_of_seq: 8, epoch: 'fresh', session: { id: 's' } } }))
@@ -45,7 +54,26 @@ try {
   hello = validHello
   assert.deepEqual(await transport.request('POST', '/api/v1/example', { value: 'literal $HOME' }), { ok: true })
   assert.deepEqual(seen[0].body, { value: 'literal $HOME' })
-  await assert.rejects(transport.request('GET', '/api/v1/conflict'), (error: any) => error instanceof KimiWebError && error.code === 40902 && !error.message.includes('secret'))
+  assert.equal(transport.fileUpload, false)
+  await transport.specification('/openapi.json')
+  assert.equal(transport.fileUpload, true, 'OpenAPI /api/v1/files POST enables file upload')
+  openApiPaths = {}
+  await transport.specification('/openapi.json')
+  assert.equal(transport.fileUpload, false)
+  openApiPaths = { '/api/v1/files': { post: {} } }
+  await transport.specification('/openapi.json')
+
+  const uploaded = await transport.uploadFile(new Uint8Array([1, 2, 3]), { name: 'shot.png', mediaType: 'image/png' })
+  assert.deepEqual(uploaded, { id: 'f_uploaded_1', name: 'shot.png', media_type: 'image/png', size: 3 })
+  const uploadReq = seen.find(entry => entry.url === '/api/v1/files')!
+  assert.match(uploadReq.contentType || '', /^multipart\/form-data;/)
+  assert.ok(String(uploadReq.body).indexOf('name="name"') < String(uploadReq.body).indexOf('name="file"'), 'name field must precede file stream for @fastify/multipart')
+  await transport.deleteFile('f_uploaded_1')
+  assert.ok(seen.some(entry => entry.method === 'DELETE' && entry.url === '/api/v1/files/f_uploaded_1'))
+
+  await assert.rejects(transport.request('POST', '/api/v1/too-large'), (error: any) => error instanceof KimiWebError && error.kind === 'payload_too_large' && error.code === 50001 && !error.message.includes('Request body'))
+  assert.equal(kimiErrorCopy('kimi_web_payload_too_large: 50001')?.label, '请求体过大')
+  await assert.rejects(transport.request('GET', '/api/v1/conflict'), (error: any) => error instanceof KimiWebError && error.kind === 'remote' && error.code === 40902 && !error.message.includes('secret'))
   await assert.rejects(transport.request('GET', '/api/v1/malformed'), /kimi_web_protocol/)
   assert.throws(() => new KimiWebTransport({ origin: 'http://example.com:1', token: 'x' }), /loopback/)
   const events: any[] = []
@@ -168,7 +196,8 @@ const turnsServer = createServer((req, res) => {
   turnsRequests.push(req.url!)
   res.setHeader('content-type', 'application/json')
   res.end(JSON.stringify(req.url === '/openapi.json' ? { paths: { '/api/v1/sessions/{session_id}/agents/{agent_id}/turns': { get: {} } } }
-    : { code: 0, data: { id: 'turns-session' } }))
+    : req.url === '/api/v1/meta' ? { code: 0, data: { dangerous_bypass_auth: false, kimi_agent_protocol_version: '1.0.0', server_version: '2.8.1' } }
+      : { code: 0, data: { id: 'turns-session' } }))
 })
 const turnsWss = new WebSocketServer({ server: turnsServer })
 let turnsSocket: any, silent = false, connections = 0
@@ -186,7 +215,10 @@ turnsWss.on('connection', socket => {
     const frame = (type: string, fields: any) => socket.send(JSON.stringify({ type, session_id: 'turns-session', agent_id: 'main', ...fields }))
     setTimeout(() => {
       frame('agent', { status: 'idle', permission_mode: 'manual', model: 'local' })
-      frame('usage', { context_tokens: 20, max_context_tokens: 256000 })
+      // KAP 1.0.0 renamed the usage frame and dropped the REST goal/tasks reads.
+      frame('context', { context_tokens: 20, max_context_tokens: 256000 })
+      frame('goal', { goal: { objective: 'kap goal', status: 'active' } })
+      frame('task.list', { tasks: [] })
       frame('turns', { turns: [], has_more: false })
     }, 10)
   })
@@ -202,10 +234,21 @@ try {
     assert.equal(current.model, 'local', 'snapshot handlers can read native state without waiting on themselves')
     turnsSnapshots.push(value)
   } })
+  assert.deepEqual({
+    goalEndpoint: turnsTransport.goalEndpoint, tasksEndpoint: turnsTransport.tasksEndpoint,
+    batchPromptSteer: turnsTransport.batchPromptSteer, sessionCancelAction: turnsTransport.sessionCancelAction
+  }, { goalEndpoint: false, tasksEndpoint: false, batchPromptSteer: false, sessionCancelAction: false },
+  'KAP 1.0.0 drops the REST goal/tasks/steer/abort capabilities')
+  assert.equal((await turnsTransport.request<any>('GET', '/api/v1/sessions/turns-session/goal')).objective, 'kap goal',
+    'GET /goal falls back to the streamed goal when the REST endpoint is gone')
+  assert.deepEqual((await turnsTransport.request<any>('GET', '/api/v1/sessions/turns-session/tasks')).items, [],
+    'GET /tasks falls back to the streamed task list')
+  await turnsTransport.checkHealth()
   const status = await turnsTransport.request<any>('GET', '/api/v1/sessions/turns-session/status')
   assert.equal(status.model, 'local'); assert.equal(status.context_tokens, 20)
   assert.ok(turnsSnapshots.length > 0, 'a response before the turns baseline must still await readable state')
   assert.ok(turnsRequests.every(path => !path.endsWith('/status')), 'removed REST status endpoints are never requested')
+  assert.ok(turnsRequests.every(path => !path.endsWith('/goal') && !path.endsWith('/tasks')), 'removed REST goal/tasks endpoints are never requested')
   const before = connections; turnsSocket.terminate()
   await waitUntil(() => connections > before && turnsSnapshots.length > 1)
   assert.equal((await turnsTransport.request<any>('GET', '/api/v1/sessions/turns-session/status')).model, 'local')
